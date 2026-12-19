@@ -271,7 +271,7 @@ mod tests {
             ("kernel /private/tmp isolated", Some("/private/tmp/st-case-3"), tmp, DEFAULT_EXTRA_TEMP_ROOTS, HomeClassification::IsolatedTemp),
             ("kernel /var/tmp isolated", Some("/var/tmp/st-case-4"), tmp, DEFAULT_EXTRA_TEMP_ROOTS, HomeClassification::IsolatedTemp),
             ("kernel /private/var/tmp isolated", Some("/private/var/tmp/st-case-5"), tmp, DEFAULT_EXTRA_TEMP_ROOTS, HomeClassification::IsolatedTemp),
-            ("windows temp path", Some("C:\\SyntheticHome\\AppData\\Local\\Temp\\st"), Path::new("C:\\SyntheticHome\\AppData\\Local\\Temp"), KERNEL_EXTRA_TEMP_ROOTS, HomeClassification::ExplicitHome),
+            ("windows temp path", Some("C:\\SyntheticHome\\AppData\\Local\\Temp\\st"), Path::new("C:\\SyntheticHome\\AppData\\Local\\Temp"), KERNEL_EXTRA_TEMP_ROOTS, if cfg!(windows) { HomeClassification::IsolatedTemp } else { HomeClassification::ExplicitHome }),
             ("windows temp-other path", Some("C:\\SyntheticHome\\AppData\\Local\\Temp-other\\st"), Path::new("C:\\SyntheticHome\\AppData\\Local\\Temp"), KERNEL_EXTRA_TEMP_ROOTS, HomeClassification::ExplicitHome),
         ];
         for (name, st_home, temp_root, extra, expected) in cases {

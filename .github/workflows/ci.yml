@@ -28,11 +28,12 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/ui/package-lock.json
 
-      - name: Install, type-check, build, and test Web UI
+      - name: Install, type-check, lint, build, and test Web UI
         working-directory: desktop/ui
         run: |
           npm ci
           npx --no-install tsc -b
+          npm run lint
           npm run build
           npm test
 
@@ -58,6 +59,106 @@ jobs:
 
       - name: Run team rules export tests
         run: python3 -B scripts/export_team_rules_test.py
+
+      - name: Check API inventory is up to date
+        run: |
+          python3 -B scripts/gen_api_inventory.py
+          git diff --exit-code docs/API-INVENTORY.md
+
+      - name: Check workspace version alignment
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          tauri_ver = json.loads(
+              Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
+          )["version"]
+          if cargo_ver != tauri_ver:
+              sys.exit(f"Cargo.toml ({cargo_ver}) != tauri.conf.json ({tauri_ver})")
+
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          expected_pkgs = {
+              "shutong-cli",
+              "shutong-client",
+              "shutong-home",
+              "shutong-kernel",
+              "shutong-mcp",
+              "shutong-session",
+          }
+          found = {}
+          for pkg in lock.get("package", []):
+              name = pkg.get("name")
+              if name in expected_pkgs:
+                  found[name] = pkg.get("version")
+
+          missing = sorted(expected_pkgs - set(found))
+          if missing:
+              sys.exit(f"Missing workspace packages in Cargo.lock: {missing}")
+          mismatched = {k: v for k, v in sorted(found.items()) if v != cargo_ver}
+          if mismatched:
+              sys.exit(f"Cargo.lock version mismatch (expected {cargo_ver}): {mismatched}")
+
+          print(f"Version alignment OK: {cargo_ver} ({len(found)} workspace packages)")
+          PY
+
+  docs-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install docs dependencies
+        run: npm --prefix docs ci
+
+      - name: Build VitePress docs
+        env:
+          DOCS_BASE: /shutong/
+        run: npm --prefix docs run build
+
+  tauri-desktop:
+    runs-on: ubuntu-latest
+    env:
+      ST_VAULT: "0"
+      ST_AUTH_MIRROR: "0"
+      TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Tauri Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Check Tauri desktop crate
+        working-directory: desktop/src-tauri
+        run: cargo check --locked --all-targets
+
+      - name: Run Tauri desktop lib tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib
 
   rust-workspace:
     runs-on: ubuntu-latest
@@ -96,6 +197,12 @@ jobs:
             -p shutong-session \
             --all-targets
 
+      - name: Build and smoke-test lightweight release binaries without UI dist
+        run: |
+          cargo build --locked --release -p shutong-cli --bin st-cli -p shutong-mcp --bin st-mcp
+          ./target/release/st-cli --version
+          ./target/release/st-mcp --version
+
       - name: Build Web UI for kernel embedding
         working-directory: desktop/ui
         run: |
@@ -107,3 +214,15 @@ jobs:
 
       - name: Run Rust workspace tests
         run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Verify st-kernel --version has no storage side effects
+        run: |
+          cargo build --locked -p shutong-kernel --bin st-kernel
+          REPO_ROOT="$PWD"
+          TMP_BASE="$(mktemp -d)"
+          mkdir -p "$TMP_BASE/home" "$TMP_BASE/data"
+          OUT="$(cd "$TMP_BASE" && HOME="$TMP_BASE/home" ST_HOME="$TMP_BASE/data" \
+            ST_VAULT=0 ST_AUTH_MIRROR=0 \
+            "$REPO_ROOT/target/debug/st-kernel" --version)"
+          echo "$OUT"
+          test -z "$(ls -A "$TMP_BASE/data")"

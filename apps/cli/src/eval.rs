@@ -2094,7 +2094,12 @@ mod eval_eng_tests {
         const NAME: &str = "Qwen3-Embedding-0.6B-Q4_K_M-imat.gguf";
         let user = std::ffi::OsStr::new("/home/x");
         let repo = format!("/repo/data/models/{NAME}");
-        let prod = format!("/home/x/.shutong/models/{NAME}");
+        let prod = std::path::Path::new("/home/x")
+            .join(".shutong")
+            .join("models")
+            .join(NAME)
+            .to_string_lossy()
+            .to_string();
         // ① ST_HOME 在场：只认 $ST_HOME/models
         assert_eq!(model_candidates_from(Some("/sb/home"), Some(user), &repo),
             vec![format!("/sb/home/models/{NAME}")], "显式 ST_HOME 不旁落");
