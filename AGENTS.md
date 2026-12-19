@@ -35,6 +35,8 @@ Read the matching reference before editing a subsystem:
 - **CLI subcommands, hooks, or client config** → `apps/cli/src/main.rs` and [docs/CLI-GUIDE.md](docs/CLI-GUIDE.md)
 - **Remote proxy auth or security model** → [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md) and [SECURITY.md](SECURITY.md)
 - **Sync protocol, SQLite ownership, or schema** → [docs/SYNC-PROTOCOL.md](docs/SYNC-PROTOCOL.md), [docs/DATA-OWNERSHIP.md](docs/DATA-OWNERSHIP.md), and [docs/STORAGE-EVOLUTION.md](docs/STORAGE-EVOLUTION.md)
+- **Frontend UI components, theme tokens, or styling** → [docs/UI-STYLE-GUIDE.md](docs/UI-STYLE-GUIDE.md)
+- **Backend Rust style, HTTP/SQLite/lock rules, or cross-platform tests** → [docs/BACKEND-CODING-STANDARDS.md](docs/BACKEND-CODING-STANDARDS.md)
 
 ## Invariants
 

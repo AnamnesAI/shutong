@@ -46,6 +46,8 @@ Keep unrelated local changes in their original worktree. Never bring private bra
 
 ## Shortest Path: Add a UI Page
 
+Follow [docs/UI-STYLE-GUIDE.md](docs/UI-STYLE-GUIDE.md) for theme tokens, existing component primitives, interaction patterns, and i18n rules.
+
 1. Create `desktop/ui/src/features/<feature>/<Feature>Page.tsx` (keep pure non-component helpers in `.ts` files to satisfy `react/only-export-components`, and use `import type` / `export type` per `verbatimModuleSyntax`).
 2. Add user-facing text keys in `desktop/ui/src/i18n/locales/en.ts` and `desktop/ui/src/i18n/locales/zh-CN.ts` (avoid hardcoded CJK in components).
 3. Wire navigation in `desktop/ui/src/App.tsx` (or re-export from `desktop/ui/src/workspace.tsx` if keeping compatibility). Do **not** import from `workspace.tsx` inside `features/` or `shared/`.
@@ -55,6 +57,8 @@ Keep unrelated local changes in their original worktree. Never bring private bra
    ```
 
 ## Shortest Path: Add a Kernel HTTP Endpoint
+
+Follow [docs/BACKEND-CODING-STANDARDS.md](docs/BACKEND-CODING-STANDARDS.md) for crate boundaries, auth/rate-limit ordering, read-only discipline, locking, and cross-platform path rules.
 
 1. Add the handler in `apps/kernel/src/http/<domain>.rs` (new module exported via `apps/kernel/src/http/mod.rs`) using explicit `crate::*` imports. Keep blocking DB/disk work inside `tokio::task::spawn_blocking`, and never hold a SQLite transaction across `.await`.
 2. Register the `.route("/api/...", ...)` in `apps/kernel/src/lib.rs` (preserving existing middleware order: inner `http_log_mw`, outer `remote_auth_mw`).
