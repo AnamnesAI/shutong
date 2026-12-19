@@ -65,7 +65,7 @@ flowchart TD
     Script["运维脚本：scripts/deploy_kernel.sh"] --> RP["还原点目录 ($ST_HOME/backups/upgrades/)"]
     Tauri --> Core
     Core --> RP
-    Core --> Lock["静默互斥锁 ($ST_HOME/.upgrade.lock)"]
+    Core --> Lock["静默互斥锁 ($ST_HOME/backups/upgrades/.upgrade.lock)"]
     WD["看门狗 / 定时备份调度"] -. "检测到有效锁即跳过" .-> Lock
     Core --> Bins["程序目录 (st-kernel / st-cli / st-mcp + .bundle-manifest.json)"]
     Core --> Data["数据目录 (kernel.db / memory.db / config.json / ontology.json)"]
@@ -342,12 +342,12 @@ stateDiagram-v2
 | Command | 入参 | 返回/行为 |
 |---|---|---|
 | `upgrade_get_status` | — | 聚合本地 App 版本、`.bundle-manifest.json`、通道配置与 Kernel `/api/v2/upgrade/status` |
-| `upgrade_set_channel` | `{ channel: "stable" \| "beta", custom_feed_url?: string }` | 持久化更新通道配置（不立即安装） |
-| `upgrade_check` | `{ channel?: string }` | 读取对应通道清单并校验兼容性（不写二进制） |
-| `upgrade_preflight` | `{ target_source }` | 返回磁盘门禁、架构/签名校验、Schema 对比、锁状态及绿/黄/红检查项 |
-| `upgrade_apply` | `{ target_source, create_restore_point: true, allow_downgrade?: boolean }` | 启动原子升级状态机，实时推送 `upgrade://progress` 事件 |
+| `upgrade_set_channel` | `{ channel: "stable" \| "beta", customFeedUrl?: string \| null }` | 持久化更新通道配置（仅 `https://`，不立即安装） |
+| `upgrade_check` | `{ channel?: string }` | 读取对应通道清单并校验兼容性（仅 `https://`、禁重定向、限 1 MiB，不写二进制） |
+| `upgrade_preflight` | `{ targetSource: string, allowDowngrade?: boolean }` | 返回磁盘门禁、架构/签名校验、Schema 对比、锁状态及绿/黄/红检查项 |
+| `upgrade_apply` | `{ targetSource: string, createRestorePoint?: boolean, allowDowngrade?: boolean }` | 启动原子升级状态机，实时推送 `upgrade://progress` 事件 |
 | `upgrade_list_restore_points` | — | 列出本地还原点元数据与占用空间（保护当前版本与最新 1 份） |
-| `upgrade_rollback` | `{ id: string, mode: "bin_only" \| "bin_and_data", confirm_data_loss?: boolean }` | 执行手动还原（强制先建 `pre-rollback` 快照） |
+| `upgrade_rollback` | `{ id: string, mode: "bin_only" \| "bin_and_data", confirmDataLoss?: boolean }` | 执行手动还原（强制先建 `pre-rollback` 快照） |
 | `upgrade_delete_restore_point` | `{ id: string }` | 仅允许删除非受保护的旧还原点 |
 | `backup_get_status` | — | 读取定时备份状态与归档列表 |
 | `backup_run_now` | `{ kind: "daily" \| "kernel" \| "all" }` | 异步触发一次本地备份并推送进度 |
@@ -380,7 +380,7 @@ stateDiagram-v2
 | `st-cli upgrade rollback <id> [--mode bin-only\|bin-and-data] [--yes]` | 一键回退到指定还原点 | `0` 成功，`20` 需人工介入 |
 | `st-cli upgrade prune [--keep 3] [--dry-run]` | 滚动清理超额非受保护还原点 | `0` 成功 |
 
-`scripts/deploy_kernel.sh` 在阶段一保持向后兼容，其备份结构与 `restore-point.json` 对齐，供已有运维习惯平滑过渡。
+`scripts/deploy_kernel.sh` 在阶段一保持向后兼容，已对齐 `.upgrade.lock` 与 `.bundle-manifest.json`；完整的 `restore-point.json` 冷快照与双回滚由 `st-cli upgrade` / Tauri 桌面端提供，阶段二视需要进一步统一。
 
 ---
 
@@ -447,7 +447,7 @@ stateDiagram-v2
 
 1. 新增 `crates/shutong-upgrade`：实现 `RestorePoint`、`clonefile`/拷贝快照引擎、磁盘门禁、`.upgrade.lock`、状态机与自动双回滚。
 2. 扩展 `apps/kernel`：提供只读 `GET /api/v2/upgrade/status`。
-3. 扩展 `apps/cli`：新增 `st-cli upgrade {status,preflight,apply,list,rollback,prune}`，并让 `scripts/deploy_kernel.sh` 对齐 `.upgrade.lock` 与还原点清单。
+3. 扩展 `apps/cli`：新增 `st-cli upgrade {status,check,preflight,apply,list,rollback,prune}`，并让 `scripts/deploy_kernel.sh` 对齐 `.upgrade.lock` 与 `.bundle-manifest.json`。
 4. 升级 `desktop/src-tauri`：接通 Tauri Commands 与 `upgrade://progress` 事件；收口 `sync_bundle_bins`。
 5. 新增 `desktop/ui/src/features/settings/VersionPage.tsx` 并挂载到 `SettingsPage` 侧栏 `'version'`，补齐 en/zh i18n。
 6. 补齐看门狗与 `backup_shutong.py` 的 `.upgrade.lock` 静默检测。

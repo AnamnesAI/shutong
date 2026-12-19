@@ -17,21 +17,28 @@ pub use manifest::{
 };
 pub use snapshot::{
     check_disk_gate, copy_or_clone_file, create_restore_point, delete_restore_point,
-    detect_cow_supported, disk_free_bytes, list_restore_points, prune_restore_points,
+    detect_cow_supported, disk_free_bytes, has_non_empty_sqlite_sidecar,
+    inspect_db_rollback_state, list_restore_points, prune_restore_points,
     read_sqlite_user_version, restore_bins, restore_data, stage_and_swap_bins,
-    verify_restore_point, DiskGateResult, PruneReport,
+    try_checkpoint_sqlite_wal, verify_restore_point, DbRollbackCheck, DiskGateResult, PruneReport,
+    RestoreDataError,
 };
 pub use state_machine::{
-    apply_exit_code, apply_upgrade, manual_rollback, preflight, ApplyOutcome, ApplyRequest,
-    CheckItem, CheckSeverity, MacOsLaunchdController, PreflightReport, RollbackMode,
-    RollbackRequest, RuntimeProbe, ServiceController, UpgradePhase, UpgradeProgress,
+    apply_exit_code, apply_upgrade, manual_rollback, preflight, probe_local_http_runtime,
+    ApplyOutcome, ApplyRequest, CheckItem, CheckSeverity, MacOsLaunchdController,
+    PreflightReport, RollbackMode, RollbackRequest, RuntimeProbe, ServiceController, UpgradePhase,
+    UpgradeProgress,
 };
 
 use chrono::Utc;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const BIN_NAMES: [&str; 3] = ["st-kernel", "st-cli", "st-mcp"];
 pub const DATA_FILES: [&str; 4] = ["kernel.db", "memory.db", "config.json", "ontology.json"];
@@ -42,13 +49,16 @@ pub const RESTORE_POINT_FILE: &str = "restore-point.json";
 pub const UPGRADE_LOCK_FILE: &str = ".upgrade.lock";
 
 /// Credentials and secret files that must never be copied into normal restore points.
-pub const EXCLUDED_SECRET_FILES: [&str; 7] = [
+pub const EXCLUDED_SECRET_FILES: [&str; 10] = [
     "auth.json",
     "llm.json",
     "model_slots.json",
     "remote_access.json",
     "tokens.json",
     "cli_token",
+    ".cli_token",
+    ".cli_token.mirror",
+    "client.json",
     "root-password",
 ];
 
@@ -63,31 +73,47 @@ pub const CURRENT_KNOWN_SCHEMA_VERSION: i32 = 12;
 #[derive(Debug, Clone)]
 pub struct UpgradePaths {
     pub st_home: PathBuf,
+    pub kernel_db: PathBuf,
+    pub memory_db: PathBuf,
     pub bin_dir: PathBuf,
     pub upgrades_dir: PathBuf,
+    pub lock_dir: PathBuf,
     pub backups_dir: PathBuf,
 }
 
 impl UpgradePaths {
     pub fn new(st_home: PathBuf, bin_dir: PathBuf, backups_dir: PathBuf) -> Self {
+        let kernel_db = st_home.join("kernel.db");
+        Self::with_kernel_db(st_home, kernel_db, bin_dir, backups_dir)
+    }
+
+    pub fn with_kernel_db(
+        st_home: PathBuf,
+        kernel_db: PathBuf,
+        bin_dir: PathBuf,
+        backups_dir: PathBuf,
+    ) -> Self {
+        let memory_db = st_home.join("memory.db");
         let upgrades_dir = st_home.join("backups").join("upgrades");
+        let lock_dir = upgrades_dir.clone();
         Self {
             st_home,
+            kernel_db,
+            memory_db,
             bin_dir,
             upgrades_dir,
+            lock_dir,
             backups_dir,
         }
     }
 
     pub fn from_env() -> Self {
         let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let st_home = std::env::var_os("ST_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".shutong"));
+        let resolved = shutong_home::resolve_data_paths_current();
         let bin_dir = std::env::var_os("ST_BIN_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -96,16 +122,36 @@ impl UpgradePaths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("Backups").join("shutong"));
-        Self::new(st_home, bin_dir, backups_dir)
+        let mut paths = Self::with_kernel_db(
+            resolved.data_root,
+            resolved.kernel_db,
+            bin_dir,
+            backups_dir,
+        );
+        paths.memory_db = resolved.memory_db;
+        if let Some(lock_override) = std::env::var_os("ST_UPGRADE_LOCK_DIR")
+            .or_else(|| std::env::var_os("ST_DEPLOY_LOCK_DIR"))
+            .filter(|v| !v.is_empty())
+        {
+            paths.lock_dir = PathBuf::from(lock_override);
+        }
+        paths
     }
 
     pub fn lock_path(&self) -> PathBuf {
-        self.upgrades_dir.join(UPGRADE_LOCK_FILE)
+        self.lock_dir.join(UPGRADE_LOCK_FILE)
     }
 
     pub fn channel_config_path(&self) -> PathBuf {
         self.st_home.join(CHANNEL_CONFIG_FILE)
     }
+}
+
+/// Append a SQLite sidecar suffix (`-wal`, `-shm`, `-journal`) directly to `db_path`.
+pub fn db_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn default_bin_dir(home: &Path) -> PathBuf {
@@ -166,7 +212,11 @@ pub fn is_safe_id(id: &str) -> bool {
 }
 
 pub fn is_excluded_secret_name(name: &str) -> bool {
-    EXCLUDED_SECRET_FILES.contains(&name) || name.ends_with(".key")
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    EXCLUDED_SECRET_FILES.contains(&lower.as_str())
+        || lower.ends_with(".key")
+        || lower.ends_with(".pem")
 }
 
 /// Join `rel` under `base` while rejecting absolute paths, `..`, and escaping symlinks.
@@ -242,10 +292,17 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<()
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
     }
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp = parent.join(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
+        std::process::id(),
+        nanos,
+        seq
     ));
     {
         let mut f = OpenOptions::new()

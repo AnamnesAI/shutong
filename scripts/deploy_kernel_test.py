@@ -202,8 +202,11 @@ echo "{marker}"
         skip_proc=True,
     ):
         env = os.environ.copy()
+        sandbox_root = os.path.dirname(self.bk_dir)
         env.update(
             {
+                "ST_HOME": os.path.join(sandbox_root, "st_home"),
+                "ST_DEPLOY_LOCK_DIR": os.path.join(sandbox_root, "upgrade_locks"),
                 "ST_DEPLOY_SRC": src or self.src_new,
                 "ST_DEPLOY_BIN": self.bin_dir,
                 "ST_DEPLOY_BK": self.bk_dir,

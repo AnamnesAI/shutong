@@ -68,7 +68,7 @@ fn parse_backup_naive(name: &str, prefix: &str) -> Option<chrono::NaiveDateTime>
 
 fn parse_backup_stamp_iso(name: &str, prefix: &str) -> Option<String> {
     let dt = parse_backup_naive(name, prefix)?;
-    Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    Some(dt.format("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
 fn parse_backup_epoch(name: &str, prefix: &str) -> Option<i64> {
@@ -132,6 +132,11 @@ pub(crate) fn build_upgrade_status(paths: &UpgradePaths, kernel_version: &str, b
 
     let manifest_bid = manifest.as_ref().and_then(|m| m.build_id.clone());
     let manifest_ver = manifest.as_ref().map(|m| m.version.clone());
+    if let Some(ref mv) = manifest_ver {
+        if mv != kernel_version {
+            bins_consistent = false;
+        }
+    }
     if let Some(ref mb) = manifest_bid {
         if mb != build_id {
             bins_consistent = false;
@@ -145,13 +150,12 @@ pub(crate) fn build_upgrade_status(paths: &UpgradePaths, kernel_version: &str, b
         "mismatch"
     };
 
-    let kdb_path = paths.st_home.join("kernel.db");
-    let mdb_path = paths.st_home.join("memory.db");
-    let kdb_bytes = file_size_or_zero(&kdb_path);
-    let mdb_bytes = file_size_or_zero(&mdb_path);
-    let kernel_schema_version = read_sqlite_user_version(&kdb_path)
-        .unwrap_or(crate::conn::CURRENT_SCHEMA_VERSION);
-    let memory_schema_version = read_sqlite_user_version(&mdb_path).unwrap_or(0);
+    let kdb_path = &paths.kernel_db;
+    let mdb_path = &paths.memory_db;
+    let kdb_bytes = file_size_or_zero(kdb_path);
+    let mdb_bytes = file_size_or_zero(mdb_path);
+    let kernel_schema_version = read_sqlite_user_version(kdb_path);
+    let memory_schema_version = read_sqlite_user_version(mdb_path);
     let free_bytes = disk_free_bytes(&paths.st_home).unwrap_or(0);
     let cow_supported = detect_cow_supported(&paths.upgrades_dir);
     let disk_gate = check_disk_gate(free_bytes, kdb_bytes, mdb_bytes, cow_supported);
@@ -211,9 +215,7 @@ pub(crate) async fn upgrade_status_api(
     }
 
     let res = tokio::task::spawn_blocking(|| {
-        let defaults = UpgradePaths::from_env();
-        let resolved = shutong_home::resolve_data_paths_current();
-        let paths = UpgradePaths::new(resolved.data_root, defaults.bin_dir, defaults.backups_dir);
+        let paths = UpgradePaths::from_env();
         let build_id = crate::conn::runtime_build_id();
         build_upgrade_status(&paths, env!("CARGO_PKG_VERSION"), &build_id)
     })
@@ -262,13 +264,54 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_status_handler_rejects_identity_principal() {
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _lock = crate::rules_api::ST_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = EnvGuard(
+            ["ST_HOME", "ST_KERNEL_DB", "ST_BIN_DIR", "ST_BACKUPS_DIR"]
+                .into_iter()
+                .map(|k| (k, std::env::var_os(k)))
+                .collect(),
+        );
+        let root = std::env::temp_dir().join(format!(
+            "st-kernel-upgrade-handler-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let st_home = root.join("st_home");
+        let bin_dir = root.join("bin");
+        let backups_dir = root.join("backups");
+        fs::create_dir_all(&st_home).unwrap();
+        std::env::set_var("ST_HOME", &st_home);
+        std::env::remove_var("ST_KERNEL_DB");
+        std::env::set_var("ST_BIN_DIR", &bin_dir);
+        std::env::set_var("ST_BACKUPS_DIR", &backups_dir);
+
         assert!(!crate::auth::identity_api_allowed(
             &axum::http::Method::GET,
             "/api/v2/upgrade/status"
         ));
         let uri: axum::http::Uri = "/api/v2/upgrade/status".parse().unwrap();
-        // Verify local owner path (no identity principal) returns 200 OK.
+        // Verify local owner path (no identity principal) returns 200 OK without creating dirs.
         let resp = upgrade_status_api(HeaderMap::new(), uri).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            !st_home.join("backups").exists(),
+            "GET /api/v2/upgrade/status must not create directories or probe files"
+        );
+        drop(saved);
+        let _ = fs::remove_dir_all(&root);
     }
 }

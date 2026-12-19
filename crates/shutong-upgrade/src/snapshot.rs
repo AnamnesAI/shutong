@@ -6,14 +6,18 @@ use crate::manifest::{
     SnapshotMode, TargetMeta,
 };
 use crate::{
-    ensure_dir_private, is_excluded_secret_name, is_safe_id, now_rfc3339, safe_join_under,
-    set_mode, UpgradePaths, BIN_NAMES, DATA_FILES, DB_FILES, GIB, RESTORE_POINT_SCHEMA_VERSION,
+    db_sidecar_path, ensure_dir_private, is_excluded_secret_name, is_safe_id, now_rfc3339,
+    safe_join_under, set_mode, UpgradePaths, BIN_NAMES, DATA_FILES, GIB,
+    RESTORE_POINT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskGateResult {
@@ -30,6 +34,183 @@ pub struct PruneReport {
     pub dry_run: bool,
     pub removed: Vec<String>,
     pub protected: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbRollbackCheck {
+    pub requires_data_restore: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreDataError {
+    pub preserved_failed_files: Vec<PathBuf>,
+    pub message: String,
+}
+
+impl fmt::Display for RestoreDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for RestoreDataError {}
+
+fn data_file_live_path(paths: &UpgradePaths, name: &str) -> Result<PathBuf, String> {
+    match name {
+        "kernel.db" => Ok(paths.kernel_db.clone()),
+        "memory.db" => Ok(paths.memory_db.clone()),
+        other => safe_join_under(&paths.st_home, Path::new(other)),
+    }
+}
+
+/// Return the path of a non-empty `-wal` or `-journal` sidecar for `db_path`, if any.
+pub fn has_non_empty_sqlite_sidecar(db_path: &Path) -> Option<PathBuf> {
+    for suffix in ["-wal", "-journal"] {
+        let sidecar = db_sidecar_path(db_path, suffix);
+        if let Ok(meta) = fs::metadata(&sidecar) {
+            if meta.is_file() && meta.len() > 0 {
+                return Some(sidecar);
+            }
+        }
+    }
+    None
+}
+
+fn find_sqlite3_bin() -> &'static str {
+    if Path::new("/usr/bin/sqlite3").is_file() {
+        "/usr/bin/sqlite3"
+    } else {
+        "sqlite3"
+    }
+}
+
+/// Ensure a stopped SQLite database has no uncheckpointed `-wal` or `-journal` content.
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` via `sqlite3` (5s timeout) when a non-empty sidecar
+/// exists, then fails closed if any non-empty `-wal` or `-journal` remains.
+pub fn try_checkpoint_sqlite_wal(db_path: &Path) -> Result<(), String> {
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    let Some(sidecar) = has_non_empty_sqlite_sidecar(db_path) else {
+        return Ok(());
+    };
+    let mut child = Command::new(find_sqlite3_bin())
+        .arg(db_path)
+        .arg("PRAGMA busy_timeout=2000; PRAGMA wal_checkpoint(TRUNCATE);")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Database {} has non-empty sidecar {} and sqlite3 checkpoint could not start: {e}",
+                db_path.display(),
+                sidecar.display()
+            )
+        })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let mut stderr = String::new();
+                    if let Some(mut err_pipe) = child.stderr.take() {
+                        let _ = err_pipe.read_to_string(&mut stderr);
+                    }
+                    return Err(format!(
+                        "WAL checkpoint failed for {}: {}",
+                        db_path.display(),
+                        stderr.trim()
+                    ));
+                }
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "WAL checkpoint timed out for {} (sidecar {})",
+                        db_path.display(),
+                        sidecar.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Failed waiting for WAL checkpoint on {}: {e}",
+                    db_path.display()
+                ));
+            }
+        }
+    }
+    if let Some(rem) = has_non_empty_sqlite_sidecar(db_path) {
+        return Err(format!(
+            "Non-empty SQLite sidecar remains after checkpoint: {}",
+            rem.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluate whether a database requires cold-snapshot restoration on automatic rollback.
+/// Fails safe (returns `requires_data_restore = true`) on non-empty WAL/journal, missing DB
+/// that existed in snapshot, corrupt/unreadable header, or advanced `user_version`.
+pub fn inspect_db_rollback_state(
+    db_path: &Path,
+    baseline_schema: i32,
+    existed_in_snapshot: bool,
+) -> DbRollbackCheck {
+    if let Some(sidecar) = has_non_empty_sqlite_sidecar(db_path) {
+        return DbRollbackCheck {
+            requires_data_restore: true,
+            reason: Some(format!(
+                "Non-empty SQLite sidecar present: {}",
+                sidecar.display()
+            )),
+        };
+    }
+    if !db_path.exists() {
+        if existed_in_snapshot {
+            return DbRollbackCheck {
+                requires_data_restore: true,
+                reason: Some(format!(
+                    "Database missing after upgrade attempt: {}",
+                    db_path.display()
+                )),
+            };
+        }
+        return DbRollbackCheck {
+            requires_data_restore: false,
+            reason: None,
+        };
+    }
+    let Some(cur_ver) = read_sqlite_user_version(db_path) else {
+        return DbRollbackCheck {
+            requires_data_restore: true,
+            reason: Some(format!(
+                "Database header unreadable or corrupt: {}",
+                db_path.display()
+            )),
+        };
+    };
+    if cur_ver > baseline_schema {
+        return DbRollbackCheck {
+            requires_data_restore: true,
+            reason: Some(format!(
+                "Database schema advanced on {} (v{baseline_schema} -> v{cur_ver})",
+                db_path.display()
+            )),
+        };
+    }
+    DbRollbackCheck {
+        requires_data_restore: false,
+        reason: None,
+    }
 }
 
 /// Read SQLite `PRAGMA user_version` directly from bytes 60..64 of the DB header.
@@ -83,31 +264,57 @@ pub fn disk_free_bytes(path: &Path) -> Result<u64, String> {
     }
 }
 
-/// Probe whether `dir` supports zero-cost CoW file cloning (`cp -c` on macOS APFS).
+/// Detect whether the filesystem holding `dir` supports CoW file cloning (strictly read-only).
+/// Never creates directories or writes probe files.
 pub fn detect_cow_supported(dir: &Path) -> bool {
+    let mut probe = dir;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if p != probe => probe = p,
+            _ => break,
+        }
+    }
     #[cfg(target_os = "macos")]
     {
-        if fs::create_dir_all(dir).is_err() {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
             return false;
         }
-        let pid = std::process::id();
-        let src = dir.join(format!(".shutong-cow-probe-src-{pid}"));
-        let dst = dir.join(format!(".shutong-cow-probe-dst-{pid}"));
-        let ok = fs::write(&src, b"probe").is_ok()
-            && std::process::Command::new("/bin/cp")
-                .args(["-c"])
-                .arg(&src)
-                .arg(&dst)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-        let _ = fs::remove_file(&src);
-        let _ = fs::remove_file(&dst);
-        ok
+        let fs_type = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        fs_type
+            .to_str()
+            .map(|s| s.eq_ignore_ascii_case("apfs"))
+            .unwrap_or(false)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = dir;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+        const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+        const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+        let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return false;
+        }
+        matches!(
+            stat.f_type as u64,
+            BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | BCACHEFS_SUPER_MAGIC
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = probe;
         false
     }
 }
@@ -269,13 +476,39 @@ pub fn create_restore_point(
             let _ = copy_or_clone_file(&mf_src, &mf_dst)?;
         }
 
+        // Ensure cold SQLite databases have no uncheckpointed WAL/journal sidecars.
+        for db in [&paths.kernel_db, &paths.memory_db] {
+            try_checkpoint_sqlite_wal(db)?;
+        }
+
+        let kernel_schema = if paths.kernel_db.is_file() {
+            read_sqlite_user_version(&paths.kernel_db).ok_or_else(|| {
+                format!(
+                    "Cannot read SQLite user_version from {}",
+                    paths.kernel_db.display()
+                )
+            })?
+        } else {
+            0
+        };
+        let memory_schema = if paths.memory_db.is_file() {
+            read_sqlite_user_version(&paths.memory_db).ok_or_else(|| {
+                format!(
+                    "Cannot read SQLite user_version from {}",
+                    paths.memory_db.display()
+                )
+            })?
+        } else {
+            0
+        };
+
         let mut data_digests = BTreeMap::new();
         let mut total_logical_bytes: u64 = 0;
         for name in DATA_FILES {
             if is_excluded_secret_name(name) {
                 continue;
             }
-            let src = safe_join_under(&paths.st_home, Path::new(name))?;
+            let src = data_file_live_path(paths, name)?;
             if !src.is_file() {
                 continue;
             }
@@ -290,8 +523,6 @@ pub fn create_restore_point(
             data_digests.insert(name.to_string(), digest);
         }
 
-        let kernel_schema = read_sqlite_user_version(&paths.st_home.join("kernel.db")).unwrap_or(0);
-        let memory_schema = read_sqlite_user_version(&paths.st_home.join("memory.db")).unwrap_or(0);
         let snapshot_mode = if used_cow {
             SnapshotMode::ColdCow
         } else {
@@ -342,6 +573,17 @@ pub fn create_restore_point(
 /// Verify restore-point metadata, binary digests, data digests, and path containment.
 pub fn verify_restore_point(rp_dir: &Path) -> Result<RestorePoint, String> {
     let rp = read_restore_point(rp_dir)?;
+    if !is_safe_id(&rp.id) {
+        return Err(format!("Unsafe restore point id in metadata: {}", rp.id));
+    }
+    if let Some(dir_name) = rp_dir.file_name().and_then(|n| n.to_str()) {
+        if dir_name != rp.id {
+            return Err(format!(
+                "Restore point directory name '{dir_name}' does not match metadata id '{}'",
+                rp.id
+            ));
+        }
+    }
     let bin_dir = safe_join_under(rp_dir, Path::new("bin"))?;
     for name in BIN_NAMES {
         let expected = rp
@@ -362,6 +604,11 @@ pub fn verify_restore_point(rp_dir: &Path) -> Result<RestorePoint, String> {
     for (name, expected) in &rp.data.files {
         if is_excluded_secret_name(name) {
             return Err(format!("Restore point illegally contains secret file: {name}"));
+        }
+        if !DATA_FILES.contains(&name.as_str()) {
+            return Err(format!(
+                "Restore point contains unexpected non-allowlisted data file: {name}"
+            ));
         }
         let p = safe_join_under(&data_dir, Path::new(name))?;
         let actual = sha256_file(&p)?;
@@ -439,29 +686,45 @@ where
         if dst.exists() {
             let _ = fs::remove_file(bak);
             if let Err(e) = fs::rename(dst, bak) {
-                rollback_swap(&swapped, &backed_up, &staged);
-                return Err(format!("Backup rename failed for {name}: {e}"));
+                let rb = rollback_swap(&swapped, &backed_up, &staged);
+                return Err(format_swap_error(&format!("Backup rename failed for {name}: {e}"), rb));
             }
             backed_up.push((dst.clone(), bak.clone()));
         }
         if let Err(e) = fs::rename(tmp, dst) {
-            rollback_swap(&swapped, &backed_up, &staged);
-            return Err(format!("Swap rename failed for {name}: {e}"));
+            let rb = rollback_swap(&swapped, &backed_up, &staged);
+            return Err(format_swap_error(&format!("Swap rename failed for {name}: {e}"), rb));
         }
         swapped.push(dst.clone());
     }
 
     // Recompute manifest from live binaries (captures post-resign digests accurately).
-    let live_manifest = BundleManifest::from_dir(bin_dir, &manifest.version, manifest.build_id.clone())?
-        .ok_or_else(|| "Missing live binary after swap".to_string())?;
+    let live_manifest = match BundleManifest::from_dir(bin_dir, &manifest.version, manifest.build_id.clone()) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            let rb = rollback_swap(&swapped, &backed_up, &staged);
+            return Err(format_swap_error("Missing live binary after swap", rb));
+        }
+        Err(e) => {
+            let rb = rollback_swap(&swapped, &backed_up, &staged);
+            return Err(format_swap_error(&format!("Failed to hash swapped binaries: {e}"), rb));
+        }
+    };
     if let Err(e) = live_manifest.write(bin_dir) {
-        rollback_swap(&swapped, &backed_up, &staged);
-        return Err(e);
+        let rb = rollback_swap(&swapped, &backed_up, &staged);
+        return Err(format_swap_error(&e, rb));
     }
     for (_, bak) in backed_up {
         let _ = fs::remove_file(bak);
     }
     Ok(())
+}
+
+fn format_swap_error(primary: &str, rollback_res: Result<(), String>) -> String {
+    match rollback_res {
+        Ok(()) => primary.to_string(),
+        Err(rb_err) => format!("SWAP_ROLLBACK_FAILED: {primary}; rollback error: {rb_err}"),
+    }
 }
 
 fn cleanup_new(staged: &[(&str, PathBuf, PathBuf, PathBuf)], extra: Option<&Path>) {
@@ -477,14 +740,24 @@ fn rollback_swap(
     swapped: &[PathBuf],
     backed_up: &[(PathBuf, PathBuf)],
     staged: &[(&str, PathBuf, PathBuf, PathBuf)],
-) {
+) -> Result<(), String> {
+    let mut errs = Vec::new();
     for s in swapped {
-        let _ = fs::remove_file(s);
+        if let Err(e) = fs::remove_file(s) {
+            errs.push(format!("remove {}: {e}", s.display()));
+        }
     }
     for (orig, bak) in backed_up.iter().rev() {
-        let _ = fs::rename(bak, orig);
+        if let Err(e) = fs::rename(bak, orig) {
+            errs.push(format!("restore {} -> {}: {e}", bak.display(), orig.display()));
+        }
     }
     cleanup_new(staged, None);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
 }
 
 /// Restore binaries from a verified restore point into `bin_dir`.
@@ -508,50 +781,121 @@ where
     stage_and_swap_bins(&src_dir, bin_dir, &manifest, verify_fn, resign_fn)
 }
 
-/// Restore cold data files from `rp_dir/data` into `st_home`.
-/// Existing DB files (and `-wal` / `-shm` sidecars) are renamed to `*.failed-<ts>` for evidence.
-/// Credential/secret files are never touched.
+/// Restore cold data files from `rp_dir/data` into `paths`.
+/// Phase 1 stages and verifies every SHA-256 against `restore-point.json` BEFORE moving any live DB.
+/// Phase 2 preserves existing DB files and `-wal`/`-shm`/`-journal` sidecars as `*.failed-<ts>`.
+/// Phase 3 atomically renames staged files into live paths.
+/// Credential/secret files and non-allowlisted names are strictly rejected.
 pub fn restore_data(
     rp_dir: &Path,
-    st_home: &Path,
+    paths: &UpgradePaths,
     ts_slug: &str,
-) -> Result<Vec<PathBuf>, String> {
-    let rp = read_restore_point(rp_dir)?;
-    let data_src_dir = safe_join_under(rp_dir, Path::new("data"))?;
-    let mut preserved = Vec::new();
+) -> Result<Vec<PathBuf>, RestoreDataError> {
+    let err_empty = |message: String| RestoreDataError {
+        preserved_failed_files: Vec::new(),
+        message,
+    };
+    let rp = read_restore_point(rp_dir).map_err(err_empty)?;
+    let data_src_dir = safe_join_under(rp_dir, Path::new("data")).map_err(err_empty)?;
 
-    // Preserve active DB files and sidecars before restoring.
-    for db in DB_FILES {
-        for suffix in ["", "-wal", "-shm"] {
-            let live = st_home.join(format!("{db}{suffix}"));
+    // Phase 1: validate allowlist and stage all restore files + verify SHA-256 BEFORE touching live DBs.
+    let mut staged_items: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let cleanup_staged = |items: &[(String, PathBuf, PathBuf)]| {
+        for (_, tmp, _) in items {
+            let _ = fs::remove_file(tmp);
+        }
+    };
+    for (name, expected) in &rp.data.files {
+        if is_excluded_secret_name(name) {
+            cleanup_staged(&staged_items);
+            return Err(err_empty(format!(
+                "Refusing to restore excluded secret file: {name}"
+            )));
+        }
+        if !DATA_FILES.contains(&name.as_str()) {
+            cleanup_staged(&staged_items);
+            return Err(err_empty(format!(
+                "Refusing to restore non-allowlisted data file: {name}"
+            )));
+        }
+        let src = safe_join_under(&data_src_dir, Path::new(name)).map_err(|e| {
+            cleanup_staged(&staged_items);
+            err_empty(e)
+        })?;
+        let dst = data_file_live_path(paths, name).map_err(|e| {
+            cleanup_staged(&staged_items);
+            err_empty(e)
+        })?;
+        let parent = dst.parent().ok_or_else(|| {
+            cleanup_staged(&staged_items);
+            err_empty(format!("Destination has no parent: {}", dst.display()))
+        })?;
+        ensure_dir_private(parent).map_err(|e| {
+            cleanup_staged(&staged_items);
+            err_empty(e)
+        })?;
+        let tmp = parent.join(format!(".{name}.restore-tmp.{}", std::process::id()));
+        if let Err(e) = copy_or_clone_file(&src, &tmp) {
+            cleanup_staged(&staged_items);
+            let _ = fs::remove_file(&tmp);
+            return Err(err_empty(e));
+        }
+        let actual = match sha256_file(&tmp) {
+            Ok(d) => d,
+            Err(e) => {
+                cleanup_staged(&staged_items);
+                let _ = fs::remove_file(&tmp);
+                return Err(err_empty(e));
+            }
+        };
+        if actual != *expected {
+            cleanup_staged(&staged_items);
+            let _ = fs::remove_file(&tmp);
+            return Err(err_empty(format!(
+                "Staged restore checksum mismatch for {name}: expected {}, got {}",
+                expected.sha256, actual.sha256
+            )));
+        }
+        set_mode(&tmp, 0o600);
+        staged_items.push((name.clone(), tmp, dst));
+    }
+
+    // Phase 2: preserve active DB files and sidecars before committing staged replacements.
+    let mut preserved = Vec::new();
+    for db in [&paths.kernel_db, &paths.memory_db] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let live = db_sidecar_path(db, suffix);
             if live.exists() {
-                let failed = st_home.join(format!("{db}{suffix}.failed-{ts_slug}"));
-                fs::rename(&live, &failed).map_err(|e| {
-                    format!(
-                        "Failed to preserve {} -> {}: {e}",
-                        live.display(),
-                        failed.display()
-                    )
-                })?;
+                let failed = db_sidecar_path(&live, &format!(".failed-{ts_slug}"));
+                if let Err(e) = fs::rename(&live, &failed) {
+                    cleanup_staged(&staged_items);
+                    return Err(RestoreDataError {
+                        preserved_failed_files: preserved,
+                        message: format!(
+                            "Failed to preserve {} -> {}: {e}",
+                            live.display(),
+                            failed.display()
+                        ),
+                    });
+                }
                 preserved.push(failed);
             }
         }
     }
 
-    for name in rp.data.files.keys() {
-        if is_excluded_secret_name(name) {
-            return Err(format!("Refusing to restore excluded secret file: {name}"));
+    // Phase 3: atomically move verified staged files into place.
+    for (idx, (name, tmp, dst)) in staged_items.iter().enumerate() {
+        if let Err(e) = fs::rename(tmp, dst) {
+            cleanup_staged(&staged_items[idx..]);
+            return Err(RestoreDataError {
+                preserved_failed_files: preserved,
+                message: format!(
+                    "Failed to restore {name} -> {}: {e}",
+                    dst.display()
+                ),
+            });
         }
-        let src = safe_join_under(&data_src_dir, Path::new(name))?;
-        let dst = safe_join_under(st_home, Path::new(name))?;
-        let tmp = st_home.join(format!(".{name}.restore-tmp"));
-        copy_or_clone_file(&src, &tmp)?;
-        set_mode(&tmp, 0o600);
-        fs::rename(&tmp, &dst).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("Failed to restore {} -> {}: {e}", src.display(), dst.display())
-        })?;
-        set_mode(&dst, 0o600);
+        set_mode(dst, 0o600);
     }
 
     Ok(preserved)
@@ -578,7 +922,16 @@ pub fn list_restore_points(
         if meta.file_type().is_symlink() {
             continue;
         }
+        let Some(dir_name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_id(dir_name) {
+            continue;
+        }
         if let Ok(rp) = read_restore_point(&p) {
+            if rp.id != dir_name {
+                continue;
+            }
             raw.push(rp);
         }
     }
@@ -684,4 +1037,162 @@ pub fn delete_restore_point(
     let dir = safe_join_under(upgrades_dir, Path::new(id))?;
     fs::remove_dir_all(&dir)
         .map_err(|e| format!("Failed to delete restore point {id}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db_sidecar_path;
+
+    fn write_sqlite_stub(path: &Path, user_version: i32, payload: &[u8]) {
+        let mut bytes = vec![0u8; 100];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        bytes[60..64].copy_from_slice(&user_version.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn detect_cow_supported_never_creates_missing_directories() {
+        let root = std::env::temp_dir().join(format!("st-cow-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let missing = root.join("never").join("created");
+        let _ = detect_cow_supported(&missing);
+        assert!(!root.exists(), "detect_cow_supported must be strictly read-only");
+    }
+
+    #[test]
+    fn inspect_db_rollback_state_fails_safe_on_wal_corrupt_or_missing() {
+        let root = std::env::temp_dir().join(format!("st-wal-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("kernel.db");
+        write_sqlite_stub(&db, 12, b"clean");
+
+        assert!(!inspect_db_rollback_state(&db, 12, true).requires_data_restore);
+        assert!(inspect_db_rollback_state(&db, 11, true).requires_data_restore);
+
+        // Non-empty WAL triggers data restore even if main DB header still says v12.
+        let wal = db_sidecar_path(&db, "-wal");
+        fs::write(&wal, b"pending-wal-frame").unwrap();
+        assert!(inspect_db_rollback_state(&db, 12, true).requires_data_restore);
+        fs::remove_file(&wal).unwrap();
+
+        // Corrupt header triggers data restore.
+        fs::write(&db, b"not-a-sqlite-db").unwrap();
+        assert!(inspect_db_rollback_state(&db, 12, true).requires_data_restore);
+
+        // Missing DB when present in snapshot triggers data restore.
+        fs::remove_file(&db).unwrap();
+        assert!(inspect_db_rollback_state(&db, 12, true).requires_data_restore);
+        assert!(!inspect_db_rollback_state(&db, 12, false).requires_data_restore);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_and_list_reject_id_mismatch_and_non_allowlisted_files() {
+        let root = std::env::temp_dir().join(format!("st-rp-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = UpgradePaths::new(root.join("st_home"), root.join("bin"), root.join("backups"));
+        fs::create_dir_all(&paths.st_home).unwrap();
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        for name in BIN_NAMES {
+            fs::write(paths.bin_dir.join(name), format!("b-{name}")).unwrap();
+        }
+        write_sqlite_stub(&paths.kernel_db, 12, b"k");
+        write_sqlite_stub(&paths.memory_db, 1, b"m");
+
+        let rp = create_restore_point(
+            &paths,
+            "rp-good-1",
+            "upgrade",
+            Channel::Stable,
+            "0.6.237",
+            None,
+            None,
+            TargetMeta {
+                version: "0.6.238".to_string(),
+                build_id: None,
+                target_schema_version: 12,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let good_dir = paths.upgrades_dir.join(&rp.id);
+        assert!(verify_restore_point(&good_dir).is_ok());
+
+        // Rename dir so basename != rp.id -> both verify and list must reject it.
+        let renamed = paths.upgrades_dir.join("rp-renamed-bad");
+        fs::rename(&good_dir, &renamed).unwrap();
+        assert!(verify_restore_point(&renamed).is_err());
+        assert!(list_restore_points(&paths.upgrades_dir, None).is_empty());
+
+        // Restore name, inject non-allowlisted file into metadata -> verify and restore_data reject
+        // BEFORE touching live DB.
+        fs::rename(&renamed, &good_dir).unwrap();
+        let mut tampered = read_restore_point(&good_dir).unwrap();
+        let extra = good_dir.join("data").join("rogue.txt");
+        fs::write(&extra, b"rogue").unwrap();
+        tampered
+            .data
+            .files
+            .insert("rogue.txt".to_string(), sha256_file(&extra).unwrap());
+        write_restore_point(&good_dir, &tampered).unwrap();
+        assert!(verify_restore_point(&good_dir).is_err());
+        let err = restore_data(&good_dir, &paths, "20261220-000000").unwrap_err();
+        assert!(err.preserved_failed_files.is_empty());
+        assert!(paths.kernel_db.is_file(), "live kernel.db must remain untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_data_preserves_corrupt_live_db_and_rejects_bad_digest_before_swap() {
+        let root = std::env::temp_dir().join(format!("st-rp-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = UpgradePaths::new(root.join("st_home"), root.join("bin"), root.join("backups"));
+        fs::create_dir_all(&paths.st_home).unwrap();
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        for name in BIN_NAMES {
+            fs::write(paths.bin_dir.join(name), format!("b-{name}")).unwrap();
+        }
+        write_sqlite_stub(&paths.kernel_db, 12, b"good-k");
+
+        let rp = create_restore_point(
+            &paths,
+            "rp-restore-1",
+            "upgrade",
+            Channel::Stable,
+            "0.6.237",
+            None,
+            None,
+            TargetMeta {
+                version: "0.6.238".to_string(),
+                build_id: None,
+                target_schema_version: 12,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let rp_dir = paths.upgrades_dir.join(&rp.id);
+
+        // Tamper snapshot file bytes -> restore_data fails BEFORE moving live DB.
+        write_sqlite_stub(&rp_dir.join("data").join("kernel.db"), 12, b"tampered-k");
+        let err = restore_data(&rp_dir, &paths, "20261220-000001").unwrap_err();
+        assert!(err.message.contains("checksum mismatch"));
+        assert!(err.preserved_failed_files.is_empty());
+        assert!(paths.kernel_db.is_file());
+
+        // Restore valid snapshot bytes -> live DB + sidecars moved to *.failed-<ts>.
+        write_sqlite_stub(&rp_dir.join("data").join("kernel.db"), 12, b"good-k");
+        fs::write(db_sidecar_path(&paths.kernel_db, "-wal"), b"wal").unwrap();
+        fs::write(db_sidecar_path(&paths.kernel_db, "-journal"), b"jnl").unwrap();
+        let preserved = restore_data(&rp_dir, &paths, "20261220-000002").unwrap();
+        assert!(preserved.iter().any(|p| p.to_string_lossy().contains(".failed-20261220-000002")));
+        assert!(!db_sidecar_path(&paths.kernel_db, "-wal").exists());
+        assert!(!db_sidecar_path(&paths.kernel_db, "-journal").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

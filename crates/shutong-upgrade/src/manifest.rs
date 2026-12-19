@@ -457,3 +457,125 @@ pub fn write_restore_point(rp_dir: &Path, rp: &RestorePoint) -> Result<(), Strin
     bytes.push(b'\n');
     atomic_write_bytes(&path, &bytes, true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::is_excluded_secret_name;
+
+    const BID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn sample_feed(channel: Channel, version: &str, build_id: &str, min_s: i32, tgt_s: i32) -> ChannelFeed {
+        ChannelFeed {
+            manifest_version: 1,
+            channel,
+            version: version.to_string(),
+            build_id: build_id.to_string(),
+            published_at: "2026-12-20T00:00:00Z".to_string(),
+            min_schema_version: min_s,
+            target_schema_version: tgt_s,
+            release_notes: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn compare_semver_handles_prerelease_and_invalid() {
+        assert_eq!(compare_semver("0.6.238", "0.6.237"), Some(Ordering::Greater));
+        assert_eq!(compare_semver("v0.6.238-beta.10", "0.6.238-beta.2"), Some(Ordering::Greater));
+        assert_eq!(compare_semver("0.6.238+build1", "0.6.238+build2"), Some(Ordering::Equal));
+        assert_eq!(compare_semver("0.6.238", "0.6.238-beta.4"), Some(Ordering::Greater));
+        assert_eq!(compare_semver("bad-ver", "0.6.238"), None);
+    }
+
+    #[test]
+    fn channel_transition_covers_upgrade_switch_rebuild_downgrade_and_schema() {
+        let up = evaluate_channel_transition(
+            Channel::Stable,
+            "0.6.237",
+            Some(BID_A),
+            12,
+            &sample_feed(Channel::Stable, "0.6.238", BID_B, 12, 12),
+        );
+        assert!(up.allowed && !up.requires_confirmation && up.kind == TransitionKind::Upgrade);
+
+        let sw = evaluate_channel_transition(
+            Channel::Stable,
+            "0.6.237",
+            Some(BID_A),
+            12,
+            &sample_feed(Channel::Beta, "0.6.238-beta.1", BID_B, 12, 12),
+        );
+        assert!(sw.allowed && sw.requires_confirmation && sw.kind == TransitionKind::ChannelSwitchUpgrade);
+
+        let same = evaluate_channel_transition(
+            Channel::Stable,
+            "0.6.238",
+            Some(BID_A),
+            12,
+            &sample_feed(Channel::Stable, "0.6.238", BID_A, 12, 12),
+        );
+        assert!(same.allowed && same.kind == TransitionKind::UpToDate);
+
+        let rebuild = evaluate_channel_transition(
+            Channel::Stable,
+            "0.6.238",
+            Some(BID_A),
+            12,
+            &sample_feed(Channel::Stable, "0.6.238", BID_B, 12, 12),
+        );
+        assert!(rebuild.allowed && rebuild.kind == TransitionKind::SameVersionRebuild);
+
+        let down = evaluate_channel_transition(
+            Channel::Beta,
+            "0.6.238-beta.4",
+            Some(BID_A),
+            13,
+            &sample_feed(Channel::Stable, "0.6.237", BID_B, 12, 12),
+        );
+        assert!(!down.allowed && down.requires_confirmation && down.requires_data_rollback);
+        assert_eq!(down.kind, TransitionKind::ControlledDowngrade);
+
+        let incompat = evaluate_channel_transition(
+            Channel::Stable,
+            "0.6.237",
+            Some(BID_A),
+            12,
+            &sample_feed(Channel::Stable, "0.7.0", BID_B, 13, 13),
+        );
+        assert!(!incompat.allowed && incompat.kind == TransitionKind::SchemaIncompatible);
+    }
+
+    #[test]
+    fn excluded_secret_name_matches_basename_case_insensitively() {
+        assert!(is_excluded_secret_name("auth.json"));
+        assert!(is_excluded_secret_name("sub/CLIENT.JSON"));
+        assert!(is_excluded_secret_name("nested\\.CLI_TOKEN.MIRROR"));
+        assert!(is_excluded_secret_name(".cli_token"));
+        assert!(is_excluded_secret_name("signing.KEY"));
+        assert!(is_excluded_secret_name("tls.pem"));
+        assert!(!is_excluded_secret_name("kernel.db"));
+        assert!(!is_excluded_secret_name("config.json"));
+    }
+
+    #[test]
+    fn bundle_manifest_roundtrip_and_tamper_detection() {
+        let dir = std::env::temp_dir().join(format!("st-manifest-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in BIN_NAMES {
+            fs::write(dir.join(name), format!("bin-{name}")).unwrap();
+        }
+        let mf = BundleManifest::from_dir(&dir, "0.6.238", Some(BID_A.to_string()))
+            .unwrap()
+            .unwrap();
+        mf.write(&dir).unwrap();
+        let read_back = BundleManifest::read(&dir).unwrap();
+        assert_eq!(read_back.build_id.as_deref(), Some(BID_A));
+        assert!(read_back.verify_dir(&dir).is_ok());
+        fs::write(dir.join("st-cli"), b"tampered").unwrap();
+        assert!(read_back.verify_dir(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

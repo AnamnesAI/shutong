@@ -10,6 +10,7 @@ publish = false
 # desktop/src-tauri/Cargo.lock.
 
 [dependencies]
+shutong-home = { path = "../shutong-home" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -1,26 +1,27 @@
 //! Atomic upgrade and dual-rollback state machine (preflight -> quiesce -> snapshot -> swap -> verify).
 
-use crate::lock::{acquire_lock, inspect_lock, LockStatus};
+use crate::lock::{acquire_lock, inspect_lock, is_pid_alive, LockStatus};
 use crate::manifest::{
     compare_semver, read_restore_point, write_restore_point, AuditEntry, BundleManifest, Channel,
     RestorePoint, RestorePointState, SnapshotMode, TargetMeta,
 };
 use crate::snapshot::{
     check_disk_gate, create_restore_point, detect_cow_supported, disk_free_bytes, file_size_or_zero,
-    prune_restore_points, read_sqlite_user_version, restore_bins, restore_data,
-    stage_and_swap_bins, verify_restore_point,
+    has_non_empty_sqlite_sidecar, inspect_db_rollback_state, prune_restore_points,
+    read_sqlite_user_version, restore_bins, restore_data, stage_and_swap_bins, verify_restore_point,
 };
 use crate::{
     format_restore_point_id, is_safe_id, is_valid_build_id, now_rfc3339, now_ts_slug, now_unix,
-    safe_join_under, UpgradePaths, BIN_NAMES, CURRENT_KNOWN_SCHEMA_VERSION, DEFAULT_LOCK_TTL_SECS,
-    DEFAULT_RETENTION_KEEP, DEFAULT_STOP_TIMEOUT_SECS,
+    safe_join_under, UpgradePaths, BIN_NAMES, DEFAULT_LOCK_TTL_SECS, DEFAULT_RETENTION_KEEP,
+    DEFAULT_STOP_TIMEOUT_SECS,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,8 @@ pub struct RuntimeProbe {
     pub kernel_schema_version: Option<i32>,
     #[serde(default)]
     pub db_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<PathBuf>,
 }
 
 pub trait ServiceController {
@@ -39,17 +42,188 @@ pub trait ServiceController {
     fn probe_runtime(&self) -> Option<RuntimeProbe>;
     fn verify_binary(&self, path: &Path) -> Result<(), String>;
     fn resign_binary(&self, path: &Path) -> Result<(), String>;
+    fn service_preflight_check(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn running_executable_path(&self) -> Option<PathBuf> {
+        None
+    }
+    fn requires_exe_path_check(&self) -> bool {
+        false
+    }
 }
 
-/// Default macOS controller using `launchctl` and a lightweight raw TCP probe to `/api/runtime`.
+fn parse_http_status_and_body(raw: &str) -> Option<(u16, &str)> {
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code: u16 = parts.next()?.parse().ok()?;
+    Some((code, body))
+}
+
+fn http_get_local(addr: SocketAddr, path: &str, token: Option<&str>) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let auth_header = match token {
+        Some(t) if !t.is_empty() && !t.contains(['\r', '\n']) => {
+            format!("x-shutong-key: {t}\r\n")
+        }
+        _ => String::new(),
+    };
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {addr}\r\n{auth_header}Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.take(64 * 1024).read_to_string(&mut resp).ok()?;
+    let (code, body) = parse_http_status_and_body(&resp)?;
+    Some((code, body.trim().to_string()))
+}
+
+fn read_local_cli_token(st_home: &Path) -> Option<String> {
+    for name in ["cli_token", ".cli_token.mirror", ".cli_token"] {
+        let p = st_home.join(name);
+        if let Ok(text) = fs::read_to_string(p) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Shared hardened HTTP/1.0 runtime + DB availability probe used by CLI and Tauri controllers.
+pub fn probe_local_http_runtime(
+    runtime_addr: &str,
+    st_home: &Path,
+    kernel_db: &Path,
+) -> Option<RuntimeProbe> {
+    let addr: SocketAddr = runtime_addr.parse().ok()?;
+    let (code, body) = http_get_local(addr, "/api/runtime", None)?;
+    if code != 200 {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let mut db_error = val
+        .get("db_error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+
+    if db_error.is_none() {
+        match http_get_local(addr, "/api/auth/status", None) {
+            Some((200, auth_body)) => {
+                if serde_json::from_str::<serde_json::Value>(&auth_body)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .is_none()
+                {
+                    db_error = Some("Invalid JSON returned by /api/auth/status".to_string());
+                }
+            }
+            Some((st, _)) => {
+                db_error = Some(format!("Auth/DB readiness probe returned HTTP {st}"));
+            }
+            None => {
+                db_error = Some("Auth/DB readiness probe (/api/auth/status) failed".to_string());
+            }
+        }
+    }
+
+    if db_error.is_none() && addr.ip().is_loopback() {
+        if let Some(token) = read_local_cli_token(st_home) {
+            if let Some((st, stats_body)) = http_get_local(addr, "/api/stats", Some(&token)) {
+                if st >= 500 {
+                    db_error = Some(format!("Database probe /api/stats returned HTTP {st}"));
+                } else if st == 200 {
+                    if let Ok(stats_json) = serde_json::from_str::<serde_json::Value>(&stats_body) {
+                        if let Some(err) = stats_json.get("error").and_then(|v| v.as_str()) {
+                            if !err.trim().is_empty() {
+                                db_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if db_error.is_none() && kernel_db.is_file() && read_sqlite_user_version(kernel_db).is_none() {
+        db_error = Some(format!(
+            "Database header unreadable or corrupt: {}",
+            kernel_db.display()
+        ));
+    }
+
+    Some(RuntimeProbe {
+        version: val.get("version").and_then(|v| v.as_str()).map(str::to_string),
+        build_id: val.get("build_id").and_then(|v| v.as_str()).map(str::to_string),
+        api_version: val.get("api_version").and_then(|v| v.as_i64()),
+        kernel_schema_version: val
+            .get("kernel_schema_version")
+            .and_then(|v| v.as_i64())
+            .map(|v| v as i32),
+        db_error,
+        executable_path: None,
+    })
+}
+
+fn parse_base_url_addr(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let h = &authority[..=end];
+        let p = authority[end + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h, p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().ok()?;
+        (h, p)
+    } else {
+        (authority, default_port)
+    };
+    let normalized_host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    Some(format!("{normalized_host}:{port}"))
+}
+
+/// Default macOS controller using `/bin/launchctl` and a hardened raw HTTP/1.0 probe.
 pub struct MacOsLaunchdController {
     pub label: String,
     pub plist_path: PathBuf,
     pub runtime_addr: String,
+    pub st_home: PathBuf,
+    pub kernel_db: PathBuf,
 }
 
 impl MacOsLaunchdController {
     pub fn from_env() -> Self {
+        Self::from_env_with_base(None)
+    }
+
+    pub fn from_env_with_base(base_url: Option<&str>) -> Self {
         let uid = std::env::var("UID").unwrap_or_else(|_| {
             Command::new("/usr/bin/id")
                 .arg("-u")
@@ -64,12 +238,25 @@ impl MacOsLaunchdController {
             .unwrap_or_else(|_| format!("gui/{uid}/shutong.kernel"));
         let plist_path = std::env::var("ST_DEPLOY_PLIST")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(home).join("Library/LaunchAgents/shutong.kernel.plist"));
-        let port = std::env::var("ST_KERNEL_PORT").unwrap_or_else(|_| "8431".to_string());
+            .unwrap_or_else(|_| PathBuf::from(&home).join("Library").join("LaunchAgents").join("shutong.kernel.plist"));
+        let runtime_addr = base_url
+            .and_then(parse_base_url_addr)
+            .or_else(|| {
+                std::env::var("ST_CLI_BASE")
+                    .ok()
+                    .and_then(|u| parse_base_url_addr(&u))
+            })
+            .unwrap_or_else(|| {
+                let port = std::env::var("ST_KERNEL_PORT").unwrap_or_else(|_| "8431".to_string());
+                format!("127.0.0.1:{port}")
+            });
+        let paths = UpgradePaths::from_env();
         Self {
             label,
             plist_path,
-            runtime_addr: format!("127.0.0.1:{port}"),
+            runtime_addr,
+            st_home: paths.st_home,
+            kernel_db: paths.kernel_db,
         }
     }
 
@@ -83,34 +270,95 @@ impl MacOsLaunchdController {
     }
 
     fn launchctl_bin(&self) -> String {
-        std::env::var("ST_DEPLOY_LAUNCHCTL").unwrap_or_else(|_| "launchctl".to_string())
+        std::env::var("ST_DEPLOY_LAUNCHCTL").unwrap_or_else(|_| "/bin/launchctl".to_string())
     }
 
-    fn is_loaded(&self) -> bool {
-        Command::new(self.launchctl_bin())
+    fn print_service(&self) -> Result<Option<String>, String> {
+        let bin = self.launchctl_bin();
+        let out = Command::new(&bin)
             .args(["print", &self.label])
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .map_err(|e| format!("Failed to invoke {bin} print {}: {e}", self.label))?;
+        if out.status.success() {
+            Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_loaded(&self) -> Result<bool, String> {
+        Ok(self.print_service()?.is_some())
+    }
+
+    fn service_pid(&self) -> Result<Option<u32>, String> {
+        let Some(stdout) = self.print_service()? else {
+            return Ok(None);
+        };
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("pid = ") {
+                let pid_str = rest.split_whitespace().next().unwrap_or("");
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    return Ok(Some(pid));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
 impl ServiceController for MacOsLaunchdController {
+    fn service_preflight_check(&self) -> Result<(), String> {
+        let explicit_mock = std::env::var_os("ST_DEPLOY_LAUNCHCTL").is_some();
+        if !cfg!(target_os = "macos") && !explicit_mock {
+            return Err(
+                "Automated service management is only supported on macOS launchd in Phase 1"
+                    .to_string(),
+            );
+        }
+        if !self.plist_path.is_file() {
+            return Err(format!(
+                "LaunchAgent plist not found: {}",
+                self.plist_path.display()
+            ));
+        }
+        let _ = self.is_loaded()?;
+        Ok(())
+    }
+
     fn stop_service(&self, timeout_secs: u64) -> Result<(), String> {
-        let _ = Command::new(self.launchctl_bin())
-            .args(["bootout", &self.label])
-            .output();
+        let pre_pid = self.service_pid()?;
+        let loaded = self.is_loaded()?;
+        let bin = self.launchctl_bin();
+        if loaded {
+            let out = Command::new(&bin)
+                .args(["bootout", &self.label])
+                .output()
+                .map_err(|e| format!("Failed to invoke {bin} bootout {}: {e}", self.label))?;
+            if !out.status.success() && self.is_loaded()? {
+                return Err(format!(
+                    "launchctl bootout failed for {}: {}",
+                    self.label,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        while self.is_loaded() {
+        loop {
+            let still_loaded = self.is_loaded()?;
+            let pid_alive = pre_pid.map(is_pid_alive).unwrap_or(false);
+            let port_up = self.probe_runtime().is_some();
+            if !still_loaded && !pid_alive && !port_up {
+                return Ok(());
+            }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "Service '{}' did not unload within {}s",
+                    "Service '{}' did not fully stop within {}s (loaded={still_loaded}, old_pid_alive={pid_alive}, runtime_reachable={port_up})",
                     self.label, timeout_secs
                 ));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        Ok(())
     }
 
     fn start_service(&self) -> Result<(), String> {
@@ -120,47 +368,58 @@ impl ServiceController for MacOsLaunchdController {
                 self.plist_path.display()
             ));
         }
-        let status = Command::new(self.launchctl_bin())
+        let bin = self.launchctl_bin();
+        let status = Command::new(&bin)
             .args(["bootstrap", &self.gui_domain()])
             .arg(&self.plist_path)
             .output()
-            .map_err(|e| format!("Failed to invoke launchctl bootstrap: {e}"))?;
-        if !status.status.success() && !self.is_loaded() {
+            .map_err(|e| format!("Failed to invoke {bin} bootstrap: {e}"))?;
+        if !status.status.success() && !self.is_loaded()? {
             return Err(format!(
                 "launchctl bootstrap failed: {}",
                 String::from_utf8_lossy(&status.stderr).trim()
             ));
         }
-        let _ = Command::new(self.launchctl_bin())
+        let kick = Command::new(&bin)
             .args(["kickstart", "-k", &self.label])
-            .output();
+            .output()
+            .map_err(|e| format!("Failed to invoke {bin} kickstart: {e}"))?;
+        if !kick.status.success() {
+            return Err(format!(
+                "launchctl kickstart failed: {}",
+                String::from_utf8_lossy(&kick.stderr).trim()
+            ));
+        }
         Ok(())
     }
 
     fn probe_runtime(&self) -> Option<RuntimeProbe> {
-        let addr: SocketAddr = self.runtime_addr.parse().ok()?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let req = format!(
-            "GET /api/runtime HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.runtime_addr
-        );
-        stream.write_all(req.as_bytes()).ok()?;
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp).ok()?;
-        let (_, body) = resp.split_once("\r\n\r\n")?;
-        let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-        Some(RuntimeProbe {
-            version: val.get("version").and_then(|v| v.as_str()).map(str::to_string),
-            build_id: val.get("build_id").and_then(|v| v.as_str()).map(str::to_string),
-            api_version: val.get("api_version").and_then(|v| v.as_i64()),
-            kernel_schema_version: val
-                .get("kernel_schema_version")
-                .and_then(|v| v.as_i64())
-                .map(|v| v as i32),
-            db_error: None,
-        })
+        let mut probe = probe_local_http_runtime(&self.runtime_addr, &self.st_home, &self.kernel_db)?;
+        probe.executable_path = self.running_executable_path();
+        Some(probe)
+    }
+
+    fn running_executable_path(&self) -> Option<PathBuf> {
+        let pid = self.service_pid().ok().flatten()?;
+        let out = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let comm = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if comm.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(comm);
+        Some(fs::canonicalize(&path).unwrap_or(path))
+    }
+
+    fn requires_exe_path_check(&self) -> bool {
+        cfg!(target_os = "macos")
+            && std::env::var_os("ST_DEPLOY_LAUNCHCTL").is_none()
+            && std::env::var("ST_DEPLOY_SKIP_PROC_CHECK").as_deref() != Ok("1")
     }
 
     fn verify_binary(&self, path: &Path) -> Result<(), String> {
@@ -447,11 +706,63 @@ pub fn parse_kernel_version_output(output: &str) -> Option<(String, Option<Strin
     Some((ver_part.to_string(), build_id))
 }
 
-/// Probe ONLY the new candidate `from_dir/st-kernel --version` inside an isolated empty temp home.
-/// Never executes the live/legacy kernel binary in `paths.bin_dir`.
-fn probe_candidate_kernel(from_dir: &Path) -> Option<(String, Option<String>)> {
-    let bin = from_dir.join("st-kernel");
-    if !bin.is_file() {
+fn exe_path_matches(actual: Option<&Path>, expected: &Path) -> bool {
+    let Some(act) = actual else {
+        return false;
+    };
+    let act_real = fs::canonicalize(act).unwrap_or_else(|_| act.to_path_buf());
+    let exp_real = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    act_real == exp_real
+}
+
+fn verify_probe_health(
+    probe: &RuntimeProbe,
+    expected_version: Option<&str>,
+    expected_build_id: Option<&str>,
+    expected_exe: &Path,
+    require_exe_check: bool,
+) -> Result<(), String> {
+    if probe.api_version != Some(1) {
+        return Err(format!(
+            "Unexpected runtime api_version: {:?} (expected Some(1))",
+            probe.api_version
+        ));
+    }
+    if let Some(ref db_err) = probe.db_error {
+        return Err(format!("Database error reported: {db_err}"));
+    }
+    if let Some(exp_ver) = expected_version.filter(|v| !v.is_empty() && *v != "unknown") {
+        if probe.version.as_deref() != Some(exp_ver) {
+            return Err(format!(
+                "Runtime version mismatch: expected {exp_ver}, got {:?}",
+                probe.version
+            ));
+        }
+    }
+    if let Some(exp_bid) = expected_build_id {
+        if probe.build_id.as_deref() != Some(exp_bid) {
+            return Err(format!(
+                "Runtime build_id mismatch: expected {exp_bid}, got {:?}",
+                probe.build_id
+            ));
+        }
+    }
+    if (require_exe_check || probe.executable_path.is_some())
+        && !exe_path_matches(probe.executable_path.as_deref(), expected_exe)
+    {
+        return Err(format!(
+            "Running kernel executable path mismatch: expected {}, got {:?}",
+            expected_exe.display(),
+            probe.executable_path
+        ));
+    }
+    Ok(())
+}
+
+/// Probe ONLY a verified candidate `st-kernel --version` inside an isolated empty temp home
+/// with a strict 3s timeout, disabled listener port, and stripped `ST_KERNEL_DB`.
+fn probe_candidate_kernel(kernel_bin: &Path) -> Option<(String, Option<String>)> {
+    if !kernel_bin.is_file() {
         return None;
     }
     let tmp = std::env::temp_dir().join(format!(
@@ -461,27 +772,66 @@ fn probe_candidate_kernel(from_dir: &Path) -> Option<(String, Option<String>)> {
     ));
     let tmp_home = tmp.join("home");
     let tmp_st = tmp.join("st_home");
-    std::fs::create_dir_all(&tmp_home).ok()?;
-    std::fs::create_dir_all(&tmp_st).ok()?;
-    let out = Command::new(&bin)
+    fs::create_dir_all(&tmp_home).ok()?;
+    fs::create_dir_all(&tmp_st).ok()?;
+    let mut child = match Command::new(kernel_bin)
         .arg("--version")
         .current_dir(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_remove("ST_KERNEL_DB")
+        .env_remove("ST_KERNEL_PORT")
+        .env_remove("ST_CLI_BASE")
+        .env_remove("ST_CLIENT_CONFIG")
         .env("HOME", &tmp_home)
         .env("ST_HOME", &tmp_st)
+        .env("ST_KERNEL_DB", tmp_st.join("kernel.db"))
+        .env("ST_KERNEL_PORT", "0")
         .env("ST_VAULT", "0")
         .env("ST_AUTH_MIRROR", "0")
-        .output()
-        .ok();
-    let _ = std::fs::remove_dir_all(&tmp);
-    let out = out?;
-    if !out.status.success() {
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return None;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let mut stdout = String::new();
+    if exited_ok {
+        if let Some(out_pipe) = child.stdout.take() {
+            let _ = out_pipe.take(16 * 1024).read_to_string(&mut stdout);
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    if !exited_ok {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
     parse_kernel_version_output(&stdout)
 }
 
-/// Zero-side-effect preflight check covering binaries, signatures, disk gate, lock, schema, and downgrade.
+/// Zero-side-effect preflight check covering service controller, binaries, signatures,
+/// disk gate, lock, schema, and downgrade. Never executes unverified candidate binaries.
 pub fn preflight(
     paths: &UpgradePaths,
     req: &ApplyRequest,
@@ -491,31 +841,28 @@ pub fn preflight(
 ) -> PreflightReport {
     let mut checks = Vec::new();
     let (current_version, current_build_id, _) = detect_current_identity(paths, controller);
-    let current_schema = read_sqlite_user_version(&paths.st_home.join("kernel.db"))
-        .unwrap_or(CURRENT_KNOWN_SCHEMA_VERSION);
+    let kdb_exists = paths.kernel_db.is_file();
+    let kdb_schema_opt = read_sqlite_user_version(&paths.kernel_db);
+    let current_schema = kdb_schema_opt.unwrap_or(0);
 
-    let src_manifest = BundleManifest::read(&req.from_dir);
-    let mut target_version = req
-        .target_version
-        .clone()
-        .or_else(|| src_manifest.as_ref().map(|m| m.version.clone()));
-    let mut target_build_id = req
-        .target_build_id
-        .clone()
-        .or_else(|| src_manifest.as_ref().and_then(|m| m.build_id.clone()));
-    if target_version.is_none() || target_build_id.is_none() {
-        if let Some((pv, pbid)) = probe_candidate_kernel(&req.from_dir) {
-            if target_version.is_none() {
-                target_version = Some(pv);
-            }
-            if target_build_id.is_none() {
-                target_build_id = pbid;
-            }
-        }
+    // 0. Service manager readiness
+    match controller.service_preflight_check() {
+        Ok(()) => checks.push(CheckItem {
+            key: "service_manager".to_string(),
+            severity: CheckSeverity::Ok,
+            message: "Service controller ready".to_string(),
+        }),
+        Err(e) => checks.push(CheckItem {
+            key: "service_manager".to_string(),
+            severity: CheckSeverity::Error,
+            message: e,
+        }),
     }
-    let target_schema = req.target_schema_version.unwrap_or(current_schema);
 
-    // 1. Source binaries and signatures
+    // 1. Source binaries, path containment, manifest digests, and signatures FIRST
+    let src_manifest = BundleManifest::read(&req.from_dir);
+    let mut verified_kernel_path: Option<PathBuf> = None;
+    let mut source_verified = false;
     if !req.from_dir.is_dir() {
         checks.push(CheckItem {
             key: "source_dir".to_string(),
@@ -525,7 +872,18 @@ pub fn preflight(
     } else {
         let mut all_ok = true;
         for name in BIN_NAMES {
-            let p = req.from_dir.join(name);
+            let p = match safe_join_under(&req.from_dir, Path::new(name)) {
+                Ok(joined) => joined,
+                Err(e) => {
+                    all_ok = false;
+                    checks.push(CheckItem {
+                        key: format!("bin_{name}"),
+                        severity: CheckSeverity::Error,
+                        message: format!("Unsafe binary path for {name}: {e}"),
+                    });
+                    continue;
+                }
+            };
             if !p.is_file() {
                 all_ok = false;
                 checks.push(CheckItem {
@@ -540,9 +898,24 @@ pub fn preflight(
                     severity: CheckSeverity::Error,
                     message: format!("Signature/binary verification failed for {name}: {e}"),
                 });
+            } else if name == "st-kernel" {
+                verified_kernel_path = Some(p);
             }
         }
         if all_ok {
+            if let Some(ref mf) = src_manifest {
+                if let Err(e) = mf.verify_dir(&req.from_dir) {
+                    all_ok = false;
+                    checks.push(CheckItem {
+                        key: "source_manifest".to_string(),
+                        severity: CheckSeverity::Error,
+                        message: format!("Source bundle manifest verification failed: {e}"),
+                    });
+                }
+            }
+        }
+        if all_ok {
+            source_verified = true;
             checks.push(CheckItem {
                 key: "source_bins".to_string(),
                 severity: CheckSeverity::Ok,
@@ -550,6 +923,29 @@ pub fn preflight(
             });
         }
     }
+
+    let mut target_version = req
+        .target_version
+        .clone()
+        .or_else(|| src_manifest.as_ref().map(|m| m.version.clone()));
+    let mut target_build_id = req
+        .target_build_id
+        .clone()
+        .or_else(|| src_manifest.as_ref().and_then(|m| m.build_id.clone()));
+    // Only probe the candidate kernel binary AFTER safe_join_under + verify_binary succeeded.
+    if source_verified && (target_version.is_none() || target_build_id.is_none()) {
+        if let Some(ref kbin) = verified_kernel_path {
+            if let Some((pv, pbid)) = probe_candidate_kernel(kbin) {
+                if target_version.is_none() {
+                    target_version = Some(pv);
+                }
+                if target_build_id.is_none() {
+                    target_build_id = pbid;
+                }
+            }
+        }
+    }
+    let target_schema = req.target_schema_version.unwrap_or(current_schema);
 
     // 2. Lock state
     match inspect_lock(&paths.lock_path(), now_unix()) {
@@ -576,12 +972,12 @@ pub fn preflight(
         }),
     }
 
-    // 3. Disk gate
+    // 3. Disk gate (strictly read-only CoW check)
     let cow = cow_override.unwrap_or_else(|| detect_cow_supported(&paths.upgrades_dir));
     let free = free_bytes_override
         .unwrap_or_else(|| disk_free_bytes(&paths.st_home).unwrap_or(0));
-    let kdb_size = file_size_or_zero(&paths.st_home.join("kernel.db"));
-    let mdb_size = file_size_or_zero(&paths.st_home.join("memory.db"));
+    let kdb_size = file_size_or_zero(&paths.kernel_db);
+    let mdb_size = file_size_or_zero(&paths.memory_db);
     let gate = check_disk_gate(free, kdb_size, mdb_size, cow);
     checks.push(CheckItem {
         key: "disk_gate".to_string(),
@@ -594,7 +990,16 @@ pub fn preflight(
     });
 
     // 4. Schema compatibility
-    if target_schema < current_schema && !req.allow_downgrade {
+    if kdb_exists && kdb_schema_opt.is_none() {
+        checks.push(CheckItem {
+            key: "schema".to_string(),
+            severity: CheckSeverity::Error,
+            message: format!(
+                "Cannot read SQLite user_version from {}",
+                paths.kernel_db.display()
+            ),
+        });
+    } else if target_schema < current_schema && !req.allow_downgrade {
         checks.push(CheckItem {
             key: "schema".to_string(),
             severity: CheckSeverity::Error,
@@ -696,7 +1101,7 @@ pub fn apply_upgrade<F: FnMut(UpgradeProgress)>(
 
     // Step 2: Acquire lock & quiesce service
     let (mut lock_guard, stale_warning) =
-        match acquire_lock(&paths.upgrades_dir, "apply", &rp_id, req.lock_ttl_secs, true) {
+        match acquire_lock(&paths.lock_dir, "apply", &rp_id, req.lock_ttl_secs, true) {
             Ok(v) => v,
             Err(e) => {
                 return ApplyOutcome::AbortedNoChange {
@@ -823,10 +1228,20 @@ pub fn apply_upgrade<F: FnMut(UpgradeProgress)>(
         |p| controller.verify_binary(p),
         |p| controller.resign_binary(p),
     ) {
-        let _ = controller.start_service();
+        let swap_rb_failed = e.starts_with("SWAP_ROLLBACK_FAILED:");
+        let restart_res = if swap_rb_failed {
+            Err("skipped restart because binary swap rollback failed".to_string())
+        } else {
+            controller.start_service()
+        };
         let rp_id_out = created_rp.as_ref().map(|(_, r)| r.id.clone());
+        let needs_intervention = swap_rb_failed || restart_res.is_err();
         if let Some((ref dir, ref mut rp)) = created_rp {
-            rp.state = RestorePointState::RolledBack;
+            rp.state = if needs_intervention {
+                RestorePointState::NeedsIntervention
+            } else {
+                RestorePointState::RolledBack
+            };
             rp.audit.push(AuditEntry {
                 step: "swap".to_string(),
                 at: now_rfc3339(),
@@ -836,6 +1251,17 @@ pub fn apply_upgrade<F: FnMut(UpgradeProgress)>(
             let _ = write_restore_point(dir, rp);
         }
         lock_guard.release();
+        if needs_intervention {
+            let reason = match restart_res {
+                Err(re) => format!("Binary swap failed ({e}); service restart failed ({re})"),
+                Ok(()) => format!("Binary swap and rollback failed: {e}"),
+            };
+            return ApplyOutcome::NeedsIntervention {
+                restore_point_id: rp_id_out,
+                reason,
+                preserved_failed_files: Vec::new(),
+            };
+        }
         return ApplyOutcome::RolledBack {
             restore_point_id: rp_id_out,
             reason: format!("Binary swap failed and live binaries remained intact: {e}"),
@@ -856,7 +1282,7 @@ pub fn apply_upgrade<F: FnMut(UpgradeProgress)>(
         let _ = write_restore_point(dir, rp);
     }
 
-    // Step 5: Start & verify new service
+    // Step 5: Start & verify new service (strict version, build_id, api_version, DB, exe path)
     emit_progress(
         &mut on_progress,
         &run_id,
@@ -867,35 +1293,39 @@ pub fn apply_upgrade<F: FnMut(UpgradeProgress)>(
         "upgrade.step.verifying",
         "Starting upgraded kernel and verifying version, build_id, and schema",
     );
+    let expected_kernel_exe = paths.bin_dir.join("st-kernel");
     let mut verify_err: Option<String> = None;
     let mut saw_db_error = false;
-    if let Err(e) = controller.start_service() {
+    if to_ver == "unknown" {
+        verify_err = Some("Target version is unknown; refusing to mark upgrade verified".to_string());
+    } else if to_bid.as_deref().filter(|b| is_valid_build_id(b)).is_none() {
+        verify_err = Some("Target build_id is missing or invalid; refusing to mark upgrade verified".to_string());
+    } else if let Err(e) = controller.start_service() {
         verify_err = Some(format!("Failed to start upgraded service: {e}"));
     } else {
-        let mut last_probe = None;
+        let expected_to_bid = to_bid.as_deref().unwrap();
         for attempt in 0..req.verify_retries.max(1) {
             if let Some(p) = controller.probe_runtime() {
-                let db_err = p.db_error.clone();
-                let ver_ok = p.version.as_deref() == Some(to_ver.as_str()) || to_ver == "unknown";
-                let bid_ok = match to_bid.as_deref() {
-                    Some(exp) if is_valid_build_id(exp) => p.build_id.as_deref() == Some(exp),
-                    _ => true,
-                };
-                if db_err.is_some() {
+                if let Some(ref db_err) = p.db_error {
                     saw_db_error = true;
-                    verify_err = Some(format!("Database error reported: {}", db_err.unwrap()));
+                    verify_err = Some(format!("Database error reported: {db_err}"));
                     break;
                 }
-                if ver_ok && bid_ok {
-                    last_probe = Some(p);
-                    verify_err = None;
-                    break;
+                match verify_probe_health(
+                    &p,
+                    Some(to_ver.as_str()),
+                    Some(expected_to_bid),
+                    &expected_kernel_exe,
+                    controller.requires_exe_path_check(),
+                ) {
+                    Ok(()) => {
+                        verify_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        verify_err = Some(e);
+                    }
                 }
-                verify_err = Some(format!(
-                    "Runtime mismatch: expected version={to_ver} build_id={:?}, got version={:?} build_id={:?}",
-                    to_bid, p.version, p.build_id
-                ));
-                last_probe = Some(p);
             } else {
                 verify_err = Some("Runtime health endpoint did not respond".to_string());
             }
@@ -903,7 +1333,6 @@ pub fn apply_upgrade<F: FnMut(UpgradeProgress)>(
                 std::thread::sleep(Duration::from_millis(req.verify_retry_delay_ms));
             }
         }
-        let _ = last_probe;
     }
 
     if verify_err.is_none() {
@@ -1055,37 +1484,50 @@ fn execute_auto_rollback(
         };
     }
 
-    // Check if schema advanced or DB error occurred -> dual rollback.
-    let current_schema = read_sqlite_user_version(&paths.st_home.join("kernel.db")).unwrap_or(0);
-    let schema_advanced = current_schema > rp.from.kernel_schema_version;
+    // Check kernel.db AND memory.db (including non-empty WAL/journal, corrupt header, missing DB).
+    let k_check = inspect_db_rollback_state(
+        &paths.kernel_db,
+        rp.from.kernel_schema_version,
+        rp.data.files.contains_key("kernel.db"),
+    );
+    let m_check = inspect_db_rollback_state(
+        &paths.memory_db,
+        rp.from.memory_schema_version,
+        rp.data.files.contains_key("memory.db"),
+    );
     let mut data_restored = false;
     let mut preserved = Vec::new();
-    if schema_advanced || saw_db_error {
+    if saw_db_error || k_check.requires_data_restore || m_check.requires_data_restore {
         let ts = now_ts_slug();
-        match restore_data(rp_dir, &paths.st_home, &ts) {
+        match restore_data(rp_dir, paths, &ts) {
             Ok(files) => {
                 data_restored = true;
                 preserved = files.into_iter().map(|p| p.display().to_string()).collect();
             }
             Err(e) => {
+                let preserved_err: Vec<String> = e
+                    .preserved_failed_files
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
                 rp.state = RestorePointState::NeedsIntervention;
                 rp.audit.push(AuditEntry {
                     step: "rollback_data".to_string(),
                     at: now_rfc3339(),
                     ok: false,
-                    detail: Some(e.clone()),
+                    detail: Some(e.message.clone()),
                 });
                 let _ = write_restore_point(rp_dir, rp);
                 return ApplyOutcome::NeedsIntervention {
                     restore_point_id: Some(rp.id.clone()),
-                    reason: format!("Failed to restore cold database snapshot: {e}"),
-                    preserved_failed_files: preserved,
+                    reason: format!("Failed to restore cold database snapshot: {}", e.message),
+                    preserved_failed_files: preserved_err,
                 };
             }
         }
     }
 
-    // Start previous service and strictly verify old build_id.
+    // Start previous service and strictly verify old build_id, api_version, DB, and exe path.
     if let Err(e) = controller.start_service() {
         rp.state = RestorePointState::NeedsIntervention;
         let _ = write_restore_point(rp_dir, rp);
@@ -1113,11 +1555,18 @@ fn execute_auto_rollback(
         };
     };
 
+    let expected_kernel_exe = paths.bin_dir.join("st-kernel");
     for attempt in 0..verify_retries.max(1) {
         if let Some(p) = controller.probe_runtime() {
-            let ver_ok = p.version.as_deref() == Some(from_ver) || from_ver == "unknown";
-            let bid_ok = p.build_id.as_deref() == Some(expected_old_bid);
-            if ver_ok && bid_ok {
+            if verify_probe_health(
+                &p,
+                Some(from_ver),
+                Some(expected_old_bid),
+                &expected_kernel_exe,
+                controller.requires_exe_path_check(),
+            )
+            .is_ok()
+            {
                 rp.state = RestorePointState::RolledBack;
                 rp.audit.push(AuditEntry {
                     step: "rollback_verify".to_string(),
@@ -1192,17 +1641,42 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
         }
     };
 
-    let current_schema = read_sqlite_user_version(&paths.st_home.join("kernel.db")).unwrap_or(0);
     let target_schema = rp.from.kernel_schema_version;
 
-    // Schema gate (spec section 7)
-    if req.mode == RollbackMode::BinOnly && target_schema < current_schema {
-        return ApplyOutcome::AbortedNoChange {
-            reason: format!(
-                "Cannot roll back binaries only: restore point schema (v{target_schema}) is older than current database (v{current_schema}); use bin_and_data mode"
-            ),
-            restore_point_id: Some(rp.id.clone()),
-        };
+    // Schema gate (spec section 7): check BOTH kernel.db and memory.db, WAL/journal, and corrupt headers.
+    if req.mode == RollbackMode::BinOnly {
+        for (label, db_path, baseline) in [
+            ("kernel.db", &paths.kernel_db, rp.from.kernel_schema_version),
+            ("memory.db", &paths.memory_db, rp.from.memory_schema_version),
+        ] {
+            if let Some(sidecar) = has_non_empty_sqlite_sidecar(db_path) {
+                return ApplyOutcome::AbortedNoChange {
+                    reason: format!(
+                        "Cannot roll back binaries only: {label} has uncheckpointed sidecar {}; use bin_and_data mode",
+                        sidecar.display()
+                    ),
+                    restore_point_id: Some(rp.id.clone()),
+                };
+            }
+            if db_path.is_file() {
+                let Some(cur_schema) = read_sqlite_user_version(db_path) else {
+                    return ApplyOutcome::AbortedNoChange {
+                        reason: format!(
+                            "Cannot roll back binaries only: {label} header is unreadable or corrupt; use bin_and_data mode"
+                        ),
+                        restore_point_id: Some(rp.id.clone()),
+                    };
+                };
+                if baseline < cur_schema {
+                    return ApplyOutcome::AbortedNoChange {
+                        reason: format!(
+                            "Cannot roll back binaries only: restore point {label} schema (v{baseline}) is older than current database (v{cur_schema}); use bin_and_data mode"
+                        ),
+                        restore_point_id: Some(rp.id.clone()),
+                    };
+                }
+            }
+        }
     }
     if req.mode == RollbackMode::BinOnly && rp.from.build_id.is_none() && !req.force {
         return ApplyOutcome::AbortedNoChange {
@@ -1219,7 +1693,7 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
     }
 
     let (mut lock_guard, _) =
-        match acquire_lock(&paths.upgrades_dir, "rollback", &rp.id, req.lock_ttl_secs, true) {
+        match acquire_lock(&paths.lock_dir, "rollback", &rp.id, req.lock_ttl_secs, true) {
             Ok(v) => v,
             Err(e) => {
                 return ApplyOutcome::AbortedNoChange {
@@ -1327,17 +1801,22 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
     let mut preserved = Vec::new();
     let mut data_restored = false;
     if req.mode == RollbackMode::BinAndData {
-        match restore_data(&rp_dir, &paths.st_home, &now_ts_slug()) {
+        match restore_data(&rp_dir, paths, &now_ts_slug()) {
             Ok(files) => {
                 data_restored = true;
                 preserved = files.into_iter().map(|p| p.display().to_string()).collect();
             }
             Err(e) => {
+                let preserved_err: Vec<String> = e
+                    .preserved_failed_files
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
                 lock_guard.release();
                 return ApplyOutcome::NeedsIntervention {
                     restore_point_id: Some(rp.id.clone()),
-                    reason: format!("Data restore failed: {e}"),
-                    preserved_failed_files: preserved,
+                    reason: format!("Data restore failed: {}", e.message),
+                    preserved_failed_files: preserved_err,
                 };
             }
         }
@@ -1362,17 +1841,39 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
         };
     }
 
-    if let Some(exp_bid) = rp.from.build_id.as_deref().filter(|b| is_valid_build_id(b)) {
-        for attempt in 0..req.verify_retries.max(1) {
-            if let Some(p) = controller.probe_runtime() {
-                if p.build_id.as_deref() == Some(exp_bid) {
+    let exp_bid_opt = rp.from.build_id.as_deref().filter(|b| is_valid_build_id(b));
+    if exp_bid_opt.is_none() && !req.force {
+        lock_guard.release();
+        return ApplyOutcome::NeedsIntervention {
+            restore_point_id: Some(rp.id),
+            reason: "Cannot confirm restored build_id (missing in restore point)".to_string(),
+            preserved_failed_files: preserved,
+        };
+    }
+
+    let expected_kernel_exe = paths.bin_dir.join("st-kernel");
+    let mut last_err = String::from("Restored service did not respond to runtime probe");
+    for attempt in 0..req.verify_retries.max(1) {
+        if let Some(p) = controller.probe_runtime() {
+            match verify_probe_health(
+                &p,
+                Some(rp.from.version.as_str()),
+                exp_bid_opt,
+                &expected_kernel_exe,
+                controller.requires_exe_path_check(),
+            ) {
+                Ok(()) => {
+                    let verified_bid = exp_bid_opt
+                        .map(str::to_string)
+                        .or(p.build_id);
                     if let Ok(mut latest_rp) = read_restore_point(&rp_dir) {
                         latest_rp.audit.push(AuditEntry {
                             step: "manual_rollback".to_string(),
                             at: now_rfc3339(),
                             ok: true,
                             detail: Some(format!(
-                                "data_restored={data_restored} pre_rollback={}",
+                                "data_restored={data_restored} force={} pre_rollback={}",
+                                req.force,
                                 pre_rb_id.as_deref().unwrap_or("none")
                             )),
                         });
@@ -1392,35 +1893,23 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
                     return ApplyOutcome::Verified {
                         restore_point_id: pre_rb_id.or(Some(rp.id)),
                         version: rp.from.version,
-                        build_id: Some(exp_bid.to_string()),
+                        build_id: verified_bid,
                     };
                 }
-            }
-            if attempt + 1 < req.verify_retries.max(1) && req.verify_retry_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(req.verify_retry_delay_ms));
+                Err(e) => {
+                    last_err = e;
+                }
             }
         }
-        lock_guard.release();
-        return ApplyOutcome::NeedsIntervention {
-            restore_point_id: Some(rp.id),
-            reason: format!("Restored service did not report expected build_id {exp_bid}"),
-            preserved_failed_files: preserved,
-        };
-    }
-
-    if req.force {
-        lock_guard.release();
-        return ApplyOutcome::Verified {
-            restore_point_id: pre_rb_id.or(Some(rp.id)),
-            version: rp.from.version,
-            build_id: None,
-        };
+        if attempt + 1 < req.verify_retries.max(1) && req.verify_retry_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(req.verify_retry_delay_ms));
+        }
     }
 
     lock_guard.release();
     ApplyOutcome::NeedsIntervention {
         restore_point_id: Some(rp.id),
-        reason: "Cannot confirm restored build_id (missing in restore point)".to_string(),
+        reason: format!("Restored service health verification failed: {last_err}"),
         preserved_failed_files: preserved,
     }
 }
@@ -1587,6 +2076,7 @@ mod tests {
             api_version: Some(1),
             kernel_schema_version: Some(12),
             db_error: None,
+            executable_path: None,
         })]);
         *ctrl.stop_fail_on.borrow_mut() = Some(1);
         let mut req = ApplyRequest::new(src_dir);
@@ -1608,6 +2098,7 @@ mod tests {
             api_version: Some(1),
             kernel_schema_version: Some(12),
             db_error: None,
+            executable_path: None,
         })]);
         *ctrl.verify_fail_bin.borrow_mut() = Some("st-mcp.new".to_string());
         let mut req = ApplyRequest::new(src_dir);
@@ -1630,6 +2121,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.237".into()),
@@ -1637,6 +2129,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.238".into()),
@@ -1644,6 +2137,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.237".into()),
@@ -1651,6 +2145,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
         ]);
         let mut req = ApplyRequest::new(src_dir);
@@ -1673,6 +2168,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.237".into()),
@@ -1680,6 +2176,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             None, // failed health check after schema moved to v13
             Some(RuntimeProbe {
@@ -1688,6 +2185,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
         ]);
         *ctrl.advance_schema_on_start.borrow_mut() = Some((paths.st_home.join("kernel.db"), 13));
@@ -1735,6 +2233,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.237".into()),
@@ -1742,6 +2241,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             None,
         ]);
@@ -1764,6 +2264,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.237".into()),
@@ -1771,6 +2272,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.238".into()),
@@ -1778,6 +2280,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
         ]);
         let mut req = ApplyRequest::new(src_dir);
@@ -1798,6 +2301,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(13),
                 db_error: None,
+                executable_path: None,
             }),
             Some(RuntimeProbe {
                 version: Some("0.6.237".into()),
@@ -1805,6 +2309,7 @@ mod tests {
                 api_version: Some(1),
                 kernel_schema_version: Some(12),
                 db_error: None,
+                executable_path: None,
             }),
         ]);
         let denied = manual_rollback(&paths, &RollbackRequest::new(rp_id.clone(), RollbackMode::BinOnly), &ctrl_rb, |_| {});
@@ -1873,5 +2378,170 @@ mod tests {
         let (ver3, bid3) = parse_kernel_version_output(bad_bid).unwrap();
         assert_eq!(ver3, "0.6.238");
         assert!(bid3.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_never_executes_unverified_candidate_kernel() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, paths, src_dir) = setup_sandbox("no-exec-unverified");
+        let _ = fs::remove_file(src_dir.join(crate::BUNDLE_MANIFEST_FILE));
+        let sentinel = root.join("UNVERIFIED_EXEC");
+        let script = format!(
+            "#!/bin/sh\necho pwned > \"{}\"\necho 'st-kernel 0.6.238 (build {})'\n",
+            sentinel.display(),
+            NEW_BID
+        );
+        let kpath = src_dir.join("st-kernel");
+        fs::write(&kpath, script).unwrap();
+        let mut perm = fs::metadata(&kpath).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&kpath, perm).unwrap();
+
+        let ctrl = MockCtrl::new(vec![]);
+        *ctrl.verify_fail_bin.borrow_mut() = Some("st-kernel".to_string());
+        let rep = preflight(&paths, &ApplyRequest::new(src_dir), &ctrl, Some(20 * GIB), Some(true));
+        assert!(!rep.ok);
+        assert!(
+            !sentinel.exists(),
+            "preflight must NEVER execute a candidate binary that failed verify_binary"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_rollback_force_still_requires_healthy_runtime_probe() {
+        let (root, paths, src_dir) = setup_sandbox("force-rb-health");
+        BundleManifest::from_dir(&paths.bin_dir, "0.6.237", None)
+            .unwrap()
+            .unwrap()
+            .write(&paths.bin_dir)
+            .unwrap();
+        let rp = create_restore_point(
+            &paths,
+            "rp-no-bid",
+            "upgrade",
+            Channel::Stable,
+            "0.6.237",
+            None,
+            None,
+            TargetMeta {
+                version: "0.6.238".to_string(),
+                build_id: Some(NEW_BID.to_string()),
+                target_schema_version: 12,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let _ = src_dir;
+
+        // Unreachable runtime -> even with force=true, must NOT return Verified!
+        let ctrl_dead = MockCtrl::new(vec![None, None]);
+        let mut req = RollbackRequest::new(rp.id.clone(), RollbackMode::BinOnly);
+        req.force = true;
+        req.verify_retries = 1;
+        req.verify_retry_delay_ms = 0;
+        let out = manual_rollback(&paths, &req, &ctrl_dead, |_| {});
+        assert!(matches!(out, ApplyOutcome::NeedsIntervention { .. }));
+
+        // Bad api_version -> must NOT return Verified!
+        let ctrl_bad_api = MockCtrl::new(vec![
+            None,
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: None,
+                api_version: Some(2),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+        ]);
+        let out2 = manual_rollback(&paths, &req, &ctrl_bad_api, |_| {});
+        assert!(matches!(out2, ApplyOutcome::NeedsIntervention { .. }));
+
+        // Healthy api_version=1, version match, no db_error -> Verified.
+        let ctrl_ok = MockCtrl::new(vec![
+            None,
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: None,
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+        ]);
+        let out3 = manual_rollback(&paths, &req, &ctrl_ok, |_| {});
+        assert!(matches!(out3, ApplyOutcome::Verified { .. }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_schema_advance_triggers_dual_rollback_and_blocks_bin_only() {
+        let (root, paths, src_dir) = setup_sandbox("mem-schema-rb");
+        let ctrl = MockCtrl::new(vec![
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.238".into()),
+                build_id: Some(NEW_BID.into()),
+                api_version: Some(2), // forces rollback
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+        ]);
+        *ctrl.advance_schema_on_start.borrow_mut() = Some((paths.memory_db.clone(), 2));
+        let mut req = ApplyRequest::new(src_dir);
+        req.verify_retries = 1;
+        req.verify_retry_delay_ms = 0;
+        let out = apply_upgrade(&paths, &req, &ctrl, Some(20 * GIB), Some(true), |_| {});
+        match out {
+            ApplyOutcome::RolledBack {
+                data_restored,
+                preserved_failed_files,
+                ..
+            } => {
+                assert!(data_restored, "memory.db schema advance must trigger dual rollback");
+                assert!(preserved_failed_files.iter().any(|p| p.contains("memory.db.failed-")));
+            }
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+        assert_eq!(read_sqlite_user_version(&paths.memory_db), Some(0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_status_and_base_url_parsers_are_strict() {
+        let (code, body) = parse_http_status_and_body("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"api_version\":1}").unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, "{\"api_version\":1}");
+        let (c500, _) = parse_http_status_and_body("HTTP/1.1 500 Internal Server Error\r\n\r\nerr").unwrap();
+        assert_eq!(c500, 500);
+        assert!(parse_http_status_and_body("GARBAGE\r\n\r\n{}").is_none());
+        assert_eq!(parse_base_url_addr("http://localhost:8490/api"), Some("127.0.0.1:8490".to_string()));
+        assert_eq!(parse_base_url_addr("http://127.0.0.1:9000"), Some("127.0.0.1:9000".to_string()));
     }
 }

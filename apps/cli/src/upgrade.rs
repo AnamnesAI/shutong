@@ -8,12 +8,14 @@ use shutong_upgrade::{
     evaluate_channel_transition, inspect_lock, list_restore_points, manual_rollback, preflight,
     prune_restore_points, read_sqlite_user_version, ApplyOutcome, ApplyRequest, BundleManifest,
     Channel, ChannelConfig, ChannelFeed, LockStatus, MacOsLaunchdController, RollbackMode,
-    RollbackRequest, ServiceController, UpgradePaths, BIN_NAMES, CURRENT_KNOWN_SCHEMA_VERSION,
-    DEFAULT_RETENTION_KEEP,
+    RollbackRequest, ServiceController, UpgradePaths, BIN_NAMES, DEFAULT_RETENTION_KEEP,
 };
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::exit;
+
+const MAX_FEED_BYTES: u64 = 1024 * 1024;
 
 fn file_size_or_zero(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
@@ -77,13 +79,13 @@ fn build_local_status(paths: &UpgradePaths, runtime: Option<&Value>) -> (Value, 
     let ver_mismatch = matches!((rt_ver, mf_ver), (Some(a), Some(b)) if a != b);
     let consistent = bins_ok && !build_mismatch && !ver_mismatch;
 
-    let kdb = paths.st_home.join("kernel.db");
-    let mdb = paths.st_home.join("memory.db");
+    let kdb = &paths.kernel_db;
+    let mdb = &paths.memory_db;
     let free = disk_free_bytes(&paths.st_home).unwrap_or(0);
     let cow = detect_cow_supported(&paths.upgrades_dir);
-    let disk_gate = check_disk_gate(free, file_size_or_zero(&kdb), file_size_or_zero(&mdb), cow);
-    let schema = read_sqlite_user_version(&kdb).unwrap_or(CURRENT_KNOWN_SCHEMA_VERSION);
-    let mem_schema = read_sqlite_user_version(&mdb).unwrap_or(0);
+    let disk_gate = check_disk_gate(free, file_size_or_zero(kdb), file_size_or_zero(mdb), cow);
+    let schema = read_sqlite_user_version(kdb);
+    let mem_schema = read_sqlite_user_version(mdb);
     let channel_cfg = ChannelConfig::read(&paths.channel_config_path());
     let lock = match inspect_lock(&paths.lock_path(), shutong_upgrade::now_unix()) {
         LockStatus::Free => json!({"status": "free"}),
@@ -114,9 +116,13 @@ fn build_local_status(paths: &UpgradePaths, runtime: Option<&Value>) -> (Value, 
 }
 
 fn load_feed(feed_source: &str) -> Result<ChannelFeed, String> {
-    if feed_source.starts_with("http://") || feed_source.starts_with("https://") {
+    if feed_source.starts_with("http://") {
+        return Err("Remote update feed URL must use https://".to_string());
+    }
+    if feed_source.starts_with("https://") {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
         let resp = client
@@ -126,12 +132,21 @@ fn load_feed(feed_source: &str) -> Result<ChannelFeed, String> {
         if !resp.status().is_success() {
             return Err(format!("Feed request returned HTTP {}", resp.status()));
         }
-        return resp
-            .json::<ChannelFeed>()
+        let mut buf = Vec::new();
+        resp.take(MAX_FEED_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read channel feed response: {e}"))?;
+        if buf.len() as u64 > MAX_FEED_BYTES {
+            return Err(format!("Channel feed exceeds {} byte limit", MAX_FEED_BYTES));
+        }
+        return serde_json::from_slice::<ChannelFeed>(&buf)
             .map_err(|e| format!("Failed to parse channel feed JSON: {e}"));
     }
     let text = fs::read_to_string(feed_source)
         .map_err(|e| format!("Failed to read feed file '{feed_source}': {e}"))?;
+    if text.len() as u64 > MAX_FEED_BYTES {
+        return Err(format!("Channel feed file exceeds {} byte limit", MAX_FEED_BYTES));
+    }
     serde_json::from_str::<ChannelFeed>(&text)
         .map_err(|e| format!("Failed to parse channel feed JSON: {e}"))
 }
@@ -148,7 +163,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
     let sub = a.pos(0);
     let as_json = a.flag("json");
     let paths = UpgradePaths::from_env();
-    let ctrl = MacOsLaunchdController::from_env();
+    let ctrl = MacOsLaunchdController::from_env_with_base(Some(&crate::client::base()));
 
     match sub {
         "" | "status" => {
@@ -172,8 +187,15 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                         .unwrap_or("unknown")
                 );
                 println!(
-                    "Schema: kernel=v{} memory=v{}",
-                    payload["kernel_schema_version"], payload["memory_schema_version"]
+                    "Schema: kernel={} memory={}",
+                    payload["kernel_schema_version"]
+                        .as_i64()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    payload["memory_schema_version"]
+                        .as_i64()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "unknown".to_string()),
                 );
                 println!(
                     "Manifest sync: {} | Lock: {} | Restore points: {}",
@@ -224,8 +246,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
-            let cur_schema = read_sqlite_user_version(&paths.st_home.join("kernel.db"))
-                .unwrap_or(CURRENT_KNOWN_SCHEMA_VERSION);
+            let cur_schema = read_sqlite_user_version(&paths.kernel_db).unwrap_or(0);
             let decision = evaluate_channel_transition(
                 cfg.channel,
                 &cur_ver,

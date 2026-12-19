@@ -245,8 +245,13 @@ with open(lock_file, "w", encoding="utf-8") as f:
     )
 expect("active .upgrade.lock detected", b.upgrade_lock_active(home) is True)
 kernel_before = list(b.stamps("kernel"))
-rc_locked = run("run", "--force", "--only", "kernel")
-expect("active .upgrade.lock skips backup cleanly", rc_locked == 0 and b.stamps("kernel") == kernel_before)
+rc_locked_sched = run("run", "--only", "kernel")
+expect("active .upgrade.lock skips scheduled backup cleanly (rc 0)", rc_locked_sched == 0 and b.stamps("kernel") == kernel_before)
+rc_locked_force = run("run", "--force", "--only", "kernel")
+expect("active .upgrade.lock reports skipped on forced backup (rc 75)", rc_locked_force == 75 and b.stamps("kernel") == kernel_before)
+with open(lock_file, "w", encoding="utf-8") as f:
+    f.write("[]")
+expect("non-dict .upgrade.lock JSON ignored safely", b.upgrade_lock_active(home) is False)
 with open(lock_file, "w", encoding="utf-8") as f:
     json.dump(
         {

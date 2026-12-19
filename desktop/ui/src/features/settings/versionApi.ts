@@ -40,8 +40,8 @@ export type UpgradeStatusPayload = {
   kernel_version?: string | null
   build_id?: string | null
   api_version?: number
-  kernel_schema_version: number
-  memory_schema_version: number
+  kernel_schema_version: number | null
+  memory_schema_version: number | null
   manifest_sync: {
     status: 'ok' | 'missing' | 'mismatch'
     bins_consistent: boolean
@@ -138,6 +138,9 @@ export type ApplyOutcomePayload = {
   version?: string
   restore_point_id?: string | null
   data_restored?: boolean
+  restored_build_id?: string | null
+  preserved_failed_files?: string[]
+  report?: PreflightReport
 }
 
 type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>
@@ -231,7 +234,9 @@ export async function removeRestorePoint(id: string): Promise<void> {
   await inv('upgrade_delete_restore_point', { id })
 }
 
-export async function runBackupNow(kind: 'daily' | 'kernel' | 'all'): Promise<{ ok: boolean; stdout?: string; stderr?: string }> {
+export async function runBackupNow(
+  kind: 'daily' | 'kernel' | 'all',
+): Promise<{ ok: boolean; skipped?: boolean; exit_code?: number | null; stdout?: string; stderr?: string }> {
   const inv = getTauriInvoke()
   if (!inv) throw new Error('Desktop IPC unavailable')
   return inv('backup_run_now', { kind })

@@ -358,8 +358,8 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
     setSaveBad(false);setMsg(t('settings.saveAllOk'));setBusy(false)
   }
   const test=async(sk:string,ok:string)=>{setSaveBad(false);setMsg(t('settings.testingModel'));try{const o=slots[sk].options[ok];const r=await apiPost<Row>('/api/model_test',{slot:sk,option:ok,base_url:o.base_url,model:o.model,api_key:o.api_key||'',format:o.format||''});setMsg(text(r.reply||t('settings.testModelOk')))}catch(e){setSaveBad(true);setMsg(String(e))}}
-  if(!cfg)return <div className="flex flex-1 min-h-0 items-center justify-center p-6 text-sm text-subtle">{saveBad ? <InlineAlert variant="error">{msg}</InlineAlert> : (msg || t('common.loading'))}</div>
-  const showSaveBar = section === 'intel' || section === 'models' || section === 'budget' || section === 'strategy'
+  const showSaveBar = cfg !== null && (section === 'intel' || section === 'models' || section === 'budget' || section === 'strategy')
+  const needsCfg = section !== 'version'
   return <div className="flex flex-1 min-h-0 flex-col md:flex-row bg-background">
     <aside aria-label={t('settings.navAria')} className="hidden md:flex w-[192px] shrink-0 flex-col gap-0.5 border-r border-border bg-card/30 px-2.5 py-4">
       <div className="px-2 pb-2 text-[11px] font-medium uppercase tracking-wider text-subtle">{t('settings.sidebarTitle')}</div>
@@ -390,7 +390,12 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex-1 overflow-y-auto px-4 py-5 md:px-7">
         <div className="mx-auto max-w-3xl space-y-6">
-          {section === 'intel' && <>
+          {needsCfg && !cfg && (
+            <div className="flex min-h-[240px] items-center justify-center p-6 text-sm text-subtle">
+              {saveBad ? <InlineAlert variant="error">{msg}</InlineAlert> : (msg || t('common.loading'))}
+            </div>
+          )}
+          {cfg && section === 'intel' && <>
             <SectionBlock title={t('settings.langTitle')} description={t('settings.langDesc')}>
               <SettingRow title={t('settings.langTitle')} description={t('settings.langDesc')}>
                 <SegmentedTabs<'en' | 'zh-CN'>
@@ -407,7 +412,7 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
               </SettingRow>)}
             </SectionBlock>
           </>}
-          {section === 'models' && <>
+          {cfg && section === 'models' && <>
             {slots.llm_cloud&&<CloudModels slot={slots.llm_cloud} onChange={slot=>{setSlots(s=>({...s,llm_cloud:slot}))}} onTest={id=>test('llm_cloud',id)}/>}
             <LocalLlmInstall/>
             {Object.entries(slots).filter(([sk])=>sk!=='llm_cloud').map(([sk,slot])=><SectionBlock key={sk} title={slot.label||sk} description={slot.desc}>
@@ -431,11 +436,11 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
                 </div>})}
             </SectionBlock>)}
           </>}
-          {section === 'budget' && <>
+          {cfg && section === 'budget' && <>
             <TokenBudgetCard cfg={cfg} patchCfg={patchCfg} />
             <AutomationPaceCard cfg={cfg} patchCfg={patchCfg} />
           </>}
-          {section === 'strategy' && <>
+          {cfg && section === 'strategy' && <>
             <SectionBlock title={t('settings.strategyTitle')} description={t('settings.strategyDesc')}>
               <SettingRow title={t('settings.maxPerDocTitle')} description={t('settings.maxPerDocDesc')}>
                 <Input uiSize="sm" type="number" className="w-32 tabular-nums" value={cfg.extraction?.max_per_doc??4} onChange={e=>patchCfg('extraction',{...cfg.extraction,max_per_doc:+e.target.value})}/>
@@ -468,8 +473,8 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
               ]} />
             </div>
           </>}
-          {section === 'account' && <AccountCard/>}
-          {section === 'backup' && <div className="space-y-6">
+          {cfg && section === 'account' && <AccountCard/>}
+          {cfg && section === 'backup' && <div className="space-y-6">
             <BackupWizard />
             <NmemImport />
             <SettingsBackup />

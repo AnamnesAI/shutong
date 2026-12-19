@@ -159,11 +159,15 @@ do_actions() {
     tail_file="$BACKUP_DIR/freeze-log-$ts.log"
     tail -n 200 "$KERNEL_LOG" > "$tail_file" 2>/dev/null
 
-    # ④ 自动重启（默认关）
+    # ④ 自动重启（默认关）——sample 耗时 5s，重启前二次检锁防止并发打断刚启动的升级
     restart_tag="0"
     if [ "${ST_FREEZE_AUTORESTART:-}" = "1" ]; then
-        launchctl kickstart -k "gui/$(id -u)/$SERVICE_LABEL" >/dev/null 2>&1
-        restart_tag="1"
+        if upgrade_lock_active "$ST_DATA/backups/upgrades/.upgrade.lock"; then
+            printf '%s skip reason=upgrade_lock_active_before_restart\n' "$(date +%Y-%m-%dT%H:%M:%S)" >> "$EVENT_LOG" 2>/dev/null || true
+        else
+            launchctl kickstart -k "gui/$(id -u)/$SERVICE_LABEL" >/dev/null 2>&1
+            restart_tag="1"
+        fi
     fi
 
     # ⑤ 事件行

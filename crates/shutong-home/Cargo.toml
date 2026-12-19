@@ -1,8 +1,11 @@
 [package]
 name = "shutong-home"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.6.238-beta.4"
+edition = "2021"
+license = "Apache-2.0"
 publish = false
+
+# Dual-workspace crate: intentionally uses literal package fields (no `workspace = true`)
+# so both the root Cargo workspace and standalone `desktop/src-tauri` can depend on it.
 
 [dependencies]

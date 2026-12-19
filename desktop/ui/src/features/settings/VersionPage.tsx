@@ -23,6 +23,7 @@ import {
   saveChannelConfig,
   shortBuildId,
   verifyLatestBackup,
+  type ApplyOutcomePayload,
   type ChannelCheckResult,
   type PreflightReport,
   type RestorePointSummary,
@@ -33,6 +34,33 @@ import {
 
 const BIN_LIST = ['st-kernel', 'st-cli', 'st-mcp'] as const
 
+const LOCK_LABEL_KEYS: Record<string, MessageKey> = {
+  free: 'upgrade.lockFree',
+  active: 'upgrade.lockActive',
+  stale: 'upgrade.lockStale',
+}
+
+const MODE_LABEL_KEYS: Record<string, MessageKey> = {
+  cold_cow: 'upgrade.modeCow',
+  cold_copy: 'upgrade.modeCopy',
+}
+
+const STATE_LABEL_KEYS: Record<string, MessageKey> = {
+  preparing: 'upgrade.statePreparing',
+  snapshotted: 'upgrade.stateSnapshotted',
+  swapped: 'upgrade.stateSwapped',
+  verified: 'upgrade.stateVerified',
+  rolling_back: 'upgrade.stateRollingBack',
+  rolled_back: 'upgrade.stateRolledBack',
+  needs_intervention: 'upgrade.stateNeedsIntervention',
+}
+
+const RESULT_LABEL_KEYS: Record<string, MessageKey> = {
+  ok: 'upgrade.resultOk',
+  failed: 'upgrade.resultFailed',
+  unknown: 'upgrade.resultUnknown',
+}
+
 export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const { t } = useI18n()
   const isDesktop = hasDesktopUpgradeBridge()
@@ -41,6 +69,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [preservedFiles, setPreservedFiles] = useState<string[]>([])
 
   const [channel, setChannel] = useState<UpdateChannel>('stable')
   const [feedUrl, setFeedUrl] = useState('')
@@ -57,13 +86,26 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const [showLogs, setShowLogs] = useState(false)
   const [expandedRp, setExpandedRp] = useState<string | null>(null)
 
+  const [applyConfirmOpen, setApplyConfirmOpen] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<RestorePointSummary | null>(null)
+
   const [rollbackTarget, setRollbackTarget] = useState<RestorePointSummary | null>(null)
   const [rollbackMode, setRollbackMode] = useState<'bin_only' | 'bin_and_data'>('bin_only')
   const [confirmRollback, setConfirmRollback] = useState(false)
 
-  const reload = useCallback(async () => {
+  const formatOutcomeError = (out: ApplyOutcomePayload, fallback: string) => {
+    if (out.outcome === 'preflight_blocked' && out.report) {
+      const errs = out.report.checks.filter(c => c.severity === 'error').map(c => c.message)
+      return errs.length > 0 ? errs.join(' · ') : fallback
+    }
+    return out.reason || fallback
+  }
+
+  const reload = useCallback(async (opts?: { preserveFeedback?: boolean }) => {
     setLoading(true)
-    setError('')
+    if (!opts?.preserveFeedback) {
+      setError('')
+    }
     try {
       const data = await fetchUpgradeStatus()
       setStatus(data)
@@ -72,7 +114,9 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         setFeedUrl(data.channel_config.custom_feed_url || '')
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (!opts?.preserveFeedback) {
+        setError(e instanceof Error ? e.message : String(e))
+      }
     } finally {
       setLoading(false)
     }
@@ -102,16 +146,23 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
 
   useEffect(() => {
     if (!isDesktop) return
+    let cancelled = false
     let unlisten: (() => void) | undefined
     void listenUpgradeProgress(ev => {
+      if (cancelled) return
       setProgress(ev)
       if (ev.log_line) {
         setLogs(prev => [...prev.slice(-49), ev.log_line])
       }
     }).then(fn => {
-      unlisten = fn
+      if (cancelled) {
+        fn()
+      } else {
+        unlisten = fn
+      }
     })
     return () => {
+      cancelled = true
       unlisten?.()
     }
   }, [isDesktop])
@@ -128,8 +179,8 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   }
 
   const handleSaveChannel = async (nextChannel: UpdateChannel) => {
+    if (!isDesktop || busy) return
     setChannel(nextChannel)
-    if (!isDesktop) return
     setError('')
     try {
       await saveChannelConfig(nextChannel, feedUrl)
@@ -172,6 +223,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     setBusy(true)
     setError('')
     setNotice('')
+    setPreservedFiles([])
     try {
       const rep = await runUpgradePreflight(bundleDir.trim(), allowDowngrade)
       setPreflight(rep)
@@ -182,7 +234,16 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     }
   }
 
-  const handleApply = async () => {
+  const handleRequestApply = () => {
+    if (!bundleDir.trim()) {
+      setError(t('upgrade.bundleDirRequired'))
+      return
+    }
+    setApplyConfirmOpen(true)
+  }
+
+  const handleConfirmApply = async () => {
+    setApplyConfirmOpen(false)
     if (!bundleDir.trim()) {
       setError(t('upgrade.bundleDirRequired'))
       return
@@ -190,10 +251,17 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     setBusy(true)
     setError('')
     setNotice('')
+    setPreservedFiles([])
     setLogs([])
     setProgress(null)
     try {
       const out = await runUpgradeApply(bundleDir.trim(), autoSnapshot, allowDowngrade)
+      if (out.report) {
+        setPreflight(out.report)
+      }
+      if (out.preserved_failed_files && out.preserved_failed_files.length > 0) {
+        setPreservedFiles(out.preserved_failed_files)
+      }
       if (out.outcome === 'verified') {
         setNotice(t('upgrade.applyVerified', { version: out.version || '' }))
       } else if (out.outcome === 'rolled_back') {
@@ -201,9 +269,9 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
       } else if (out.outcome === 'needs_intervention') {
         setError(t('upgrade.applyIntervention', { reason: out.reason || '' }))
       } else {
-        setError(out.reason || t('upgrade.applyAborted'))
+        setError(formatOutcomeError(out, t('upgrade.applyAborted')))
       }
-      await reload()
+      await reload({ preserveFeedback: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -212,8 +280,8 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   }
 
   const openRollbackDialog = (rp: RestorePointSummary) => {
-    const currentSchema = status?.kernel_schema_version ?? 0
-    const mustRestoreData = rp.from_schema_version < currentSchema
+    const currentSchema = status?.kernel_schema_version ?? null
+    const mustRestoreData = currentSchema === null || rp.from_schema_version < currentSchema
     setRollbackTarget(rp)
     setRollbackMode(mustRestoreData ? 'bin_and_data' : 'bin_only')
     setConfirmRollback(false)
@@ -224,6 +292,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     setBusy(true)
     setError('')
     setNotice('')
+    setPreservedFiles([])
     setLogs([])
     setProgress(null)
     try {
@@ -232,13 +301,16 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         rollbackMode,
         rollbackMode === 'bin_and_data',
       )
+      if (out.preserved_failed_files && out.preserved_failed_files.length > 0) {
+        setPreservedFiles(out.preserved_failed_files)
+      }
       if (out.outcome === 'verified') {
         setNotice(t('upgrade.rollbackSuccess', { version: out.version || rollbackTarget.from_version }))
       } else {
-        setError(out.reason || t('upgrade.rollbackFailed'))
+        setError(formatOutcomeError(out, t('upgrade.rollbackFailed')))
       }
       setRollbackTarget(null)
-      await reload()
+      await reload({ preserveFeedback: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -246,14 +318,17 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     }
   }
 
-  const handleDeleteRp = async (id: string) => {
+  const handleConfirmDeleteRp = async () => {
+    if (!deleteTarget) return
+    const id = deleteTarget.id
+    setDeleteTarget(null)
     setBusy(true)
     setError('')
     setNotice('')
     try {
       await removeRestorePoint(id)
       setNotice(t('upgrade.deletedRp', { id }))
-      await reload()
+      await reload({ preserveFeedback: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -267,9 +342,10 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     setNotice('')
     try {
       const res = await runBackupNow('all')
-      if (res.ok) setNotice(t('upgrade.backupRunOk'))
+      if (res.skipped) setNotice(t('upgrade.backupRunSkipped'))
+      else if (res.ok) setNotice(t('upgrade.backupRunOk'))
       else setError(res.stderr || res.stdout || t('upgrade.backupRunFail'))
-      await reload()
+      await reload({ preserveFeedback: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -297,17 +373,31 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   }
 
   const restorePoints = status?.restore_points ?? []
-  const currentSchema = status?.kernel_schema_version ?? 0
-  const targetSchemaOlder = rollbackTarget ? rollbackTarget.from_schema_version < currentSchema : false
+  const currentSchema = status?.kernel_schema_version ?? null
+  const currentSchemaLabel = currentSchema !== null ? `v${currentSchema}` : '—'
+  const targetSchemaBlocked = rollbackTarget
+    ? currentSchema === null || rollbackTarget.from_schema_version < currentSchema
+    : false
   const syncStatus = status?.manifest_sync.status ?? 'missing'
   const backup = status?.backup_summary
+  const lockKey = LOCK_LABEL_KEYS[status?.lock?.status || 'free']
+  const resultKey = RESULT_LABEL_KEYS[(backup?.last_result || 'unknown').toLowerCase()]
 
   return (
     <div className="space-y-6">
       {!isDesktop && (
         <InlineAlert variant="info">{t('upgrade.browserReadOnly')}</InlineAlert>
       )}
-      {error && <InlineAlert variant="error">{error}</InlineAlert>}
+      {error && (
+        <InlineAlert variant="error">
+          <div>{error}</div>
+          {preservedFiles.length > 0 && (
+            <div className="mt-1 font-mono text-[11px]">
+              {t('upgrade.preservedFilesLabel', { files: preservedFiles.join(', ') })}
+            </div>
+          )}
+        </InlineAlert>
+      )}
       {notice && <InlineAlert variant="success">{notice}</InlineAlert>}
 
       {/* Card 1: Current Runtime & Component Consistency */}
@@ -326,8 +416,8 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
             items={[
               { label: t('upgrade.appVersion'), value: status?.app_version || '—' },
               { label: t('upgrade.kernelVersion'), value: status?.kernel_version || '—' },
-              { label: t('upgrade.schemaVersion'), value: `v${currentSchema}` },
-              { label: t('upgrade.lockState'), value: status?.lock?.status || 'free' },
+              { label: t('upgrade.schemaVersion'), value: currentSchemaLabel },
+              { label: t('upgrade.lockState'), value: lockKey ? t(lockKey) : (status?.lock?.status || '—') },
             ]}
           />
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -352,7 +442,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               const ok = b?.present && b?.matches_manifest
               return (
                 <Badge key={name} variant={ok ? 'secondary' : 'outline'} className="gap-1 font-mono text-[11px]">
-                  {ok ? <CheckCircle2 className="size-3 text-emerald-500" /> : <AlertTriangle className="size-3 text-amber-500" />}
+                  {ok ? <CheckCircle2 className="size-3 text-success" /> : <AlertTriangle className="size-3 text-warning" />}
                   {name}
                 </Badge>
               )
@@ -365,8 +455,8 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
             value={channel}
             onChange={ch => void handleSaveChannel(ch)}
             options={[
-              ['stable', t('upgrade.channelStable')],
-              ['beta', t('upgrade.channelBeta')],
+              { value: 'stable', label: t('upgrade.channelStable'), disabled: !isDesktop || busy },
+              { value: 'beta', label: t('upgrade.channelBeta'), disabled: !isDesktop || busy },
             ]}
           />
         </SettingRow>
@@ -418,7 +508,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
             <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => void handlePreflight()}>
               {t('upgrade.runPreflight')}
             </Button>
-            <Button size="xs" disabled={!isDesktop || busy || (preflight !== null && !preflight.ok)} onClick={() => void handleApply()}>
+            <Button size="xs" disabled={!isDesktop || busy || (preflight !== null && !preflight.ok)} onClick={handleRequestApply}>
               {t('upgrade.startUpgrade')}
             </Button>
           </div>
@@ -429,15 +519,15 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
                   {preflight.ok ? t('upgrade.preflightPass') : t('upgrade.preflightFail')}
                 </span>
                 <span className="font-mono text-[11px] text-subtle">
-                  {preflight.snapshot_mode} · {formatBytes(preflight.free_bytes)} / {formatBytes(preflight.required_bytes)}
+                  {t(MODE_LABEL_KEYS[preflight.snapshot_mode] || 'upgrade.modeCopy')} · {formatBytes(preflight.free_bytes)} / {formatBytes(preflight.required_bytes)}
                 </span>
               </div>
               {preflight.checks.map(c => (
                 <div key={c.key} className="flex items-start gap-2 text-ink2">
                   {c.severity === 'ok' ? (
-                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-500" />
+                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-success" />
                   ) : c.severity === 'warn' ? (
-                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
                   ) : (
                     <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
                   )}
@@ -501,49 +591,59 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               {t('upgrade.timelineEmpty')}
             </div>
           ) : (
-            restorePoints.map(rp => (
-              <div key={rp.id} className="space-y-2 px-4 py-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="font-mono font-medium text-ink">
-                      {rp.from_version} ({shortBuildId(rp.from_build_id)})
-                    </span>
-                    <Badge variant="outline">{rp.snapshot_mode}</Badge>
-                    <Badge variant="outline">v{rp.from_schema_version}</Badge>
-                    <Badge variant={rp.protected ? 'secondary' : 'outline'}>
-                      {rp.protected ? t('upgrade.rpProtected') : rp.state}
-                    </Badge>
-                    <span className="text-subtle">{rp.created_at}</span>
+            restorePoints.map(rp => {
+              const modeKey = MODE_LABEL_KEYS[rp.snapshot_mode] || 'upgrade.modeCopy'
+              const stateKey = STATE_LABEL_KEYS[rp.state]
+              return (
+                <div key={rp.id} className="space-y-2 px-4 py-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span className="font-mono font-medium text-ink">
+                        {rp.from_version} ({shortBuildId(rp.from_build_id)})
+                      </span>
+                      <Badge variant="outline">{t(modeKey)}</Badge>
+                      <Badge variant="outline">v{rp.from_schema_version}</Badge>
+                      <Badge variant={rp.protected ? 'secondary' : 'outline'}>
+                        {rp.protected ? t('upgrade.rpProtected') : stateKey ? t(stateKey) : rp.state}
+                      </Badge>
+                      <span className="text-subtle">{rp.created_at}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button size="xs" variant="ghost" onClick={() => setExpandedRp(expandedRp === rp.id ? null : rp.id)}>
+                        {t('upgrade.viewDigest')}
+                      </Button>
+                      <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => openRollbackDialog(rp)}>
+                        <RotateCcw className="size-3" />
+                        <span>{t('upgrade.restoreHere')}</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={!isDesktop || busy || rp.protected}
+                        onClick={() => setDeleteTarget(rp)}
+                        aria-label={t('upgrade.deleteRp')}
+                      >
+                        <Trash2 className="size-3" />
+                      </Button>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button size="xs" variant="ghost" onClick={() => setExpandedRp(expandedRp === rp.id ? null : rp.id)}>
-                      {t('upgrade.viewDigest')}
-                    </Button>
-                    <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => openRollbackDialog(rp)}>
-                      <RotateCcw className="size-3" />
-                      <span>{t('upgrade.restoreHere')}</span>
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={!isDesktop || busy || rp.protected}
-                      onClick={() => void handleDeleteRp(rp.id)}
-                      aria-label={t('upgrade.deleteRp')}
-                    >
-                      <Trash2 className="size-3" />
-                    </Button>
-                  </div>
+                  {expandedRp === rp.id && (
+                    <div className="rounded bg-card2/40 px-3 py-2 font-mono text-[11px] text-ink2">
+                      <div>{t('upgrade.digestId')}: {rp.id}</div>
+                      <div>{t('upgrade.digestTrigger')}: {rp.trigger} · {t('upgrade.digestChannel')}: {rp.channel}</div>
+                      <div>{t('upgrade.digestTransition')}: {rp.from_version} (v{rp.from_schema_version}) {'->'} {rp.to_version} (v{rp.to_schema_version})</div>
+                      <div>
+                        {t('upgrade.digestCounts', {
+                          bins: rp.bin_count,
+                          files: rp.data_file_count,
+                          bytes: formatBytes(rp.data_logical_bytes),
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
-                {expandedRp === rp.id && (
-                  <div className="rounded bg-card2/40 px-3 py-2 font-mono text-[11px] text-ink2">
-                    <div>id: {rp.id}</div>
-                    <div>trigger: {rp.trigger} · channel: {rp.channel}</div>
-                    <div>transition: {rp.from_version} (v{rp.from_schema_version}) {'->'} {rp.to_version} (v{rp.to_schema_version})</div>
-                    <div>bins: {rp.bin_count} · data files: {rp.data_file_count} ({formatBytes(rp.data_logical_bytes)})</div>
-                  </div>
-                )}
-              </div>
-            ))
+              )
+            })
           )}
         </div>
       </SectionBlock>
@@ -556,7 +656,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         <div className="space-y-3 px-4 py-3">
           <MetricStrip
             items={[
-              { label: t('upgrade.lastResult'), value: backup?.last_result || 'unknown' },
+              { label: t('upgrade.lastResult'), value: resultKey ? t(resultKey) : (backup?.last_result || t('upgrade.resultUnknown')) },
               { label: t('upgrade.diskFree'), value: formatBytes(status?.storage.st_home_free_bytes) },
               { label: t('upgrade.rpUsage'), value: formatBytes(status?.storage.restore_points_bytes) },
               { label: t('upgrade.archiveUsage'), value: formatBytes(backup?.archive_bytes) },
@@ -586,6 +686,61 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         </div>
       </SectionBlock>
 
+      {/* Upgrade Confirmation Dialog */}
+      <Dialog
+        open={applyConfirmOpen}
+        onClose={busy ? undefined : () => setApplyConfirmOpen(false)}
+        ariaLabel={t('upgrade.applyConfirmTitle')}
+        maxWidth="md"
+      >
+        <div className="space-y-4">
+          <div>
+            <h3 className="m-0 text-sm font-semibold text-ink">{t('upgrade.applyConfirmTitle')}</h3>
+            <p className="m-0 mt-1 text-xs text-subtle">
+              {t('upgrade.applyConfirmDesc', { dir: bundleDir.trim() })}
+            </p>
+          </div>
+          {!autoSnapshot && (
+            <InlineAlert variant="warning">{t('upgrade.applyConfirmNoSnapshot')}</InlineAlert>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button size="xs" variant="outline" disabled={busy} onClick={() => setApplyConfirmOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button size="xs" variant={autoSnapshot ? 'default' : 'destructive'} disabled={busy} onClick={() => void handleConfirmApply()}>
+              {t('upgrade.applyConfirmBtn')}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Delete Restore Point Confirmation Dialog */}
+      <Dialog
+        open={deleteTarget !== null}
+        onClose={busy ? undefined : () => setDeleteTarget(null)}
+        ariaLabel={t('upgrade.deleteDialogTitle')}
+        maxWidth="md"
+      >
+        {deleteTarget && (
+          <div className="space-y-4">
+            <div>
+              <h3 className="m-0 text-sm font-semibold text-ink">{t('upgrade.deleteDialogTitle')}</h3>
+              <p className="m-0 mt-1 text-xs text-subtle">
+                {t('upgrade.deleteDialogDesc', { id: deleteTarget.id })}
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => setDeleteTarget(null)}>
+                {t('common.cancel')}
+              </Button>
+              <Button size="xs" variant="destructive" disabled={busy} onClick={() => void handleConfirmDeleteRp()}>
+                {t('upgrade.deleteConfirmBtn')}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
       {/* Rollback Confirmation Dialog */}
       <Dialog
         open={rollbackTarget !== null}
@@ -600,7 +755,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               <p className="m-0 mt-1 text-xs text-subtle">
                 {t('upgrade.rollbackTransition', {
                   fromVer: status?.kernel_version || status?.manifest_sync.manifest_version || '—',
-                  fromSchema: currentSchema,
+                  fromSchema: currentSchema !== null ? currentSchema : '?',
                   toVer: rollbackTarget.from_version,
                   toSchema: rollbackTarget.from_schema_version,
                 })}
@@ -611,16 +766,18 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
                 <input
                   type="radio"
                   name="rb-mode"
-                  disabled={targetSchemaOlder || busy}
+                  disabled={targetSchemaBlocked || busy}
                   checked={rollbackMode === 'bin_only'}
                   onChange={() => setRollbackMode('bin_only')}
                 />
                 <span>
                   <span className="font-medium text-ink">{t('upgrade.modeBinOnlyTitle')}</span>
                   <span className="block text-subtle">
-                    {targetSchemaOlder
-                      ? t('upgrade.modeBinOnlyBlocked')
-                      : t('upgrade.modeBinOnlyDesc')}
+                    {currentSchema === null
+                      ? t('upgrade.rollbackUnknownSchema')
+                      : targetSchemaBlocked
+                        ? t('upgrade.modeBinOnlyBlocked')
+                        : t('upgrade.modeBinOnlyDesc')}
                   </span>
                 </span>
               </label>
