@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+
+      - name: Install, type-check, build, and test Web UI
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          npx --no-install tsc -b
+          npm run build
+          npm test
+
+  scripts:
+    runs-on: ubuntu-latest
+    env:
+      ST_VAULT: "0"
+      ST_AUTH_MIRROR: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          for f in scripts/*.sh install.sh; do
+            if [[ -f "$f" ]]; then
+              bash -n "$f"
+            fi
+          done
+
+      - name: Run backup script tests
+        run: python3 -B scripts/backup_shutong_test.py
+
+      - name: Run team rules export tests
+        run: python3 -B scripts/export_team_rules_test.py
+
+  rust-workspace:
+    runs-on: ubuntu-latest
+    env:
+      ST_VAULT: "0"
+      ST_AUTH_MIRROR: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ clang libclang-dev pkg-config
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify lightweight crates compile without UI dist
+        run: |
+          cargo check --locked \
+            -p shutong-cli \
+            -p shutong-mcp \
+            -p shutong-home \
+            -p shutong-client \
+            -p shutong-session \
+            --all-targets
+
+      - name: Build Web UI for kernel embedding
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check full Rust workspace
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace --no-fail-fast
