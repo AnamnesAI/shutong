@@ -2,6 +2,14 @@
 
 Local-first long-term memory kernel (`st-kernel`), CLI (`st-cli`), MCP server (`st-mcp`), Web UI, and Tauri desktop/Android shell.
 
+## Required Git workflow
+
+- Treat `main` as the stable integration branch. Never edit, stage, commit, or push directly on `main`. Every change, including documentation and hotfixes, requires a dedicated branch and a reviewed pull request into `main`.
+- Before editing, check `git status -sb`, `git branch --show-current`, and `git worktree list`. Verify the GitHub remote for `AnamnesAI/shutong`. Base new work on its latest `main`. Use a separate worktree for concurrent tasks. Preserve existing changes and continue related review fixes on the same task branch.
+- Follow the [branch naming and review policy](CONTRIBUTING.md#branch-and-review-policy). Keep `personal` and private history isolated. Never publish private refs, force-push, mirror, or push all branches.
+- Verify the effective author and committer identities on the task branch before committing. Branch-specific Git settings may differ from `main`. Never print private addresses or change global Git configuration.
+- Get explicit user authorization for each commit and push. Push only the task branch to the intended remote. Open a draft PR by default when asked to submit one. Leave merging and cleanup to an authorized maintainer.
+
 ## Repository Layout
 
 | Path | Role |
