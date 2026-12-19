@@ -170,6 +170,7 @@ pub fn copy_or_clone_file(src: &Path, dst: &Path) -> Result<SnapshotMode, String
             .args(["-c"])
             .arg(src)
             .arg(dst)
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -186,6 +187,7 @@ pub fn copy_or_clone_file(src: &Path, dst: &Path) -> Result<SnapshotMode, String
             .args(["--reflink=always"])
             .arg(src)
             .arg(dst)
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);

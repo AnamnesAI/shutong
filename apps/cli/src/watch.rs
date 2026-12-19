@@ -1135,7 +1135,7 @@ fn xml_escape(s: &str) -> String {
 pub(crate) fn render_launchd_plist(exe_path: &str, home: &str, opts: &WatchOptions) -> String {
     let interval = opts.interval_secs.clamp(10, 86_400);
     let limit = opts.limit.clamp(1, 200);
-    let log_dir = Path::new(home).join(".shutong/logs");
+    let log_dir = Path::new(home).join(".shutong").join("logs");
     let stdout_log = log_dir.join("sessions-watch.log");
     let stderr_log = log_dir.join("sessions-watch.err.log");
 
@@ -1762,7 +1762,13 @@ mod watch_tests {
         assert!(xml.contains("<integer>120</integer>"));
         assert!(xml.contains("<string>--once</string>"));
         assert!(xml.contains("<string>sp&amp;demo</string>"));
-        assert!(xml.contains("/Users/alice/.shutong/logs/sessions-watch.log"));
+        let expected_log = std::path::Path::new("/Users/alice")
+            .join(".shutong")
+            .join("logs")
+            .join("sessions-watch.log")
+            .to_string_lossy()
+            .to_string();
+        assert!(xml.contains(&expected_log));
         assert!(!xml.contains("ST_SHUTONG_TOKEN"));
         assert!(!xml.contains("x-shutong-key"));
     }

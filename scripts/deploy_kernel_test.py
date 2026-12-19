@@ -12,6 +12,7 @@ ports, services, or real databases.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,21 @@ import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO_ROOT, "scripts", "deploy_kernel.sh")
+
+
+def _read_repo_version():
+    cargo_toml = os.path.join(REPO_ROOT, "Cargo.toml")
+    with open(cargo_toml, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"Unable to parse version from {cargo_toml}")
+    return m.group(1)
+
+
+NEW_VER = _read_repo_version()
+_NEW_MAJOR = int(NEW_VER.split(".", 1)[0])
+HIGHER_VER = f"{_NEW_MAJOR + 1}.0.0"
 
 OLD_BID = "1" * 64
 MF_BAD_BID = "2" * 64
@@ -87,7 +103,7 @@ class DeployKernelSandboxTests(unittest.TestCase):
         self._reset_live_legacy_traps()
         for name in ("st-kernel", "st-cli", "st-mcp"):
             self._make_new_bin(
-                os.path.join(self.src_new, name), "0.6.237", NEW_BID, f"NEW_{name}_237"
+                os.path.join(self.src_new, name), NEW_VER, NEW_BID, f"NEW_{name}_237"
             )
             self._make_trap_bin(
                 os.path.join(self.src_trap, name), f"TRAP_{name}_237", self.src_touched
@@ -265,7 +281,7 @@ echo "{marker}"
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps({"api_version": 1, "build_id": OLD_BID}),
             },
         )
@@ -284,7 +300,7 @@ echo "{marker}"
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236"}),
             },
         )
@@ -298,7 +314,7 @@ echo "{marker}"
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                     {"api_version": 1, "version": "0.6.236", "build_id": WRONG_BID}
                 ),
@@ -329,7 +345,7 @@ echo "{marker}"
                             {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                         ),
                         "ST_DEPLOY_RUNTIME": json.dumps(
-                            {"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}
+                            {"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}
                         ),
                         "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                             {"api_version": 1, "version": "0.6.236", "build_id": bad_bid}
@@ -346,7 +362,7 @@ echo "{marker}"
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                     {"api_version": 1, "version": "0.6.235", "build_id": OLD_BID}
                 ),
@@ -362,7 +378,7 @@ echo "{marker}"
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps({"api_version": 1, "build_id": OLD_BID}),
             },
         )
@@ -376,7 +392,7 @@ echo "{marker}"
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                     {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                 ),
@@ -417,7 +433,7 @@ exit 0
                 "ST_DEPLOY_LAUNCHCTL": lc_toggle,
                 "ST_DEPLOY_ROLLBACK_BOOTOUT_TIMEOUT": "1",
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                     {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                 ),
@@ -446,7 +462,7 @@ exit 0
                 skip_proc=False,
                 env_extra={
                     "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                    "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                    "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                     "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                         {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                     ),
@@ -477,7 +493,7 @@ exit 0
                 skip_proc=False,
                 env_extra={
                     "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}),
-                    "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                    "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                     "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                         {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                     ),
@@ -497,7 +513,7 @@ exit 0
             args=("--apply",),
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps({"api_version": 1, "build_id": OLD_BID}),
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps(
                     {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                 ),
@@ -517,7 +533,7 @@ exit 0
             old_ver="0.6.236",
             args=("--apply",),
             env_extra={
-                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.237", "build_id": WRONG_BID}),
+                "ST_DEPLOY_RUNTIME": json.dumps({"api_version": 1, "version": NEW_VER, "build_id": WRONG_BID}),
                 "ST_DEPLOY_ROLLBACK_RUNTIME": json.dumps({"api_version": 1, "version": "0.6.236"}),
             },
         )
@@ -539,7 +555,7 @@ exit 0
             old_ver="0.6.236",
             env_extra={
                 "ST_DEPLOY_CUR_RUNTIME": json.dumps(
-                    {"api_version": 1, "version": "0.6.238", "build_id": OLD_BID}
+                    {"api_version": 1, "version": HIGHER_VER, "build_id": OLD_BID}
                 )
             },
         )
@@ -564,7 +580,7 @@ exit 0
                     {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                 ),
                 "ST_DEPLOY_RUNTIME": json.dumps(
-                    {"api_version": 1, "version": "0.6.237", "build_id": NEW_BID}
+                    {"api_version": 1, "version": NEW_VER, "build_id": NEW_BID}
                 ),
             },
         )
@@ -572,7 +588,7 @@ exit 0
         self.assertIn("KERNEL_DEPLOY_OK", r_ok.stdout)
         with open(os.path.join(self.bin_dir, ".bundle-manifest.json"), encoding="utf-8") as f:
             mf = json.load(f)
-        self.assertEqual(mf["version"], "0.6.237")
+        self.assertEqual(mf["version"], NEW_VER)
         self.assertEqual(mf["build_id"], NEW_BID)
         self.assertFalse(os.path.exists(self.touched))
 
@@ -613,7 +629,7 @@ exit 0
                     {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
                 ),
                 "ST_DEPLOY_RUNTIME": json.dumps(
-                    {"api_version": 1, "version": "0.6.237", "build_id": NEW_BID}
+                    {"api_version": 1, "version": NEW_VER, "build_id": NEW_BID}
                 ),
             },
         )

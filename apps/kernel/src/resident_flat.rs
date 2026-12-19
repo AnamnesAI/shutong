@@ -1096,9 +1096,10 @@ pub(crate) mod g1c_zero_lock_tests {
     use crate::util::{probe_read, PROBE_RESIDENT_FLAT};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
-    /// 终态锚：churn 注入下并发检索全程零持锁（probe held_ms < 50ms）+ 快照无撕裂。
-    /// 形态对照：旧守卫贯穿形态下本测必红——检索线程模拟检索工作含 60ms 等待窗
-    ///（G1 嵌入等待窗的缩比），守卫存续期覆盖该窗 → watcher 必采到 >50ms held_ms。
+    /// 终态锚：churn 注入下并发检索全程零持锁（try_lock 结构断言 + probe held_ms < 180ms）+ 快照无撕裂。
+    /// 形态对照：旧守卫贯穿形态下本测必红——检索线程模拟检索工作含 250ms 等待窗
+    ///（G1 嵌入等待窗的缩比），守卫存续期覆盖该窗 → try_lock 必失败且 watcher 必采到 ≥250ms held_ms；
+    /// 阈值 180ms 严格小于 250ms 等待窗，同时留足共享 CI 机 70–100ms 调度抢占余量。
     #[test]
     fn g1c_concurrent_search_holds_no_resident_flat_lock_during_churn() {
         let e = f2_fx("g1c");
@@ -1129,7 +1130,7 @@ pub(crate) mod g1c_zero_lock_tests {
             }
             resident_reload_once();   // 终局收敛
         });
-        // watcher 线程：2ms 间隔高频采样 lock-probe 槽（held>52ms 必被采中——采样距
+        // watcher 线程：2ms 间隔高频采样 lock-probe 槽（held>180ms 必被采中——采样距
         // 远小于阈值），记录全程最大 held_ms
         let done_p = done.clone();
         let max_held = std::sync::Arc::new(AtomicU64::new(0));
@@ -1142,18 +1143,27 @@ pub(crate) mod g1c_zero_lock_tests {
             }
         });
         // 检索线程 ×2：defer 臂（serve 默认部署形态）循环取快照——每轮含 text_scan +
-        // 60ms 等待窗（模拟嵌入等待：旧形态此处全程持守卫=held_ms 必 >50ms）
+        // 250ms 等待窗（模拟嵌入等待：旧形态此处全程持守卫 → try_lock 必失败且 held_ms ≥250ms）
+        let unlocked_checks = std::sync::Arc::new(AtomicU64::new(0));
         let mut searchers = Vec::new();
         for sn in 0..2 {
             let done_s = done.clone();
             let rounds = std::sync::Arc::new(AtomicU64::new(0));
             let rounds_s = rounds.clone();
+            let unlocked_s = unlocked_checks.clone();
             searchers.push(std::thread::spawn(move || {
                 while !done_s.load(SeqCst) {
                     let handle = flat_for_search_with_tx(None, true).expect("churn 期检索不得 Err");
+                    // Deterministic structural check: holding `handle` must not hold RESIDENT_FLAT.
+                    if let Some(m) = RESIDENT_FLAT.get() {
+                        if let Ok(g) = m.try_lock() {
+                            drop(g);
+                            unlocked_s.fetch_add(1, SeqCst);
+                        }
+                    }
                     assert_snapshot_consistent(&handle, &format!("g1c searcher{sn}"));
                     let _lane = handle.text_scan("F2 种子块", 5, None);   // 检索工作（快照上）
-                    std::thread::sleep(std::time::Duration::from_millis(60));   // 等待窗缩比
+                    std::thread::sleep(std::time::Duration::from_millis(250));   // 等待窗缩比
                     drop(handle);
                     rounds_s.fetch_add(1, SeqCst);
                 }
@@ -1164,11 +1174,16 @@ pub(crate) mod g1c_zero_lock_tests {
         writer.join().unwrap();
         reloader.join().unwrap();
         watcher.join().unwrap();
-        // 终态锚①：churn 全程 probe 观测面无 ≥50ms 持有（检索/重装/置脏全部微秒级短锁）
+        // 结构锚：持守检索快照期间必须能无阻塞取得 RESIDENT_FLAT（旧守卫贯穿形态必为 0）
+        assert!(
+            unlocked_checks.load(SeqCst) > 0,
+            "持守检索快照 handle 期间 try_lock(RESIDENT_FLAT) 从未成功——检索零持锁终态被破坏"
+        );
+        // 终态锚①：churn 全程 probe 观测面无 ≥180ms 持有（严格小于 250ms 模拟等待窗）
         let held = max_held.load(SeqCst);
-        // 观测留痕：--nocapture 可读实测数字（阈值 50ms；G1 异常场景 held_ms=秒级）
-        println!("g1c 实测 RESIDENT_FLAT 全程最大持有 {held}ms（阈值 50ms；G1 事故形态秒级）");
-        assert!(held < 50, "churn 注入下 RESIDENT_FLAT 最大持有 {held}ms ≥50ms——\
+        // 观测留痕：--nocapture 可读实测数字（阈值 180ms，等待窗 250ms；G1 异常场景 held_ms=秒级）
+        println!("g1c 实测 RESIDENT_FLAT 全程最大持有 {held}ms（阈值 180ms，模拟等待窗 250ms；G1 事故形态秒级）");
+        assert!(held < 180, "churn 注入下 RESIDENT_FLAT 最大持有 {held}ms ≥180ms——\
             检索零持锁终态被破坏（守卫贯穿/锁内阻塞点回潮）");
         // 非空转证据：churn 真实发生（后台重装 ≥1 轮成功；桩 800ms 下写窗 400ms 至少
         // 触发信号，装载完成计 reload_ok）

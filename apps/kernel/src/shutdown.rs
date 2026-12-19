@@ -25,12 +25,83 @@
 // None）走既有降级口径（嵌入空向量沉底 / job 留 running 由 stale-requeue 重排）。
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
+struct ShutdownGate {
+    shutting_down: AtomicBool,
+    inflight: AtomicIsize,
+}
+
+struct GateGuard<'a> {
+    gate: &'a ShutdownGate,
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ShutdownGate {
+    const fn new() -> Self {
+        Self {
+            shutting_down: AtomicBool::new(false),
+            inflight: AtomicIsize::new(0),
+        }
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn inflight(&self) -> isize {
+        self.inflight.load(Ordering::Acquire)
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    fn acquire(&self) -> Option<GateGuard<'_>> {
+        if self.shutting_down() {
+            return None;
+        }
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        if self.shutting_down() {
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(GateGuard { gate: self })
+    }
+
+    /// 纯等待循环（时钟/睡眠注入，可测）：轮询在飞计数归零；限时 budget 内归零返回
+    /// (true, 等待时长)，超时返回 (false, 实际耗时)。now 返回自开始起经过的时长。
+    /// 单次睡眠钳 ≤POLL_MS（有界轮询，虚拟时钟测试断言无长眠）。
+    fn wait_drained<FN, SL>(
+        &self,
+        mut now: FN,
+        mut sleep: SL,
+        budget: std::time::Duration,
+    ) -> (bool, std::time::Duration)
+    where
+        FN: FnMut() -> std::time::Duration,
+        SL: FnMut(std::time::Duration),
+    {
+        loop {
+            if self.inflight() == 0 {
+                return (true, now());
+            }
+            let elapsed = now();
+            if elapsed >= budget {
+                return (false, elapsed);
+            }
+            let remain = budget.saturating_sub(elapsed);
+            sleep(std::time::Duration::from_millis(POLL_MS).min(remain));
+        }
+    }
+}
+
 /// 全局关停闸：置位后（a）InflightGuard:acquire 拒绝登记并让调用方降级，
 /// （b）quiet_exit 的限时等待开始计时。只置不清（进程即将退出）。
-static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-
-/// 在飞 Metal/任务工作计数。守卫构造 +1 / Drop -1（panic unwind 也走 Drop）。
-static INFLIGHT: AtomicIsize = AtomicIsize::new(0);
+static GLOBAL_GATE: ShutdownGate = ShutdownGate::new();
 
 /// 默认限时等待预算：5s（G5 建议口径）。超时即降级 _exit 兜底，防死锁反噬可用性。
 const DEFAULT_BUDGET_MS: u64 = 5000;
@@ -38,56 +109,34 @@ const DEFAULT_BUDGET_MS: u64 = 5000;
 const POLL_MS: u64 = 50;
 
 pub(crate) fn shutting_down() -> bool {
-    SHUTTING_DOWN.load(Ordering::Acquire)
+    GLOBAL_GATE.shutting_down()
 }
 
 pub(crate) fn inflight() -> isize {
-    INFLIGHT.load(Ordering::Acquire)
+    GLOBAL_GATE.inflight()
+}
+
+fn parse_quiet_budget(raw: Option<&str>) -> std::time::Duration {
+    match raw.and_then(|v| v.parse::<u64>().ok()) {
+        Some(ms) if ms > 0 => std::time::Duration::from_millis(ms),
+        _ => std::time::Duration::from_millis(DEFAULT_BUDGET_MS),
+    }
 }
 
 /// 限时等待预算（ST_QUIET_EXIT_BUDGET_MS 可调，黑盒验证用；非法值回落默认 5s）。
 fn quiet_budget() -> std::time::Duration {
-    match std::env::var("ST_QUIET_EXIT_BUDGET_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-        Some(ms) if ms > 0 => std::time::Duration::from_millis(ms),
-        _ => std::time::Duration::from_millis(DEFAULT_BUDGET_MS),
-    }
+    parse_quiet_budget(std::env::var("ST_QUIET_EXIT_BUDGET_MS").ok().as_deref())
 }
 
 /// 在飞守卫：acquire 成功=计数 +1 并持守至 Drop（-1）。关停闸已置 → None（调用方
 /// 走降级）。双检口径：+1 后复读闸——若置位发生在 +1 与复读之间，立即回退计数并
 /// 返 None（避免无谓拖住退出至超时）；若置位发生在 +1 前，置位方的等待必然看到
 /// 本计数，先等后出，安全。
-pub(crate) struct InflightGuard;
+pub(crate) struct InflightGuard(GateGuard<'static>);
 
 impl InflightGuard {
     pub(crate) fn acquire() -> Option<InflightGuard> {
-        if shutting_down() { return None; }
-        INFLIGHT.fetch_add(1, Ordering::AcqRel);
-        if shutting_down() {
-            INFLIGHT.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        Some(InflightGuard)
-    }
-}
-
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        INFLIGHT.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// 纯等待循环（时钟/睡眠注入，可测）：轮询在飞计数归零；限时 budget 内归零返回
-/// (true, 等待时长)，超时返回 (false, 实际耗时)。now 返回自开始起经过的时长。
-/// 单次睡眠钳 ≤POLL_MS（有界轮询，虚拟时钟测试断言无长眠）。
-fn wait_drained<FN, SL>(mut now: FN, mut sleep: SL, budget: std::time::Duration) -> (bool, std::time::Duration)
-where FN: FnMut() -> std::time::Duration, SL: FnMut(std::time::Duration) {
-    loop {
-        if inflight() == 0 { return (true, now()); }
-        let elapsed = now();
-        if elapsed >= budget { return (false, elapsed); }
-        let remain = budget.saturating_sub(elapsed);
-        sleep(std::time::Duration::from_millis(POLL_MS).min(remain));
+        GLOBAL_GATE.acquire().map(InflightGuard)
     }
 }
 
@@ -96,7 +145,7 @@ where FN: FnMut() -> std::time::Duration, SL: FnMut(std::time::Duration) {
 /// 阻塞 ≤budget（信号 task 是 tokio 任务、看门狗是独立线程——进程将亡，阻塞无碍；
 /// 二者并发触发时置闸幂等、先到者退出生效）。
 pub(crate) fn quiet_exit(reason: &str) -> ! {
-    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    GLOBAL_GATE.begin_shutdown();
     let budget = quiet_budget();
     // ASCII 稳定标记（quiet_exit_started/drained/timeout）供脚本/日志检索机器化
     // （黑盒验收 grep 锚点，与中文正文编码无关）。
@@ -105,7 +154,7 @@ pub(crate) fn quiet_exit(reason: &str) -> ! {
             budget.as_millis(), budget.as_millis()));
     eprintln!("[shutdown] 静默退出（{reason}）：等待在飞工作归零（≤{}ms）…", budget.as_millis());
     let start = std::time::Instant::now();
-    let (drained, waited) = wait_drained(
+    let (drained, waited) = GLOBAL_GATE.wait_drained(
         || start.elapsed(),
         |d| std::thread::sleep(d),
         budget);
@@ -138,95 +187,74 @@ pub(crate) fn quiet_exit(reason: &str) -> ! {
 }
 
 // ═══ G5b TDD：静默退出纯逻辑（计数登记/等待/超时判定，时钟注入） ═══
-// 纪律：本模块测试经 G5B_TEST_LOCK 串行 + 起始/结束 test_reset 清场——SHUTTING_DOWN/
-// INFLIGHT 是进程级全局，并行测试互踩会假红（同 ST_HOME_TEST_LOCK 口径）。
+// Each test constructs an isolated local ShutdownGate so parallel tests in other
+// modules (e.g. obs/queue) can call GLOBAL_GATE concurrently without interference.
 #[cfg(test)]
 mod g5b_shutdown_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
-    use std::sync::Mutex;
     use std::time::Duration;
-
-    static G5B_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    struct G5BEnv { _g: std::sync::MutexGuard<'static, ()> }
-    impl G5BEnv {
-        fn new(tag: &str) -> G5BEnv {
-            let g = G5B_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            test_reset();
-            eprintln!("[g5b-test] {tag} 起始清场完成");
-            G5BEnv { _g: g }
-        }
-    }
-    impl Drop for G5BEnv {
-        fn drop(&mut self) { test_reset(); }
-    }
-
-    fn test_reset() {
-        SHUTTING_DOWN.store(false, Ordering::SeqCst);
-        INFLIGHT.store(0, Ordering::SeqCst);
-    }
 
     /// 计数登记/释放：acquire +1、Drop -1，归零语义成立（exit 路径等的就是它）。
     #[test]
     fn g5b_acquire_release_counts() {
-        let _e = G5BEnv::new("acquire_release");
-        assert_eq!(inflight(), 0);
-        let g = InflightGuard::acquire().expect("非关停态必须登记成功");
-        assert_eq!(inflight(), 1, "acquire 后在飞计数 +1");
+        let gate = ShutdownGate::new();
+        assert_eq!(gate.inflight(), 0);
+        let g = gate.acquire().expect("非关停态必须登记成功");
+        assert_eq!(gate.inflight(), 1, "acquire 后在飞计数 +1");
         drop(g);
-        assert_eq!(inflight(), 0, "Drop 后在飞计数归零（exit 路径可立即放行）");
+        assert_eq!(gate.inflight(), 0, "Drop 后在飞计数归零（exit 路径可立即放行）");
     }
 
     /// 多守卫叠加（嵌套场景：native job 内再走 embed）：计数累加、逐一释放后归零。
     #[test]
     fn g5b_nested_guards_count_up_and_drain() {
-        let _e = G5BEnv::new("nested");
-        let g1 = InflightGuard::acquire().unwrap();
-        let g2 = InflightGuard::acquire().unwrap();
-        assert_eq!(inflight(), 2, "双守卫叠加计数=2");
+        let gate = ShutdownGate::new();
+        let g1 = gate.acquire().unwrap();
+        let g2 = gate.acquire().unwrap();
+        assert_eq!(gate.inflight(), 2, "双守卫叠加计数=2");
         drop(g2);
-        assert_eq!(inflight(), 1);
+        assert_eq!(gate.inflight(), 1);
         drop(g1);
-        assert_eq!(inflight(), 0);
+        assert_eq!(gate.inflight(), 0);
     }
 
     /// panic 安全：守卫活在栈上，unwind 走 Drop——panic 后计数必须归零
     /// （设计纪律「登记必须 panic 安全」，防计数泄漏永久卡住退出等待）。
     #[test]
     fn g5b_panic_unwind_releases_guard() {
-        let _e = G5BEnv::new("panic_unwind");
+        let gate = ShutdownGate::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _g = InflightGuard::acquire().unwrap();
-            assert_eq!(inflight(), 1);
+            let _g = gate.acquire().unwrap();
+            assert_eq!(gate.inflight(), 1);
             panic!("模拟工作 panic");
         }));
         assert!(r.is_err());
-        assert_eq!(inflight(), 0, "unwind 必须经 Drop 释放在飞计数");
+        assert_eq!(gate.inflight(), 0, "unwind 必须经 Drop 释放在飞计数");
     }
 
     /// 关停闸置位后 acquire 拒登记：返回 None 且计数不变（新 Metal 工作被闸住，
     /// 调用方走既有降级口径——嵌入空向量/job 重排）。
     #[test]
     fn g5b_acquire_rejected_when_shutting_down() {
-        let _e = G5BEnv::new("rejected");
-        SHUTTING_DOWN.store(true, Ordering::SeqCst);
-        assert!(shutting_down());
-        assert!(InflightGuard::acquire().is_none(), "关停中必须拒登记");
-        assert_eq!(inflight(), 0, "拒登记不得污染计数");
+        let gate = ShutdownGate::new();
+        gate.begin_shutdown();
+        assert!(gate.shutting_down());
+        assert!(gate.acquire().is_none(), "关停中必须拒登记");
+        assert_eq!(gate.inflight(), 0, "拒登记不得污染计数");
     }
 
     /// 关停闸置位瞬间已持守的工作不受影响：守卫仍有效、计数仍 >0（等待方必须
     /// 等它），直到 Drop 归零——双检只拦「新登记」，不撤「已登记」。
     #[test]
     fn g5b_existing_guard_survives_shutdown_flag() {
-        let _e = G5BEnv::new("survive");
-        let g = InflightGuard::acquire().unwrap();
-        SHUTTING_DOWN.store(true, Ordering::SeqCst);
-        assert_eq!(inflight(), 1, "已登记的在飞工作不被闸撤销");
+        let gate = ShutdownGate::new();
+        let g = gate.acquire().unwrap();
+        gate.begin_shutdown();
+        assert_eq!(gate.inflight(), 1, "已登记的在飞工作不被闸撤销");
         drop(g);
-        assert_eq!(inflight(), 0);
+        assert_eq!(gate.inflight(), 0);
     }
 
     /// 集成红（可测形态）——「在飞工作时 exit 路径先等后出」：在飞工作持守中
@@ -234,10 +262,10 @@ mod g5b_shutdown_tests {
     /// 完成释放，须等到归零才放行（drained=true、等待 ≥400ms），而非立即退出。
     #[test]
     fn g5b_wait_first_exit_later_inflight_drains_midway() {
-        let _e = G5BEnv::new("wait_first");
-        let guard: Rc<RefCell<Option<InflightGuard>>> =
-            Rc::new(RefCell::new(InflightGuard::acquire()));
-        assert_eq!(inflight(), 1, "在飞工作已登记");
+        let gate = ShutdownGate::new();
+        let guard: Rc<RefCell<Option<GateGuard<'_>>>> =
+            Rc::new(RefCell::new(gate.acquire()));
+        assert_eq!(gate.inflight(), 1, "在飞工作已登记");
         let t = Rc::new(Cell::new(0u64));
         let sleeps = Rc::new(RefCell::new(Vec::<u64>::new()));
         let t_now = t.clone();
@@ -253,11 +281,11 @@ mod g5b_shutdown_tests {
                 *g_rel.borrow_mut() = None;
             }
         };
-        let (drained, waited) = wait_drained(now, sleep, Duration::from_millis(5000));
+        let (drained, waited) = gate.wait_drained(now, sleep, Duration::from_millis(5000));
         assert!(drained, "在飞工作限时内归零 → drained 放行");
         assert!(waited >= Duration::from_millis(400),
             "必须先等在飞归零（≥400ms）再出：waited={waited:?}");
-        assert_eq!(inflight(), 0, "放行时计数已归零（C++ 静态析构无并发 Metal 用户）");
+        assert_eq!(gate.inflight(), 0, "放行时计数已归零（C++ 静态析构无并发 Metal 用户）");
         assert!(sleeps.borrow().iter().all(|&d| d <= 50), "单次睡眠有界（≤POLL_MS）: {:?}",
             sleeps.borrow());
     }
@@ -266,8 +294,8 @@ mod g5b_shutdown_tests {
     /// 降级 _exit 兜底），耗时=预算、无死循环、睡眠有界。
     #[test]
     fn g5b_wait_timeout_bails_at_budget() {
-        let _e = G5BEnv::new("timeout");
-        let _g = InflightGuard::acquire().unwrap(); // 永不释放
+        let gate = ShutdownGate::new();
+        let _g = gate.acquire().unwrap(); // 永不释放
         let t = Rc::new(Cell::new(0u64));
         let sleeps = Rc::new(RefCell::new(Vec::<u64>::new()));
         let t_now = t.clone();
@@ -279,7 +307,7 @@ mod g5b_shutdown_tests {
             t_slp.set(t_slp.get() + d.as_millis() as u64);
         };
         let budget = Duration::from_millis(5000);
-        let (drained, waited) = wait_drained(now, sleep, budget);
+        let (drained, waited) = gate.wait_drained(now, sleep, budget);
         assert!(!drained, "在飞不归零必须超时判定 false");
         assert_eq!(waited, budget, "恰在预算点返回（虚拟时钟精确）");
         assert!(sleeps.borrow().iter().all(|&d| d <= 50), "睡眠有界");
@@ -289,11 +317,11 @@ mod g5b_shutdown_tests {
     /// 预算=0 的边界：在飞未清时立即超时（不 sleep 一轮就返回），降级路径零延迟。
     #[test]
     fn g5b_zero_budget_times_out_immediately() {
-        let _e = G5BEnv::new("zero_budget");
-        let _g = InflightGuard::acquire().unwrap();
+        let gate = ShutdownGate::new();
+        let _g = gate.acquire().unwrap();
         let t = Rc::new(Cell::new(0u64));
         let now = move || Duration::from_millis(t.get());
-        let (drained, waited) = wait_drained(now, |_| {}, Duration::ZERO);
+        let (drained, waited) = gate.wait_drained(now, |_| {}, Duration::ZERO);
         assert!(!drained);
         assert_eq!(waited, Duration::ZERO);
     }
@@ -301,27 +329,31 @@ mod g5b_shutdown_tests {
     /// 已归零则零等待放行（常态路径：无在飞工作时退出不等）。
     #[test]
     fn g5b_drained_immediate_when_no_inflight() {
-        let _e = G5BEnv::new("immediate");
+        let gate = ShutdownGate::new();
         let t = Rc::new(Cell::new(0u64));
         let now = move || Duration::from_millis(t.get());
-        let (drained, waited) = wait_drained(now, |_| {}, Duration::from_millis(5000));
+        let (drained, waited) = gate.wait_drained(now, |_| {}, Duration::from_millis(5000));
         assert!(drained);
         assert_eq!(waited, Duration::ZERO, "无在飞工作零等待");
     }
 
-    /// 预算环境变量：ST_QUIET_EXIT_BUDGET_MS 合法值生效、非法/零值回落默认 5s。
+    /// 预算解析：ST_QUIET_EXIT_BUDGET_MS 合法值生效、非法/零值/缺失回落默认 5s。
     #[test]
     fn g5b_budget_env_override() {
-        let _e = G5BEnv::new("budget_env");
-        std::env::set_var("ST_QUIET_EXIT_BUDGET_MS", "1234");
-        assert_eq!(quiet_budget(), Duration::from_millis(1234));
-        std::env::set_var("ST_QUIET_EXIT_BUDGET_MS", "not-a-number");
-        assert_eq!(quiet_budget(), Duration::from_millis(DEFAULT_BUDGET_MS),
-            "非法值回落默认");
-        std::env::set_var("ST_QUIET_EXIT_BUDGET_MS", "0");
-        assert_eq!(quiet_budget(), Duration::from_millis(DEFAULT_BUDGET_MS),
-            "0 视为非法（0 预算=放弃静默，与静默期要求冲突）");
-        std::env::remove_var("ST_QUIET_EXIT_BUDGET_MS");
-        assert_eq!(quiet_budget(), Duration::from_millis(DEFAULT_BUDGET_MS));
+        assert_eq!(parse_quiet_budget(Some("1234")), Duration::from_millis(1234));
+        assert_eq!(
+            parse_quiet_budget(Some("not-a-number")),
+            Duration::from_millis(DEFAULT_BUDGET_MS),
+            "非法值回落默认"
+        );
+        assert_eq!(
+            parse_quiet_budget(Some("0")),
+            Duration::from_millis(DEFAULT_BUDGET_MS),
+            "0 视为非法（0 预算=放弃静默，与静默期要求冲突）"
+        );
+        assert_eq!(
+            parse_quiet_budget(None),
+            Duration::from_millis(DEFAULT_BUDGET_MS)
+        );
     }
 }

@@ -36,6 +36,8 @@ export default defineConfig({
           { text: '数据归属设计', link: '/DATA-OWNERSHIP' },
           { text: '存储演进说明', link: '/STORAGE-EVOLUTION' },
           { text: '版本更新与双回滚', link: '/UPGRADE-BACKUP-RESTORE' },
+          { text: '前端 UI 风格规范', link: '/UI-STYLE-GUIDE' },
+          { text: '后端代码规范', link: '/BACKEND-CODING-STANDARDS' },
         ],
       },
       { text: '检索评测', link: '/evals/' },
@@ -63,6 +65,13 @@ export default defineConfig({
           { text: '数据归属设计', link: '/DATA-OWNERSHIP' },
           { text: '存储演进说明', link: '/STORAGE-EVOLUTION' },
           { text: '版本更新与双回滚', link: '/UPGRADE-BACKUP-RESTORE' },
+        ],
+      },
+      {
+        text: '开发规范',
+        items: [
+          { text: '前端 UI 风格规范', link: '/UI-STYLE-GUIDE' },
+          { text: '后端代码规范', link: '/BACKEND-CODING-STANDARDS' },
         ],
       },
       {
