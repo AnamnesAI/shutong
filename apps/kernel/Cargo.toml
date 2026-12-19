@@ -34,7 +34,7 @@ llama-cpp-2 = "0.1"
 # Engine log routing (src/engine_log.rs) calls llama_log_set directly; llama-cpp-2
 # does not expose this hook. Locked to the same crate version as llama-cpp-2.
 llama-cpp-sys-2 = "0.1"
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 serde_json = { workspace = true }
 jieba-rs = "0.7"
 reqwest = { workspace = true }

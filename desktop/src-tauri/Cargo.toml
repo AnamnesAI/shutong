@@ -6,7 +6,7 @@ authors = ["Shutong Contributors"]
 license = "Apache-2.0"
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.92"
 
 # 防泄漏第二层：剥离符号表（同根 Cargo.toml 注释）
 # 独立工作区边界：保持与根 Cargo Workspace 隔离（独立版本、锁文件与 release profile）
