@@ -87,8 +87,21 @@ where
         return lexical;
     }
     let h = st_home.expect("ExplicitHome guarantees non-empty ST_HOME");
-    let Ok(resolved_home) = canonicalize(Path::new(h)) else {
-        return HomeClassification::ExplicitHome;
+    // A new instance may not exist yet. Resolve the nearest existing ancestor
+    // so a symlink into a temporary tree cannot select the regular credentials.
+    let candidate = cwd.join(h);
+    let mut path = candidate.as_path();
+    let resolved_home = loop {
+        match canonicalize(path) {
+            Ok(real) => break real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = path.parent() else {
+                    return HomeClassification::ExplicitHome;
+                };
+                path = parent;
+            }
+            Err(_) => return HomeClassification::IsolatedTemp,
+        }
     };
     if canonicalize(temp_root)
         .map(|b| resolved_home.starts_with(b))
@@ -270,6 +283,24 @@ mod tests {
             classify_st_home_lexical(Some("st-rel"), tmp, tmp, &[]),
             HomeClassification::IsolatedTemp
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_children_of_temp_link_never_use_regular_credentials() {
+        let cwd = Path::new("/work");
+        for home in ["alias/new/deep", "/work/alias/new", "/work/regular/new"] {
+            let class = classify_st_home_default_with(Some(home), cwd, Path::new("/tmp"), |p| {
+                match p.to_str().unwrap() {
+                    "/work/alias" => Ok("/private/tmp/instance".into()),
+                    "/work/regular" | "/private/tmp" => Ok(p.to_owned()),
+                    _ => Err(std::io::ErrorKind::NotFound.into()),
+                }
+            });
+            let isolated = home.contains("alias");
+            assert_eq!(class.is_isolated(), isolated);
+            assert_eq!(keychain_mirror_allowed(true, None, None, class), !isolated);
+        }
     }
 
     #[test]

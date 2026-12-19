@@ -322,34 +322,37 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
   const { t, locale, setLocale } = useI18n()
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [cfg,setCfg]=useState<Config|null>(null),[intel,setIntel]=useState<Intelligence>({}),[slots,setSlots]=useState<Record<string,Slot>>({}),[stats,setStats]=useState<Row>({}),[msg,setMsg]=useState(''),[saveBad,setSaveBad]=useState(false)
-  const [intelDirty,setIntelDirty]=useState(false),[slotsDirty,setSlotsDirty]=useState(false),[cfgDirty,setCfgDirty]=useState(false)
+  const [saved,setSaved]=useState<{intel:Intelligence;slots:Record<string,Slot>;cfg:Config}|null>(null)
   const [busy,setBusy]=useState(false)
   useEffect(() => { setSection(initialSection) }, [initialSection])
-  useEffect(()=>{Promise.all([apiGet<Config>('/api/config'),apiGet<Record<string,Slot>>('/api/model_slots'),apiGet<Intelligence>('/api/intelligence'),apiGet<Row>('/api/stats')]).then(([c,s,i,st])=>{setCfg(c);setSlots(completeSlots(s));setIntel(i);setStats(st);setIntelDirty(false);setSlotsDirty(false);setCfgDirty(false);setMsg('');setSaveBad(false)}).catch(e=>{setSaveBad(true);setMsg(String(e))})},[])
-  const patchCfg=(key:keyof Config,v:unknown)=>{setCfgDirty(true);setCfg(c=>c?{...c,[key]:v}:c)}
+  useEffect(()=>{Promise.all([apiGet<Config>('/api/config'),apiGet<Record<string,Slot>>('/api/model_slots'),apiGet<Intelligence>('/api/intelligence'),apiGet<Row>('/api/stats')]).then(([c,s,i,st])=>{const models=completeSlots(s);setCfg(c);setSlots(models);setIntel(i);setStats(st);setSaved({cfg:c,slots:models,intel:i});setMsg('');setSaveBad(false)}).catch(e=>{setSaveBad(true);setMsg(String(e))})},[])
+  const patchCfg=(key:keyof Config,v:unknown)=>{setCfg(c=>c?{...c,[key]:v}:c)}
+  const current = { intel, slots, cfg }
+  const changed = (['intel', 'slots', 'cfg'] as const).filter(key => {
+    const value = current[key]
+    return saved && value && Object.keys(value).length > 0
+      && value !== saved[key] && JSON.stringify(value) !== JSON.stringify(saved[key])
+  })
   const save=async()=>{
-    if(!cfg||busy)return
+    if(!cfg || busy || !saved || !changed.length) return
     setBusy(true);setSaveBad(false);setMsg(t('common.saving'))
-    const intelStep:[string,()=>Promise<unknown>]=[t('settings.stepIntel'),()=>apiPost('/api/intelligence',Object.fromEntries(Object.entries(intel).map(([k,v])=>[k,v.value])))]
-    const slotsStep:[string,()=>Promise<unknown>]=[t('settings.stepSlots'),()=>apiPost('/api/model_slots_save',slots)]
-    const cfgStep:[string,()=>Promise<unknown>]=[t('settings.stepConfig'),()=>apiPost('/api/config',cfg)]
-    const hasDirty=intelDirty||slotsDirty||cfgDirty
-    const steps:[string,()=>Promise<unknown>][]=[]
-    if(hasDirty){
-      if(intelDirty&&Object.keys(intel).length>0)steps.push(intelStep)
-      if(slotsDirty&&Object.keys(slots).length>0)steps.push(slotsStep)
-      if(cfgDirty&&Object.keys(cfg).length>0)steps.push(cfgStep)
-    }else{
-      if(Object.keys(intel).length>0)steps.push(intelStep)
-      if(Object.keys(slots).length>0)steps.push(slotsStep)
+    const steps = {
+      intel: { label:t('settings.stepIntel'), run:()=>apiPost('/api/intelligence',Object.fromEntries(Object.entries(intel).map(([k,v])=>[k,v.value]))) },
+      slots: { label:t('settings.stepSlots'), run:()=>apiPost('/api/model_slots_save',slots) },
+      cfg: { label:t('settings.stepConfig'), run:()=>apiPost('/api/config',cfg) },
     }
-    if(steps.length===0){setSaveBad(false);setMsg(t('settings.saveAllOk'));setBusy(false);return}
     let done=0
-    for(const [label,act] of steps){
-      try{await act();done++}
-      catch(e){setSaveBad(true);setMsg(t('settings.savePartialFail',{err:e instanceof Error?e.message:String(e),done,total:steps.length,step:label}));setBusy(false);return}
+    for(const key of changed){
+      const {label,run}=steps[key]
+      try {
+        await run()
+        // Record only the submitted snapshot. Later edits and failed steps stay pending.
+        setSaved(prev=>prev && {...prev,[key]:current[key]})
+        done++
+      } catch(e) {
+        setSaveBad(true);setMsg(t('settings.savePartialFail',{err:e instanceof Error?e.message:String(e),done,total:changed.length,step:label}));setBusy(false);return
+      }
     }
-    setIntelDirty(false);setSlotsDirty(false);setCfgDirty(false)
     setSaveBad(false);setMsg(t('settings.saveAllOk'));setBusy(false)
   }
   const test=async(sk:string,ok:string)=>{setSaveBad(false);setMsg(t('settings.testingModel'));try{const o=slots[sk].options[ok];const r=await apiPost<Row>('/api/model_test',{slot:sk,option:ok,base_url:o.base_url,model:o.model,api_key:o.api_key||'',format:o.format||''});setMsg(text(r.reply||t('settings.testModelOk')))}catch(e){setSaveBad(true);setMsg(String(e))}}
@@ -398,12 +401,12 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
             </SectionBlock>
             <SectionBlock title={t('settings.intelTitle')} description={t('settings.intelDesc')}>
               {Object.entries(intel).map(([k,v])=><SettingRow key={k} title={v.label} description={v.description}>
-                <Switch checked={v.value} onCheckedChange={checked=>{setIntelDirty(true);setIntel(x=>({...x,[k]:{...v,value:checked}}))}} aria-label={v.label} />
+                <Switch checked={v.value} onCheckedChange={checked=>{setIntel(x=>({...x,[k]:{...v,value:checked}}))}} aria-label={v.label} />
               </SettingRow>)}
             </SectionBlock>
           </>}
           {section === 'models' && <>
-            {slots.llm_cloud&&<CloudModels slot={slots.llm_cloud} onChange={slot=>{setSlotsDirty(true);setSlots(s=>({...s,llm_cloud:slot}))}} onTest={id=>test('llm_cloud',id)}/>}
+            {slots.llm_cloud&&<CloudModels slot={slots.llm_cloud} onChange={slot=>{setSlots(s=>({...s,llm_cloud:slot}))}} onTest={id=>test('llm_cloud',id)}/>}
             <LocalLlmInstall/>
             {Object.entries(slots).filter(([sk])=>sk!=='llm_cloud').map(([sk,slot])=><SectionBlock key={sk} title={slot.label||sk} description={slot.desc}>
               {Object.entries(slot.options).map(([ok,o])=>{const selected = slot.current === ok
@@ -412,7 +415,7 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    onClick={()=>{setSlotsDirty(true);setSlots(s=>({...s,[sk]:{...slot,current:ok}}))}}
+                    onClick={()=>{setSlots(s=>({...s,[sk]:{...slot,current:ok}}))}}
                     className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left text-xs text-ink"
                   >
                     <span className={cn('inline-flex size-3.5 shrink-0 items-center justify-center rounded-full border', selected ? 'border-primary' : 'border-line-strong')}>
@@ -478,7 +481,7 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
               ? <InlineAlert variant={saveBad ? 'error' : busy ? 'info' : 'success'} className="py-1.5 text-xs">{msg}</InlineAlert>
               : <span className="text-subtle">{t('settings.saveHint')}</span>}
           </div>
-          <Button size="sm" disabled={busy} onClick={save}>{busy?t('common.saving'):t('settings.saveAllBtn')}</Button>
+          <Button size="sm" disabled={busy || !changed.length} onClick={save}>{busy?t('common.saving'):t('settings.saveAllBtn')}</Button>
         </div>
       </div>}
     </div>

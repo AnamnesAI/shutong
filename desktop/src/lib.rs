@@ -4778,8 +4778,8 @@ mod session_upload_source_obs_tests {
         assert_eq!(ups.len(), 1, "白名单外 metadata 键不展开（仍仅 1 条 info）");
         let msg = ups[0]["msg"].as_str().unwrap();
         assert!(msg.contains("ua=present"), "UA 仅记状态: {msg}");
-        assert!(msg.contains("tool=[redacted]"), "含路径 tool 须脱敏: {msg}");
-        assert!(msg.contains("meta.source=[redacted]") && msg.contains("meta.tool=[redacted]"),
+        assert!(msg.contains("tool=unknown"), "含路径 tool 须脱敏: {msg}");
+        assert!(msg.contains("meta.source=unknown") && msg.contains("meta.tool=unknown"),
             "含路径 metadata 须脱敏: {msg}");
         // 不可打印 UA（to_str 失败）→ 标 ua=invalid 不 panic
         let dir2 = fx_obs("san_bin");
@@ -4793,23 +4793,27 @@ mod session_upload_source_obs_tests {
         assert!(!raw2.contains("sess-san-0002"), "原始 session_id 不得落日志: {raw2}");
     }
 
-    /// 纯函数单元锚：无 metadata/无摘要字段 → 摘要空串；长安全串截 32；含路径/非法字符脱敏
+    /// 纯函数单元锚：无 metadata/无摘要字段 → 摘要空串；未知标识统一归类
     #[test]
     fn obs_meta_summary_empty_when_fields_absent() {
         let b = serde_json::json!({"tool": "zcode", "messages": []});
         assert_eq!(session_upload_meta_summary(&b), "");
         let b2 = serde_json::json!({"metadata": {"session_id": "x"}});
         assert_eq!(session_upload_meta_summary(&b2), "");
-        // 安全字符长串截 32 字；remote 非布尔（str 形态）不落
+        // 未知来源不保留任何前缀；remote 非布尔（str 形态）不落
         let long = "x".repeat(200);
         let b3 = serde_json::json!({"metadata": {"source": long, "remote": "yes-str"}});
         let s = session_upload_meta_summary(&b3);
-        assert!(s.starts_with("meta.source="), "source 长串截断在: {s}");
-        assert!(!s.contains("remote"), "remote 非布尔不落: {s}");
-        assert_eq!(s.chars().count(), "meta.source=".len() + 32, "长字符串截 32 字: {s}");
-        // 路径/邮箱/URL 全部归为 [redacted]
+        assert_eq!(s, "meta.source=unknown");
+        let custom = serde_json::json!({"metadata":{"source":"team-42","tool":"foo_bar.dev"}});
+        assert_eq!(session_upload_meta_summary(&custom), "meta.source=unknown meta.tool=unknown");
+        for tool in ["claude","claude_code","codex","cursor","opencode","gemini_cli",
+                     "antigravity","zcode","cindy","openclaw"] {
+            let body = serde_json::json!({"metadata":{"tool":tool}});
+            assert_eq!(session_upload_meta_summary(&body), format!("meta.tool={tool}"));
+        }
         let b4 = serde_json::json!({"metadata": {"source": "/Users/bob/app", "tool": "a@b.com"}});
-        assert_eq!(session_upload_meta_summary(&b4), "meta.source=[redacted] meta.tool=[redacted]");
+        assert_eq!(session_upload_meta_summary(&b4), "meta.source=unknown meta.tool=unknown");
     }
 }
 

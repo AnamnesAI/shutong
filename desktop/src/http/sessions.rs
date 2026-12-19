@@ -151,23 +151,6 @@ fn session_autoimport_pause_log_throttled() {
         "静默窗：跳过 session autoimport（ST_PAUSE_SESSION_AUTOIMPORT=1）");
 }
 
-/// upload/import 落库空间透传——身份作用域（直连身份
-/// key 或 /mcp SCOPED 分发注入）会话块落授权空间（session_write_space 双通道）；
-/// root/直连缺省 default 零变化。upload_session 保持 viewer 可用（READONLY_POST
-/// 语义不变：上传调用方自有会话=写自己空间）。
-///
-/// ═══ 来源观测═══
-/// 背景：生产持续收到缺 session_id 的 /api/session_upload 调用（时间戳文件名、分钟
-/// 级、与 AI 子代理活动同步；已排除本地 st-cli 钩子与 ZCode 原生日志面），来源未定
-/// 谳。此处在 handler 闸后、入库前补两道观测面（放闸前会漏掉真冗余源；放闸后拒绝
-/// 路径零噪音）：
-/// ① info 一条/次调用：ua + tool + metadata 摘要（session_upload_meta_summary）+
-/// 预生成文件名（与 ingest_session_core 同式 {date}-session-{tool}-{sid12}.md，
-/// 同日同参恒一致；入库失败也留来源痕）+ sid 有无（无 sid 单独标「无（时间戳
-/// 缺省）」）；
-/// ② 缺 sid 分支（时间戳缺省=冗余源形态）额外 WARN 一行，文案含 UA。
-/// 脱敏红线：headers 只取 USER_AGENT 一项；metadata 只展开白名单三字段标量值
-///（session_upload_meta_summary），token/key 类头与字段绝不落日志。
 /// 会话上传日志脱敏：仅将 User-Agent 归类为安全状态值，不记录原始客户端字符串。
 fn session_upload_ua(headers: &axum::http::HeaderMap) -> &'static str {
     let Some(val) = headers.get(axum::http::header::USER_AGENT) else {
@@ -179,39 +162,24 @@ fn session_upload_ua(headers: &axum::http::HeaderMap) -> &'static str {
     }
 }
 
-/// 严格白名单标识符脱敏：仅允许 `[A-Za-z0-9._-]` 且不含路径分隔符、冒号、`@`、`..` 或空白；
-/// 任何不满足条件的输入（如绝对路径、URL、邮箱或自由文本）统一替换为 `[redacted]`。
-pub(crate) fn sanitize_log_token(raw: &str, max_len: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
+/// Log only known client names. Even simple ASCII identifiers can be private.
+fn log_client(value: &str) -> &str {
+    match value {
+        "claude" | "claude_code" | "codex" | "cursor" | "opencode" | "gemini_cli"
+        | "antigravity" | "zcode" | "cindy" | "openclaw" => value,
+        _ => "unknown",
     }
-    let safe = !trimmed.contains("..")
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !safe {
-        return "[redacted]".to_string();
-    }
-    trimmed.chars().take(max_len).collect()
 }
 
-/// 会话上传 metadata 摘要：仅保留白名单键（`source` / `tool` / `remote`）；
-/// 字符串值经 `sanitize_log_token` 严格过滤，避免记录私人路径、客户端信息或任意敏感键。
 pub(crate) fn session_upload_meta_summary(body: &serde_json::Value) -> String {
     let md = &body["metadata"];
-    let mut parts: Vec<String> = vec![];
-    if let Some(s) = md["source"].as_str() {
-        let tok = sanitize_log_token(s, 32);
-        if !tok.is_empty() {
-            parts.push(format!("meta.source={tok}"));
-        }
+    let mut parts = vec![];
+    if let Some(source) = md["source"].as_str() {
+        let label = if source == "stop-hook" { "stop-hook" } else { log_client(source) };
+        parts.push(format!("meta.source={label}"));
     }
-    if let Some(s) = md["tool"].as_str() {
-        let tok = sanitize_log_token(s, 32);
-        if !tok.is_empty() {
-            parts.push(format!("meta.tool={tok}"));
-        }
+    if let Some(tool) = md["tool"].as_str() {
+        parts.push(format!("meta.tool={}", log_client(tool)));
     }
     if let Some(b) = md["remote"].as_bool() {
         parts.push(format!("meta.remote={b}"));
@@ -219,6 +187,8 @@ pub(crate) fn session_upload_meta_summary(body: &serde_json::Value) -> String {
     parts.join(" ")
 }
 
+/// Resolve the authorized write space for uploaded messages. Logs contain
+/// only known labels, presence flags, the remote flag and message counts.
 pub(crate) async fn session_upload_api(headers: axum::http::HeaderMap, uri: axum::http::Uri,
     axum::Json(body): axum::Json<serde_json::Value>) -> axum::Json<serde_json::Value> {
     let tool = body["tool"].as_str().unwrap_or("custom").to_string();
@@ -247,10 +217,7 @@ pub(crate) async fn session_upload_api(headers: axum::http::HeaderMap, uri: axum
     }
     // 脱敏观测：不记录原始 User-Agent、原始 session_id、文件名或私人路径
     let ua_state = session_upload_ua(&headers);
-    let safe_tool = {
-        let t = sanitize_log_token(&tool, 32);
-        if t.is_empty() { "custom".to_string() } else { t }
-    };
+    let safe_tool = log_client(&tool);
     let sid_from_meta = body["metadata"]["session_id"].as_str().map(|s| s.to_string());
     let has_sid = sid_from_meta.is_some();
     let session_id = sid_from_meta

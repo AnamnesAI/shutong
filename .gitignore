@@ -29,6 +29,8 @@ docs/evals/MODEL.lock
 logs/
 !desktop/ui/src/features/logs/
 !desktop/ui/src/features/logs/**
+*.log
+*.log.[0-9]*
 backups/
 .venv313/
 desktop/target/
