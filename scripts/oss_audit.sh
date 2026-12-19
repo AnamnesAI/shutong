@@ -137,25 +137,26 @@ if mode == ["--history"]:
     if git("branch", "--show-current").strip() != b"main":
         sys.exit("OSS release requires main. Never publish all refs.")
     strict_identities = os.environ.get("OSS_AUDIT_STRICT_IDENTITIES", "").strip() not in ("", "0", "false", "False")
+    # Optional local allowlist: one SHA-256 digest of the exact Git "Name <email>"
+    # per line, without the trailing newline. Never infer approval from HEAD or git config.
+    # Loaded in both default mode (to exempt approved public maintainer identities from
+    # private-ruleset false positives on commit metadata) and strict mode.
+    identities = Path.home() / ".config/shutong/oss_audit_identities"
     approved = set()
-    if strict_identities:
-        # Optional strict allowlist mode: one SHA-256 digest of the exact Git "Name <email>"
-        # per line, without the trailing newline. Never infer approval from HEAD or git config.
-        identities = Path.home() / ".config/shutong/oss_audit_identities"
-        try:
-            entries = identities.read_text(encoding="ascii").splitlines()
-        except FileNotFoundError:
-            entries = []  # Without a local allowlist, only noreply addresses pass.
-        except (OSError, UnicodeError):
-            sys.exit("OSS history BLOCKED: cannot read local identity allowlist.")
-        for entry in entries:
-            entry = entry.strip()
-            if not entry or entry.startswith("#"):
-                continue
-            if not re.fullmatch(r"[a-fA-F0-9]{64}", entry):
-                sys.exit("OSS history BLOCKED: invalid identity fingerprint in local allowlist.")
-            approved.add(entry.lower())
-    noreply = re.compile(rb"[^@\s]+@(?:users\.noreply\.github\.com|noreply\.[\w.-]+)", re.I)
+    try:
+        entries = identities.read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        entries = []  # Without a local allowlist, strict mode allows only noreply addresses.
+    except (OSError, UnicodeError):
+        sys.exit("OSS history BLOCKED: cannot read local identity allowlist.")
+    for entry in entries:
+        entry = entry.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", entry):
+            sys.exit("OSS history BLOCKED: invalid identity fingerprint in local allowlist.")
+        approved.add(entry.lower())
+    noreply = re.compile(rb"(?:noreply@github\.com|[^@\s]+@(?:users\.noreply\.github\.com|noreply\.[\w.-]+))", re.I)
     valid_email = re.compile(rb"^[^@\s]+@[^@\s]+$")
     fields = git("log", "-z", "--format=%an%x00%ae%x00%cn%x00%ce", "HEAD").split(b"\0")
     if fields.pop() or not fields or len(fields) % 4:
@@ -163,17 +164,16 @@ if mode == ["--history"]:
     for name, email in zip(fields[::2], fields[1::2]):
         if not name.strip() or not valid_email.fullmatch(email):
             sys.exit("OSS history BLOCKED: missing or malformed identities.")
-        if extra_re is not None:
+        identity = hashlib.sha256(name + b" <" + email + b">").hexdigest()
+        if extra_re is not None and identity not in approved:
             ident_text = (name + b" <" + email + b">").decode("utf-8", errors="replace")
             if extra_re.search(ident_text):
                 sys.exit("OSS history BLOCKED: blocked author or committer matched local ruleset.")
-        if strict_identities:
-            identity = hashlib.sha256(name + b" <" + email + b">").hexdigest()
-            if identity not in approved and not noreply.fullmatch(email):
-                sys.exit("OSS history BLOCKED: unapproved author or committer in main history.")
+        if strict_identities and identity not in approved and not noreply.fullmatch(email):
+            sys.exit("OSS history BLOCKED: unapproved author or committer in main history.")
 
     trailer_re = re.compile(
-        r"^(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Reported-by|Tested-by):\s+.+<[^@\s]+@[^@\s]+>\s*$",
+        r"^(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Reported-by|Tested-by):\s+(.+<[^@\s]+@[^@\s]+>)\s*$",
         re.I,
     )
     msg_fields = git("log", "-z", "--format=%H%x00%B", "HEAD").split(b"\0")
@@ -184,7 +184,12 @@ if mode == ["--history"]:
         sha = sha_b.decode("ascii", errors="replace")[:12]
         body = body_b.decode("utf-8", errors="replace")
         for line in body.splitlines():
-            is_trailer = bool(trailer_re.match(line))
+            trailer_m = trailer_re.match(line)
+            is_trailer = bool(trailer_m)
+            trailer_approved = False
+            if trailer_m:
+                trailer_ident = trailer_m.group(1).strip().encode("utf-8")
+                trailer_approved = hashlib.sha256(trailer_ident).hexdigest() in approved
             for rule_name, rx in generic_rules:
                 if is_trailer and rule_name == "personal_email":
                     continue
@@ -195,7 +200,7 @@ if mode == ["--history"]:
                     if rule_name == "real_uuid" and synthetic_uuid_re.match(val):
                         continue
                     msg_hits.append(f"{sha}: [{rule_name}]")
-            if extra_re is not None and extra_re.search(line):
+            if extra_re is not None and not trailer_approved and extra_re.search(line):
                 msg_hits.append(f"{sha}: [extra]")
     if msg_hits:
         print(f"OSS history BLOCKED: {len(msg_hits)} commit message match(es) found:", file=sys.stderr)

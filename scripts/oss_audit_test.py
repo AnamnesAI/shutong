@@ -61,6 +61,10 @@ class AuditTest(unittest.TestCase):
     def test_history_noreply_and_branch(self):
         public = "alice@users.noreply.github.com"
         self.assertEqual(self.history(public, public).returncode, 0)
+        self.assertEqual(
+            self.history(public, "noreply@github.com", extra_env={"OSS_AUDIT_STRICT_IDENTITIES": "1"}).returncode,
+            0,
+        )
         self.assertNotEqual(self.history(public, public, branch="other").returncode, 0)
         self.assertNotEqual(self.history().returncode, 0)
 
@@ -83,6 +87,30 @@ class AuditTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("blocked author or committer", res.stderr)
         self.assertNotIn(blocked_email, res.stdout + res.stderr)
+
+        # Explicitly approved identity digest exempts extra_re false positives on commit metadata.
+        allowlist = self.root / ".config/shutong/oss_audit_identities"
+        allowlist.parent.mkdir(parents=True, exist_ok=True)
+        wrong = hashlib.sha256(f"Other <{blocked_email}>".encode()).hexdigest()
+        allowlist.write_text(wrong + "\n")
+        self.assertNotEqual(
+            self.history(
+                blocked_email,
+                other,
+                extra_env={"OSS_AUDIT_EXTRA_PATTERNS_FILE": str(extra_file)},
+            ).returncode,
+            0,
+        )
+        approved = hashlib.sha256(f"Example <{blocked_email}>".encode()).hexdigest()
+        allowlist.write_text(approved + "\n")
+        self.assertEqual(
+            self.history(
+                blocked_email,
+                other,
+                extra_env={"OSS_AUDIT_EXTRA_PATTERNS_FILE": str(extra_file)},
+            ).returncode,
+            0,
+        )
 
     def test_history_strict_identities_rejects_unapproved_author_or_committer(self):
         public = "alice@users.noreply.github.com"
@@ -113,9 +141,10 @@ class AuditTest(unittest.TestCase):
         allowlist.parent.mkdir(parents=True)
         allowlist.write_text("invalid-entry")
         public = "alice@users.noreply.github.com"
-        result = self.history(public, public, extra_env={"OSS_AUDIT_STRICT_IDENTITIES": "1"})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("invalid-entry", result.stdout + result.stderr)
+        for env in (None, {"OSS_AUDIT_STRICT_IDENTITIES": "1"}):
+            result = self.history(public, public, extra_env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("invalid-entry", result.stdout + result.stderr)
 
     def test_history_scans_commit_messages_without_echo(self):
         public = "alice@users.noreply.github.com"
@@ -141,7 +170,7 @@ class AuditTest(unittest.TestCase):
             with self.subTest(trailer=trailer.splitlines()[-1].split(":")[0]):
                 self.assertEqual(self.history(public, public, msg=trailer).returncode, 0)
 
-        # Extra ruleset still blocks matching trailer emails without echo.
+        # Extra ruleset still blocks matching trailer emails without echo unless allowlisted.
         extra_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(extra_tmp.cleanup)
         extra_file = Path(extra_tmp.name) / "extra.regex"
@@ -157,12 +186,30 @@ class AuditTest(unittest.TestCase):
         self.assertIn("[extra]", res.stderr)
         self.assertNotIn(blocked, res.stdout + res.stderr)
 
-        # Source tree scan still blocks personal_email without echo.
+        allowlist = self.root / ".config/shutong/oss_audit_identities"
+        allowlist.parent.mkdir(parents=True, exist_ok=True)
+        allowlist.write_text(hashlib.sha256(f"Someone <{blocked}>".encode()).hexdigest() + "\n")
+        self.assertEqual(
+            self.history(
+                public,
+                public,
+                msg=f"feat: change\n\nCo-authored-by: Someone <{blocked}>",
+                extra_env={"OSS_AUDIT_EXTRA_PATTERNS_FILE": str(extra_file)},
+            ).returncode,
+            0,
+        )
+
+        # Source tree scan still blocks both personal_email and extra_re without echo.
         (self.root / "sample").write_text(f"contact: {contrib}\n")
         src_res = self.scan()
         self.assertNotEqual(src_res.returncode, 0)
         self.assertIn("sample:1: [personal_email]", src_res.stderr)
         self.assertNotIn(contrib, src_res.stdout + src_res.stderr)
+        (self.root / "sample").write_text(f"contact: {blocked}\n")
+        src_extra = self.scan(extra_env={"OSS_AUDIT_EXTRA_PATTERNS_FILE": str(extra_file)})
+        self.assertNotEqual(src_extra.returncode, 0)
+        self.assertIn("sample:1: [extra]", src_extra.stderr)
+        self.assertNotIn(blocked, src_extra.stdout + src_extra.stderr)
 
     def test_generic_examples(self):
         (self.root / "sample").write_text(
