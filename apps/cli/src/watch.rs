@@ -1762,7 +1762,13 @@ mod watch_tests {
         assert!(xml.contains("<integer>120</integer>"));
         assert!(xml.contains("<string>--once</string>"));
         assert!(xml.contains("<string>sp&amp;demo</string>"));
-        assert!(xml.contains("/Users/alice/.shutong/logs/sessions-watch.log"));
+        let expected_log = std::path::Path::new("/Users/alice")
+            .join(".shutong")
+            .join("logs")
+            .join("sessions-watch.log")
+            .to_string_lossy()
+            .to_string();
+        assert!(xml.contains(&expected_log));
         assert!(!xml.contains("ST_SHUTONG_TOKEN"));
         assert!(!xml.contains("x-shutong-key"));
     }
