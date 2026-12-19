@@ -3,14 +3,13 @@
 //! 子命令（在仓库任意目录运行，支持 ST_HOME / ST_KERNEL_DB 覆盖）：
 //! st-kernel import <export_dir> 一次性迁移：memories/kg JSONL → kernel.db
 //! （标题+内容用 gguf 现场嵌入，向量存 BLOB）
-//! st-kernel search <查询> L0 块检索：gguf 查询向量 × Parquet 快照余弦 top-5
+//! st-kernel search <查询> L0 块检索：gguf 查询向量 × kernel.db chunks 活表余弦 top-5
 //! st-kernel recall <查询> L1 记忆检索：查询向量 × memories 向量 BLOB 余弦 top-5
 //! st-kernel kg <查询> 图谱检索：实体语义 top-5 + 各自 1 跳邻居（kg_relations）
 //! st-kernel stats kernel.db 计数
 //!
 //! 数据源（PLAN 红线：不发明新数据格式）：
 //! memories.jsonl / kg_entities.jsonl / kg_relations.jsonl（shutong export）
-//! chunks_snapshot.parquet（export 附带，Spike 验证的 Parquet 桥）
 //! models/Qwen3-Embedding-0.6B-Q4_K_M-imat.gguf（mmap）
 //! kernel.db（本程序生成的 Rust 侧缓存库：BLOB 向量为 f32 LE ×1024）
 pub(crate) use rusqlite::Connection;
