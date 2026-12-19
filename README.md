@@ -118,6 +118,23 @@ bash install.sh
 
 Visit `http://127.0.0.1:8431/ui/` once `st-kernel` starts.
 
+### Restore a macOS client
+
+Quit Shutong, then run these commands from the repository root with Python 3 installed.
+The installer keeps the two most recent local backups, including backups made by the previous installer.
+
+```bash
+bash scripts/install_app.sh --list
+bash scripts/install_app.sh --rollback           # Most recent backup
+# Or choose a specific backup using the ID printed by --list
+bash scripts/install_app.sh --rollback BACKUP_ID
+```
+
+To install a new build, use `bash scripts/install_app.sh /path/to/Shutong.app`.
+Use only trusted builds. The installer checks the bundle ID and code signature and
+prints an undo command after replacement. Restoring the app does not roll back
+the separately installed kernel, database, or settings.
+
 ### Connect AI Coding Assistants
 
 ```bash
