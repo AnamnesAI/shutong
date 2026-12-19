@@ -427,8 +427,18 @@ mod fix5_g14_version_tests {
     /// 「Cargo.toml bump」项（报告备注）。
     #[test]
     fn g14_cargo_version_tracks_release() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.237",
-            "Cargo.toml version 须与发版水位一致（G-14 双版本源收口）");
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        assert_ne!(pkg_ver, "0.1.0", "Cargo.toml version 不得停留在占位版本");
+        let tauri_cfg: serde_json::Value =
+            serde_json::from_str(include_str!("../../../desktop/src-tauri/tauri.conf.json"))
+                .expect("tauri.conf.json 须为合法 JSON");
+        let tauri_ver = tauri_cfg["version"]
+            .as_str()
+            .expect("tauri.conf.json 须包含字符串 version");
+        assert_eq!(
+            pkg_ver, tauri_ver,
+            "Cargo.toml version 须与 tauri.conf.json 发版水位一致（G-14 双版本源收口）"
+        );
     }
 }
 
