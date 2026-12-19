@@ -1135,7 +1135,7 @@ fn xml_escape(s: &str) -> String {
 pub(crate) fn render_launchd_plist(exe_path: &str, home: &str, opts: &WatchOptions) -> String {
     let interval = opts.interval_secs.clamp(10, 86_400);
     let limit = opts.limit.clamp(1, 200);
-    let log_dir = Path::new(home).join(".shutong/logs");
+    let log_dir = Path::new(home).join(".shutong").join("logs");
     let stdout_log = log_dir.join("sessions-watch.log");
     let stderr_log = log_dir.join("sessions-watch.err.log");
 
