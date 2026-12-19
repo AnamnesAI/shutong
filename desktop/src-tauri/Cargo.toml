@@ -38,4 +38,4 @@ tauri-plugin-log = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-autostart = "2.5.1"
 # 客户端模式：壳层探测远端身份（whoami）以决定加载 /ui（owner）或 /remote（身份）
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
