@@ -134,11 +134,12 @@ jobs:
 
       - name: Verify kernel --version has no storage side effects
         run: |
+          REPO_ROOT="$PWD"
           TMP_BASE="$(mktemp -d)"
           mkdir -p "$TMP_BASE/home" "$TMP_BASE/data"
           OUT="$(cd "$TMP_BASE" && HOME="$TMP_BASE/home" ST_HOME="$TMP_BASE/data" \
             ST_VAULT=0 ST_AUTH_MIRROR=0 \
-            "$PWD/target/release/st-kernel" --version)"
+            "$REPO_ROOT/target/release/st-kernel" --version)"
           echo "$OUT"
           test -z "$(ls -A "$TMP_BASE/data")"
           test -x target/release/st-cli
@@ -223,11 +224,12 @@ jobs:
 
       - name: Verify kernel --version has no storage side effects
         run: |
+          REPO_ROOT="$PWD"
           TMP_BASE="$(mktemp -d)"
           mkdir -p "$TMP_BASE/home" "$TMP_BASE/data"
           OUT="$(cd "$TMP_BASE" && HOME="$TMP_BASE/home" ST_HOME="$TMP_BASE/data" \
             ST_VAULT=0 ST_AUTH_MIRROR=0 \
-            "$PWD/target/release/st-kernel" --version)"
+            "$REPO_ROOT/target/release/st-kernel" --version)"
           echo "$OUT"
           test -z "$(ls -A "$TMP_BASE/data")"
           test -x target/release/st-cli
@@ -278,7 +280,8 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist-assets
         run: |
-          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          LC_ALL=C sha256sum * | sort -k2 > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create Draft GitHub Release
