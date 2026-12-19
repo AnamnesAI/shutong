@@ -180,6 +180,22 @@ pub fn copy_or_clone_file(src: &Path, dst: &Path) -> Result<SnapshotMode, String
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        let cloned = std::process::Command::new("/bin/cp")
+            .args(["--reflink=always"])
+            .arg(src)
+            .arg(dst)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if cloned {
+            mode = SnapshotMode::ColdCow;
+        } else {
+            let _ = fs::remove_file(dst);
+        }
+    }
+
     if mode == SnapshotMode::ColdCopy {
         fs::copy(src, dst)
             .map_err(|e| format!("Failed to copy {} -> {}: {e}", src.display(), dst.display()))?;

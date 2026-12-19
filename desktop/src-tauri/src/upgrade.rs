@@ -40,6 +40,35 @@ fn dir_logical_bytes(path: &Path) -> u64 {
     total
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_archive_timestamp(name: &str, prefix: &str) -> Option<(String, i64)> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".tar.xz")?;
+    if rest.len() != 15 || rest.as_bytes()[8] != b'-' {
+        return None;
+    }
+    let y: i64 = rest[0..4].parse().ok()?;
+    let mo: u32 = rest[4..6].parse().ok()?;
+    let d: u32 = rest[6..8].parse().ok()?;
+    let hh: i64 = rest[9..11].parse().ok()?;
+    let mm: i64 = rest[11..13].parse().ok()?;
+    let ss: i64 = rest[13..15].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let iso = format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z");
+    let epoch = days_from_civil(y, mo, d) * 86400 + hh * 3600 + mm * 60 + ss;
+    Some((iso, epoch))
+}
+
 fn parse_backup_summary_from_dir(backups_dir: &Path) -> Value {
     let state_path = backups_dir.join("state.json");
     let state: Value = fs::read_to_string(&state_path)
@@ -87,12 +116,22 @@ fn parse_backup_summary_from_dir(backups_dir: &Path) -> Value {
         }
     }
 
+    let daily_ts = latest_daily.as_deref().and_then(|n| parse_archive_timestamp(n, "daily-"));
+    let kernel_ts = latest_kernel.as_deref().and_then(|n| parse_archive_timestamp(n, "kernel-"));
+    let cross_db_skew_secs = match (&daily_ts, &kernel_ts) {
+        (Some((_, d)), Some((_, k))) => Some((k - d).abs()),
+        _ => None,
+    };
+
     json!({
         "backups_dir": backups_dir.display().to_string(),
         "daily_count": daily_count,
         "kernel_count": kernel_count,
         "latest_daily": latest_daily,
         "latest_kernel": latest_kernel,
+        "last_daily_at": daily_ts.map(|(iso, _)| iso),
+        "last_kernel_at": kernel_ts.map(|(iso, _)| iso),
+        "cross_db_skew_secs": cross_db_skew_secs,
         "archive_bytes": archive_bytes,
         "last_run": state.get("last_run").cloned().unwrap_or(Value::Null),
         "last_result": state.get("last_result").and_then(|v| v.as_str()).unwrap_or("unknown"),
@@ -290,11 +329,15 @@ pub async fn upgrade_check(channel: Option<String>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn upgrade_preflight(target_source: String) -> Result<Value, String> {
+pub async fn upgrade_preflight(
+    target_source: String,
+    allow_downgrade: Option<bool>,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let paths = UpgradePaths::from_env();
         let ctrl = MacOsLaunchdController::from_env();
-        let req = ApplyRequest::new(PathBuf::from(target_source));
+        let mut req = ApplyRequest::new(PathBuf::from(target_source));
+        req.allow_downgrade = allow_downgrade.unwrap_or(false);
         let report = preflight(&paths, &req, &ctrl, None, None);
         serde_json::to_value(report).map_err(|e| format!("Failed to serialize report: {e}"))
     })
@@ -524,7 +567,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("st-tauri-bk-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("daily")).unwrap();
+        fs::create_dir_all(root.join("kernel")).unwrap();
         fs::write(root.join("daily/daily-20261220-041000.tar.xz"), b"abcdef").unwrap();
+        fs::write(root.join("kernel/kernel-20261220-041200.tar.xz"), b"1234").unwrap();
         fs::write(
             root.join("state.json"),
             r#"{"last_result":"ok","last_run":"2026-12-20T04:10:05"}"#,
@@ -533,7 +578,11 @@ mod tests {
         let summary = parse_backup_summary_from_dir(&root);
         assert_eq!(summary["last_result"], "ok");
         assert_eq!(summary["daily_count"], 1);
-        assert_eq!(summary["archive_bytes"], 6);
+        assert_eq!(summary["kernel_count"], 1);
+        assert_eq!(summary["archive_bytes"], 10);
+        assert_eq!(summary["last_daily_at"], "2026-12-20T04:10:00Z");
+        assert_eq!(summary["last_kernel_at"], "2026-12-20T04:12:00Z");
+        assert_eq!(summary["cross_db_skew_secs"], 120);
         let _ = fs::remove_dir_all(&root);
     }
 }

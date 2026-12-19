@@ -211,7 +211,9 @@ pub(crate) async fn upgrade_status_api(
     }
 
     let res = tokio::task::spawn_blocking(|| {
-        let paths = UpgradePaths::from_env();
+        let defaults = UpgradePaths::from_env();
+        let resolved = shutong_home::resolve_data_paths_current();
+        let paths = UpgradePaths::new(resolved.data_root, defaults.bin_dir, defaults.backups_dir);
         let build_id = crate::conn::runtime_build_id();
         build_upgrade_status(&paths, env!("CARGO_PKG_VERSION"), &build_id)
     })

@@ -145,7 +145,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
     if remote_client_mode() {
         die("`st-cli upgrade` is a host-only operation and cannot run in remote thin-client mode.");
     }
-    let sub = a.pos(1);
+    let sub = a.pos(0);
     let as_json = a.flag("json");
     let paths = UpgradePaths::from_env();
     let ctrl = MacOsLaunchdController::from_env();
@@ -341,7 +341,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             }
         }
         "rollback" => {
-            let id = a.pos(2);
+            let id = a.pos(1);
             if id.is_empty() {
                 die("Missing restore point ID: st-cli upgrade rollback <id> [--mode bin-only|bin-and-data] [--yes]");
             }
@@ -435,5 +435,25 @@ mod tests {
         assert_eq!(val["manifest_sync"]["status"], "missing");
         assert_eq!(val["lock"]["status"], "free");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subcommand_positional_indexing_matches_stripped_argv() {
+        let args = crate::parse(&[
+            "rollback".to_string(),
+            "20261220-000000-0.6.237-to-0.6.238".to_string(),
+            "--mode".to_string(),
+            "bin-only".to_string(),
+            "--json".to_string(),
+        ]);
+        assert_eq!(args.pos(0), "rollback");
+        assert_eq!(args.pos(1), "20261220-000000-0.6.237-to-0.6.238");
+        assert_eq!(args.opt("mode"), Some("bin-only"));
+        assert!(args.flag("json"));
+
+        for sub in ["status", "check", "preflight", "apply", "list", "rollback", "prune"] {
+            let parsed = crate::parse(&[sub.to_string()]);
+            assert_eq!(parsed.pos(0), sub);
+        }
     }
 }

@@ -8,7 +8,7 @@ import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
 import { CheckCircle2, AlertTriangle, XCircle, Copy, RefreshCw, ShieldCheck, Trash2, RotateCcw } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { useI18n } from '../../i18n'
+import { useI18n, type MessageKey } from '../../i18n'
 import {
   checkChannelUpdates,
   fetchUpgradeStatus,
@@ -79,8 +79,26 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   }, [])
 
   useEffect(() => {
-    void reload()
-  }, [reload])
+    let cancelled = false
+    void (async () => {
+      try {
+        const data = await fetchUpgradeStatus()
+        if (cancelled) return
+        setStatus(data)
+        if (data.channel_config) {
+          setChannel(data.channel_config.channel)
+          setFeedUrl(data.channel_config.custom_feed_url || '')
+        }
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     if (!isDesktop) return
@@ -155,7 +173,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     setError('')
     setNotice('')
     try {
-      const rep = await runUpgradePreflight(bundleDir.trim())
+      const rep = await runUpgradePreflight(bundleDir.trim(), allowDowngrade)
       setPreflight(rep)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -392,7 +410,10 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               placeholder={t('upgrade.bundleDirPlaceholder')}
               value={bundleDir}
               disabled={!isDesktop || busy}
-              onChange={e => setBundleDir(e.target.value)}
+              onChange={e => {
+                setBundleDir(e.target.value)
+                setPreflight(null)
+              }}
             />
             <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => void handlePreflight()}>
               {t('upgrade.runPreflight')}
@@ -430,7 +451,7 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               <div className="flex items-center justify-between text-xs text-ink2">
                 <span>
                   {progress
-                    ? `${progress.step_index}/${progress.step_total} · ${progress.state}`
+                    ? `${progress.step_index}/${progress.step_total} · ${t(progress.message_key as MessageKey)}`
                     : t('upgrade.working')}
                 </span>
                 <span className="font-mono tabular-nums">
@@ -457,7 +478,15 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
           <Switch checked={autoSnapshot} onCheckedChange={setAutoSnapshot} disabled={!isDesktop || busy} aria-label={t('upgrade.autoSnapshotTitle')} />
         </SettingRow>
         <SettingRow title={t('upgrade.allowDowngradeTitle')} description={t('upgrade.allowDowngradeDesc')}>
-          <Switch checked={allowDowngrade} onCheckedChange={setAllowDowngrade} disabled={!isDesktop || busy} aria-label={t('upgrade.allowDowngradeTitle')} />
+          <Switch
+            checked={allowDowngrade}
+            onCheckedChange={checked => {
+              setAllowDowngrade(checked)
+              setPreflight(null)
+            }}
+            disabled={!isDesktop || busy}
+            aria-label={t('upgrade.allowDowngradeTitle')}
+          />
         </SettingRow>
       </SectionBlock>
 

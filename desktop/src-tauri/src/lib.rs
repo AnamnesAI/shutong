@@ -503,6 +503,14 @@ fn stage_and_swap_all_three(
     Ok(())
 }
 
+#[cfg(desktop)]
+fn upgrade_lock_is_active(lock_path: &Path) -> bool {
+    matches!(
+        shutong_upgrade::inspect_lock(lock_path, shutong_upgrade::now_unix()),
+        shutong_upgrade::LockStatus::Active(_)
+    )
+}
+
 /// Consistent 3-binary lifecycle manager:
 /// - partial/incomplete bundle falls back to `restore_missing_bins` (never clobbers live bins);
 /// - fresh install atomically stages & installs all 3 + writes `.bundle-manifest.json`;
@@ -846,6 +854,9 @@ pub fn run() {
     prepare_persistent_data(&exe_abs);
     if let (Some(bundle_dir), Some(bin_dir)) =
         (exe_abs.parent().map(|p| p.to_path_buf()), persistent_data_dir().map(|d| d.join("bin"))) {
+      if upgrade_lock_is_active(&shutong_upgrade::UpgradePaths::from_env().lock_path()) {
+        eprintln!("[data] Active .upgrade.lock detected; skipping startup binary sync");
+      } else {
       match sync_bundle_bins(&bundle_dir, &bin_dir, env!("CARGO_PKG_VERSION")) {
         Ok(BinSyncOutcome::UpToDate) => {}
         Ok(BinSyncOutcome::Installed(names)) => {
@@ -872,6 +883,7 @@ pub fn run() {
         }
         Ok(BinSyncOutcome::PartialBundleFallback(_)) => {}
         Err(e) => eprintln!("[data] 启动同步 BIN 失败（{}）: {e}", bin_dir.display()),
+      }
       }
     }
   }
@@ -1791,6 +1803,26 @@ mod sync_bundle_bins_tests {
             assert!(!bin.join(format!("{name}.new")).exists());
             assert!(!bin.join(format!("{name}.bak")).exists());
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn upgrade_lock_helper_distinguishes_active_stale_and_absent() {
+        let root = temp_root("upgrade-lock");
+        let lock_path = root.join(".upgrade.lock");
+        assert!(!upgrade_lock_is_active(&lock_path));
+
+        let (mut guard, _) = shutong_upgrade::acquire_lock(&root, "apply", "rp1", 300, false).unwrap();
+        assert!(upgrade_lock_is_active(&lock_path));
+        guard.release();
+        assert!(!upgrade_lock_is_active(&lock_path));
+
+        std::fs::write(
+            &lock_path,
+            r#"{"pid":999999,"owner":"old","operation":"apply","restore_point_id":"rp","started_at":1,"expires_at":2}"#,
+        )
+        .unwrap();
+        assert!(!upgrade_lock_is_active(&lock_path));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

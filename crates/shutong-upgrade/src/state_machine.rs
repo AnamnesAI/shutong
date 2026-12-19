@@ -432,6 +432,55 @@ fn detect_current_identity(
     (ver, bid, bid_src)
 }
 
+/// Parse `st-kernel <version> (build <64-hex>)` output from `--version`.
+pub fn parse_kernel_version_output(output: &str) -> Option<(String, Option<String>)> {
+    let line = output.lines().find(|l| l.trim().starts_with("st-kernel "))?;
+    let rest = line.trim().strip_prefix("st-kernel ")?;
+    let (ver_part, build_part) = match rest.split_once(" (build ") {
+        Some((v, b)) => (v.trim(), b.trim().strip_suffix(')').map(str::trim)),
+        None => (rest.trim(), None),
+    };
+    if ver_part.is_empty() || !ver_part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
+        return None;
+    }
+    let build_id = build_part.filter(|b| is_valid_build_id(b)).map(str::to_string);
+    Some((ver_part.to_string(), build_id))
+}
+
+/// Probe ONLY the new candidate `from_dir/st-kernel --version` inside an isolated empty temp home.
+/// Never executes the live/legacy kernel binary in `paths.bin_dir`.
+fn probe_candidate_kernel(from_dir: &Path) -> Option<(String, Option<String>)> {
+    let bin = from_dir.join("st-kernel");
+    if !bin.is_file() {
+        return None;
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "st-upgrade-probe-{}-{}",
+        std::process::id(),
+        now_unix()
+    ));
+    let tmp_home = tmp.join("home");
+    let tmp_st = tmp.join("st_home");
+    std::fs::create_dir_all(&tmp_home).ok()?;
+    std::fs::create_dir_all(&tmp_st).ok()?;
+    let out = Command::new(&bin)
+        .arg("--version")
+        .current_dir(&tmp)
+        .env("HOME", &tmp_home)
+        .env("ST_HOME", &tmp_st)
+        .env("ST_VAULT", "0")
+        .env("ST_AUTH_MIRROR", "0")
+        .output()
+        .ok();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let out = out?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_kernel_version_output(&stdout)
+}
+
 /// Zero-side-effect preflight check covering binaries, signatures, disk gate, lock, schema, and downgrade.
 pub fn preflight(
     paths: &UpgradePaths,
@@ -446,14 +495,24 @@ pub fn preflight(
         .unwrap_or(CURRENT_KNOWN_SCHEMA_VERSION);
 
     let src_manifest = BundleManifest::read(&req.from_dir);
-    let target_version = req
+    let mut target_version = req
         .target_version
         .clone()
         .or_else(|| src_manifest.as_ref().map(|m| m.version.clone()));
-    let target_build_id = req
+    let mut target_build_id = req
         .target_build_id
         .clone()
         .or_else(|| src_manifest.as_ref().and_then(|m| m.build_id.clone()));
+    if target_version.is_none() || target_build_id.is_none() {
+        if let Some((pv, pbid)) = probe_candidate_kernel(&req.from_dir) {
+            if target_version.is_none() {
+                target_version = Some(pv);
+            }
+            if target_build_id.is_none() {
+                target_build_id = pbid;
+            }
+        }
+    }
     let target_schema = req.target_schema_version.unwrap_or(current_schema);
 
     // 1. Source binaries and signatures
@@ -1170,6 +1229,9 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
             }
         };
 
+    // Capture live runtime identity BEFORE stopping the service.
+    let pre_stop_identity = detect_current_identity(paths, controller);
+
     emit_progress(
         &mut on_progress,
         &run_id,
@@ -1201,7 +1263,7 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
             "upgrade.step.snapshotting",
             "Creating automatic pre-rollback safety snapshot",
         );
-        let (cur_ver, cur_bid, cur_src) = detect_current_identity(paths, controller);
+        let (cur_ver, cur_bid, cur_src) = pre_stop_identity;
         let sid = format_restore_point_id(
             &format!("pre-rb-{}", now_ts_slug()),
             cur_ver.as_deref().unwrap_or("unknown"),
@@ -1792,5 +1854,24 @@ mod tests {
         assert!(safe_join_under(&paths.upgrades_dir, Path::new("../etc/passwd")).is_err());
         assert!(safe_join_under(&paths.upgrades_dir, Path::new("/etc/passwd")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_kernel_version_output_handles_valid_and_malformed() {
+        let valid = format!("st-kernel 0.6.238-beta.4 (build {NEW_BID})\n");
+        let (ver, bid) = parse_kernel_version_output(&valid).unwrap();
+        assert_eq!(ver, "0.6.238-beta.4");
+        assert_eq!(bid.as_deref(), Some(NEW_BID));
+
+        let no_bid = "st-kernel 0.6.238\n";
+        let (ver2, bid2) = parse_kernel_version_output(no_bid).unwrap();
+        assert_eq!(ver2, "0.6.238");
+        assert!(bid2.is_none());
+
+        assert!(parse_kernel_version_output("garbage output").is_none());
+        let bad_bid = "st-kernel 0.6.238 (build not-a-hex)\n";
+        let (ver3, bid3) = parse_kernel_version_output(bad_bid).unwrap();
+        assert_eq!(ver3, "0.6.238");
+        assert!(bid3.is_none());
     }
 }

@@ -188,10 +188,13 @@ export async function checkChannelUpdates(channel: UpdateChannel): Promise<Chann
   return inv<ChannelCheckResult>('upgrade_check', { channel })
 }
 
-export async function runUpgradePreflight(targetSource: string): Promise<PreflightReport> {
+export async function runUpgradePreflight(
+  targetSource: string,
+  allowDowngrade: boolean,
+): Promise<PreflightReport> {
   const inv = getTauriInvoke()
   if (!inv) throw new Error('Desktop IPC unavailable')
-  return inv<PreflightReport>('upgrade_preflight', { targetSource })
+  return inv<PreflightReport>('upgrade_preflight', { targetSource, allowDowngrade })
 }
 
 export async function runUpgradeApply(
