@@ -118,8 +118,18 @@ jobs:
             . -> target
             desktop/src-tauri -> target
 
+      - name: Ensure cmake is available
+        run: command -v cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install Tauri CLI
-        uses: taiki-e/install-action@cargo-tauri
+        run: |
+          cargo binstall --no-confirm "tauri-cli@^2"
+          cargo tauri --version
 
       - name: Install, check, build, and test Web UI
         working-directory: desktop/ui
