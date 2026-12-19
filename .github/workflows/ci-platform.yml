@@ -1,0 +1,114 @@
+name: Platform Checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/**'
+      - 'crates/**'
+      - 'desktop/src-tauri/**'
+      - 'scripts/deploy_kernel*'
+      - 'scripts/freeze_watchdog*'
+      - '.github/workflows/ci-platform.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/**'
+      - 'crates/**'
+      - 'desktop/src-tauri/**'
+      - 'scripts/deploy_kernel*'
+      - 'scripts/freeze_watchdog*'
+      - '.github/workflows/ci-platform.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-platform-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-checks:
+    runs-on: macos-15
+    env:
+      ST_VAULT: "0"
+      ST_AUTH_MIRROR: "0"
+      TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run freeze watchdog selftest
+        run: bash scripts/freeze_watchdog.sh --selftest
+
+      - name: Run deploy_kernel sandbox regression tests
+        run: python3 -B scripts/deploy_kernel_test.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Tauri Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Check Tauri desktop crate on macOS
+        working-directory: desktop/src-tauri
+        run: cargo check --locked --all-targets
+
+      - name: Run Tauri desktop lib tests on macOS
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib
+
+  windows-checks:
+    runs-on: windows-latest
+    env:
+      ST_VAULT: "0"
+      ST_AUTH_MIRROR: "0"
+      TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop/src-tauri -> target
+
+      - name: Check lightweight crates on Windows
+        run: |
+          cargo check --locked `
+            -p shutong-cli `
+            -p shutong-mcp `
+            -p shutong-home `
+            -p shutong-client `
+            -p shutong-session `
+            --all-targets
+
+      - name: Run lightweight crate tests on Windows
+        run: |
+          cargo test --locked `
+            -p shutong-cli `
+            -p shutong-mcp `
+            -p shutong-home `
+            -p shutong-client `
+            -p shutong-session `
+            --no-fail-fast
+
+      - name: Check Tauri desktop crate on Windows
+        working-directory: desktop/src-tauri
+        run: cargo check --locked --all-targets
+
+      - name: Run Tauri desktop lib tests on Windows
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib
