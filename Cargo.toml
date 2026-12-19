@@ -22,7 +22,7 @@ shutong-client = { path = "crates/shutong-client" }
 shutong-session = { path = "crates/shutong-session" }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 sha2 = "0.10"
 chrono = "0.4"
 getrandom = "0.3"
