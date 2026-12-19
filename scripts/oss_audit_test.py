@@ -64,34 +64,56 @@ class AuditTest(unittest.TestCase):
         self.assertNotEqual(self.history(public, public, branch="other").returncode, 0)
         self.assertNotEqual(self.history().returncode, 0)
 
-    def test_history_rejects_unapproved_author_or_committer(self):
+    def test_history_allows_external_contributor_emails_by_default(self):
+        contributor = "contributor@" + "gmail.com"
+        other = "bob@example.com"
+        self.assertEqual(self.history(contributor, other).returncode, 0)
+        self.assertNotEqual(self.history("not-an-email", other).returncode, 0)
+        # Local blocklist still blocks matching author/committer emails without echoing them.
+        extra_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(extra_tmp.cleanup)
+        extra_file = Path(extra_tmp.name) / "extra.regex"
+        blocked_email = "blocked-local@example.invalid"
+        extra_file.write_text(blocked_email + "\n")
+        res = self.history(
+            blocked_email,
+            other,
+            extra_env={"OSS_AUDIT_EXTRA_PATTERNS_FILE": str(extra_file)},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("blocked author or committer", res.stderr)
+        self.assertNotIn(blocked_email, res.stdout + res.stderr)
+
+    def test_history_strict_identities_rejects_unapproved_author_or_committer(self):
         public = "alice@users.noreply.github.com"
         other = "bob@example.com"
+        strict = {"OSS_AUDIT_STRICT_IDENTITIES": "1"}
         for pair in [(other, public), (public, other)]:
-            result = self.history(public, public, *pair)
+            result = self.history(public, public, *pair, extra_env=strict)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("unapproved", result.stderr)
             self.assertNotIn(other, result.stdout + result.stderr)
 
     def test_local_identity_requires_exact_name_and_email(self):
         email = "bob@example.com"
+        strict = {"OSS_AUDIT_STRICT_IDENTITIES": "1"}
         allowlist = self.root / ".config/shutong/oss_audit_identities"
         allowlist.parent.mkdir(parents=True)
-        self.assertNotEqual(self.history(email, email).returncode, 0)
+        self.assertNotEqual(self.history(email, email, extra_env=strict).returncode, 0)
         wrong = hashlib.sha256(f"Other <{email}>".encode()).hexdigest()
         allowlist.write_text(wrong + "\n")
-        self.assertNotEqual(self.history(email, email).returncode, 0)
+        self.assertNotEqual(self.history(email, email, extra_env=strict).returncode, 0)
         approved = hashlib.sha256(f"Example <{email}>".encode()).hexdigest()
         allowlist.write_text(f"# local identities\n{wrong}\n{approved}\n")
-        self.assertEqual(self.history(email, email).returncode, 0)
-        self.assertNotEqual(self.history(email, "alice@example.com").returncode, 0)
+        self.assertEqual(self.history(email, email, extra_env=strict).returncode, 0)
+        self.assertNotEqual(self.history(email, "alice@example.com", extra_env=strict).returncode, 0)
 
     def test_malformed_allowlist_fails_without_echo(self):
         allowlist = self.root / ".config/shutong/oss_audit_identities"
         allowlist.parent.mkdir(parents=True)
         allowlist.write_text("invalid-entry")
         public = "alice@users.noreply.github.com"
-        result = self.history(public, public)
+        result = self.history(public, public, extra_env={"OSS_AUDIT_STRICT_IDENTITIES": "1"})
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("invalid-entry", result.stdout + result.stderr)
 
@@ -108,6 +130,39 @@ class AuditTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"[{label}]", result.stderr)
                 self.assertNotIn(bad_msg.split()[-1], result.stdout + result.stderr)
+
+    def test_history_allows_contributor_trailer_emails_but_checks_extra_and_source(self):
+        public = "alice@users.noreply.github.com"
+        contrib = "contrib@" + "gmail.com"
+        for trailer in (
+            f"feat: change\n\nCo-authored-by: Contrib <{contrib}>",
+            f"feat: change\n\nSigned-off-by: Contrib <{contrib}>",
+        ):
+            with self.subTest(trailer=trailer.splitlines()[-1].split(":")[0]):
+                self.assertEqual(self.history(public, public, msg=trailer).returncode, 0)
+
+        # Extra ruleset still blocks matching trailer emails without echo.
+        extra_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(extra_tmp.cleanup)
+        extra_file = Path(extra_tmp.name) / "extra.regex"
+        blocked = "blocked-trailer@example.invalid"
+        extra_file.write_text(blocked + "\n")
+        res = self.history(
+            public,
+            public,
+            msg=f"feat: change\n\nCo-authored-by: Someone <{blocked}>",
+            extra_env={"OSS_AUDIT_EXTRA_PATTERNS_FILE": str(extra_file)},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("[extra]", res.stderr)
+        self.assertNotIn(blocked, res.stdout + res.stderr)
+
+        # Source tree scan still blocks personal_email without echo.
+        (self.root / "sample").write_text(f"contact: {contrib}\n")
+        src_res = self.scan()
+        self.assertNotEqual(src_res.returncode, 0)
+        self.assertIn("sample:1: [personal_email]", src_res.stderr)
+        self.assertNotIn(contrib, src_res.stdout + src_res.stderr)
 
     def test_generic_examples(self):
         (self.root / "sample").write_text(
