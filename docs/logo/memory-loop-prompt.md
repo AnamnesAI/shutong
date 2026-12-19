@@ -1,0 +1,6 @@
+# Memory loop concept
+
+Mode: built-in image_gen. Concept exploration, not final platform icon.
+
+Use case: logo-brand.
+Design a sophisticated modern logo for Shutong / 书童, an AI memory system that remembers knowledge, connects context, and recalls it at the right moment. Create ONE strong abstract standalone symbol, not a Chinese character or seal. Concept: two softly folded bookmark/page shapes interlock into a compact continuous memory loop, with a distinctive central negative space suggesting a small four-point spark of recalled knowledge. The mark should read as one simple memorable silhouette rather than a pile of icons. Warm intelligence, reliable companion, quiet sophistication. Flat vector-like graphic design, masterful optical balance, bold clean shapes, gently rounded terminals balanced with crisp folded corners. Deep forest teal #125C50 and a small warm amber #E6AE58 accent, on solid warm ivory #F5F2EB full square background. Centered symbol occupies 62% of square with generous clear space. Premium contemporary identity suitable for a software app, clear even at 24 pixels. Do not use literal brain, robot, circuit traces, node networks, eyes, faces, generic infinity symbol, Chinese text, letters, wordmark, seal border, mockup, gradients, texture, shadows or 3D. Exactly one logo mark on one square canvas, 1024x1024.

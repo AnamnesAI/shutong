@@ -1,0 +1,37 @@
+[package]
+name = "app"
+version = "0.2.4"
+description = "A Tauri App"
+authors = ["Shutong Contributors"]
+license = "Apache-2.0"
+repository = ""
+edition = "2021"
+rust-version = "1.77.2"
+
+# 防泄漏第二层：剥离符号表（同 desktop/Cargo.toml 注释）
+[profile.release]
+strip = true
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2.11.3", features = ["tray-icon"] }
+tauri-plugin-opener = "2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2.11.3", features = ["tray-icon"] }
+tauri-plugin-log = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-autostart = "2.5.1"
+# 客户端模式：壳层探测远端身份（whoami）以决定加载 /ui（owner）或 /remote（身份）
+ureq = { version = "2", features = ["json"] }

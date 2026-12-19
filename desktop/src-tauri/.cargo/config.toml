@@ -1,0 +1,2 @@
+# 可重现/脱敏构建可由发布脚本注入构建机路径映射，例如：
+# RUSTFLAGS="--remap-path-prefix=$HOME=/buildhome"

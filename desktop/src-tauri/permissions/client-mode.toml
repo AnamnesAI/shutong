@@ -1,0 +1,11 @@
+# 客户端模式：AuthGate「连接远端」表单写 client.json 并重启（仅本地 127.0.0.1:8431 origin，
+# 见 capabilities/default.json remote.urls——远端域页面无 IPC，不可调用）
+[[permission]]
+identifier = "allow-write-client-config"
+description = "Allow the local AuthGate connect form to persist the remote client config (0600)."
+commands.allow = ["write_client_config"]
+
+[[permission]]
+identifier = "allow-restart-app"
+description = "Allow the local AuthGate connect form to restart into client mode."
+commands.allow = ["restart_app"]

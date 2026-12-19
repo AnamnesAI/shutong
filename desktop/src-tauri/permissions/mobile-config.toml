@@ -1,0 +1,11 @@
+# 移动端首次初始化与主机切换命令权限：仅授予本地 mobile-frontend 页面（capabilities/android.json
+# 不配置 remote.urls，远端自部署页面无任何 Tauri IPC 权限）。
+[[permission]]
+identifier = "allow-mobile-server-config"
+description = "Allow the local Android onboarding page to read, save, open, and clear the user's Shutong server configuration."
+commands.allow = [
+  "mobile_get_server",
+  "mobile_save_and_open",
+  "mobile_open_saved",
+  "mobile_clear_server",
+]

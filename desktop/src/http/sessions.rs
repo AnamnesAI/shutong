@@ -1,0 +1,502 @@
+//! 会话导入、自动扫描与回流 HTTP 处理函数（自 `lib.rs` 迁出，保持路由与响应契约不变）。
+
+use crate::api_native::write_scope_spaces;
+use crate::auth::{api_space_gate, identity_principal_of};
+use crate::log::log_event;
+use crate::session_scan::{
+    self, extract_session_cwd, parse_session_all_by_tool, parse_session_by_tool,
+    scan_tool_sessions, session_id_for_path, split_session_batches,
+};
+use crate::util::mem_db;
+use crate::{ingest_session_markdown, session_import_allowed_path};
+
+/// 按 cwd 查路由表并受允许空间集收口（纯查找，绝不落库/写日志）。
+/// 命中返回 Some(space_id)；未命中或不在 allowed 内静默返回 None（不报错、不回显）。
+pub(crate) fn resolve_session_route_space(cwd: Option<&str>, allowed: Option<&[String]>) -> Option<String> {
+    let c = cwd.map(str::trim).filter(|s| !s.is_empty())?;
+    let sid = crate::rules_api::route_space_for(&mem_db(), c)?;
+    if allowed.map_or(true, |a| a.contains(&sid)) { Some(sid) } else { None }
+}
+
+/// I4+ ：会话写入落库空间解析：
+/// 显式 space 永远优先于 cwd；
+/// 未显式指定 space 且带 cwd 时：root 按路由表选空间（未命中回落 default）；
+/// 身份/SCOPED 通道按路由表命中且在授权集内才用（否则静默回落 allowed[0]，不泄露未授权空间）；
+/// 无 space 且无 cwd 时：行为与现状保持一致（身份→allowed[0]，root→default）。
+pub(crate) fn session_write_space(headers: &axum::http::HeaderMap, uri: &axum::http::Uri,
+    body: &serde_json::Value) -> Result<String, String> {
+    let req_space = body["space"].as_str().map(str::trim).unwrap_or("");
+    let cwd = body["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    match write_scope_spaces(headers, uri, body) {
+        Some(allowed) => {
+            if !req_space.is_empty() || cwd.is_none() {
+                api_space_gate(req_space, &allowed)
+            } else if allowed.is_empty() {
+                api_space_gate("", &allowed)
+            } else {
+                Ok(resolve_session_route_space(cwd, Some(&allowed))
+                    .unwrap_or_else(|| allowed[0].clone()))
+            }
+        }
+        None => {
+            if !req_space.is_empty() {
+                Ok(req_space.to_string())
+            } else if cwd.is_some() {
+                Ok(resolve_session_route_space(cwd, None)
+                    .unwrap_or_else(|| "default".to_string()))
+            } else {
+                Ok("default".to_string())
+            }
+        }
+    }
+}
+
+/// 三 session handler 迁出（/ 纯结构
+/// 搬移先例——adjudicate_plans_api/spaces_list_api 同款）升至 crate 级可测：
+/// 会话写入空间透传/身份拒绝需编排级回归测试，serve 内嵌函数不可直达。函数体与
+/// 路由表绑定零变化。
+/// Stop 钩子一键入口：扫该 harness 最新会话 → 解析 → 入库（同会话文件名幂等，刷新安全）
+/// I4 身份分支：身份 key 定性**拒**（运维动作最小暴露）——本端点扫**宿主** $HOME
+/// 会话目录（读宿主文件系统+响应回带宿主绝对路径，受限身份观测表明/Users/... 外泄），
+/// 属运维动作，viewer/editor 均不应触发；远端 Stop 钩子会话回流走 upload_session
+///（skill.md 既有口径：远端会话文件不在主机上，远端扫描反而会误传主机会话）。
+/// root/本机（identity_principal_of=None）保持原有行为（Stop 钩子本机链路照常）。
+pub(crate) async fn session_autoimport_api(headers: axum::http::HeaderMap, uri: axum::http::Uri,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,String>>) -> axum::Json<serde_json::Value> {
+    // ═══ ：session autoimport 暂停开关 ═══
+    // 背景：eval/性能测量期间，宿主 Stop 钩子每轮自动 POST 本端点扫描落盘语料，
+    // 并发更新期间测量会受到锁竞争影响。
+    // 开关选 env 而非 config.json：测量窗是临时态，env 随进程即抛、免写盘免忘关
+    //（项目 ST_* 环境变量惯例，ST_HOOK_LOCAL 同款判定式）。检查点在**自动链入口**
+    //（本端点唯一消费者=Stop 钩子 + setup.rs 直连 curl，内核侧一处收口全覆盖）；
+    // 手动导入（st-cli sessions import→session_import_api、upload_session→
+    // session_upload_api）不检查不受影响。身份检查之前：静默窗是全局运维态，置位
+    // 即整端点停摆（真实调用方是本机钩子，无身份头，语义无冲突）。
+    if std::env::var("ST_PAUSE_SESSION_AUTOIMPORT").ok().as_deref() == Some("1") {
+        session_autoimport_pause_log_throttled();
+        return axum::Json(serde_json::json!({"ok": false, "paused": true,
+            "error": "静默窗：session autoimport 已暂停（ST_PAUSE_SESSION_AUTOIMPORT=1）"}));
+    }
+    if identity_principal_of(&headers, &uri).is_some() {
+        return axum::Json(serde_json::json!({"ok": false, "error":
+            "会话自动扫描导入是宿主运维动作（扫描本机会话目录并回带宿主路径），身份 key 不可用；会话回流请用 upload_session 直接上传消息内容"}));
+    }
+    let tool = q.get("tool").cloned().unwrap_or_else(|| "zcode".into());
+    if !["zcode", "claude_code", "openclaw", "codex", "antigravity", "cindy", "opencode", "gemini_cli", "cursor"]
+        .contains(&tool.as_str())
+    {
+        return axum::Json(serde_json::json!({"ok": false, "error": format!("不支持的工具: {tool}")}));
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let req_cwd = q
+        .get("cwd")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let t = tool.clone();
+    let r = tokio::task::spawn_blocking(
+        move || -> Result<(String, usize, usize, Vec<String>), serde_json::Value> {
+            let latest = scan_tool_sessions(&home, &t, 1).into_iter().next().ok_or_else(|| {
+                serde_json::json!({"ok": false, "error": "no sessions found"})
+            })?;
+            let filepath = latest["file"].as_str().unwrap_or_default().to_string();
+            let path = std::path::PathBuf::from(&filepath);
+            let messages = parse_session_by_tool(&t, &path);
+            if messages.is_empty() {
+                return Err(serde_json::json!({
+                    "ok": false, "error": "no messages parsed", "file": filepath
+                }));
+            }
+            let session_id = session_id_for_path(&t, &path);
+            let meta = serde_json::json!({"session_id": session_id, "source_file": filepath});
+            let n_msgs = messages.len();
+            // messages 被 move 前扫出 assistant 回答引用的记忆 id（入库成功且无身份才落）
+            let cited = crate::related::session_cited_ids(&messages);
+            // I4 + ：root/本机无 cwd 时优先从会话头提取工作目录再查路由表
+            let parsed_cwd = extract_session_cwd(&t, &path);
+            let cwd = req_cwd.or(parsed_cwd);
+            let space = resolve_session_route_space(cwd.as_deref(), None)
+                .unwrap_or_else(|| "default".to_string());
+            match ingest_session_markdown(&t, &session_id, &meta, &messages, &space) {
+                Ok((file, chunks)) => Ok((file, n_msgs, chunks, cited)),
+                Err(e) => Err(serde_json::json!({"ok": false, "error": e})),
+            }
+        },
+    )
+    .await;
+    match r {
+        Ok(Ok((file, n_msgs, chunks, cited))) => {
+            // Ok(Ok) 才落（Ok(Err)/Err 不扫）；autoimport 本就拒身份，守卫恒真仍走
+            // 同一收口（session_cites_log_for_request），三 handler 口径一致
+            session_cites_log_for_request(&headers, &uri, &cited);
+            axum::Json(serde_json::json!(
+            {"ok": true, "file": file, "messages": n_msgs, "chunks": chunks,
+             "extraction": "deferred"}))
+        }
+        Ok(Err(err_json)) => axum::Json(err_json),
+        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// 静默窗跳过日志 60s 节流（util.rs probe 告警 60s 节流同口径）——Stop 钩子
+/// 每轮 agent 回合触发一次本端点，无节流会刷屏 kernel.log。swap 原子换入当前时刻：
+/// 60s 窗口内恰好第一个到达者看到旧时刻并落一行日志，其余调用者静默跳过。
+fn session_autoimport_pause_log_throttled() {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0);
+    let prev = LAST_MS.swap(now, std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(prev) < 60_000 { return; }
+    log_event("info", "session_autoimport",
+        "静默窗：跳过 session autoimport（ST_PAUSE_SESSION_AUTOIMPORT=1）");
+}
+
+/// upload/import 落库空间透传——身份作用域（直连身份
+/// key 或 /mcp SCOPED 分发注入）会话块落授权空间（session_write_space 双通道）；
+/// root/直连缺省 default 零变化。upload_session 保持 viewer 可用（READONLY_POST
+/// 语义不变：上传调用方自有会话=写自己空间）。
+///
+/// ═══ 来源观测═══
+/// 背景：生产持续收到缺 session_id 的 /api/session_upload 调用（时间戳文件名、分钟
+/// 级、与 AI 子代理活动同步；已排除本地 st-cli 钩子与 ZCode 原生日志面），来源未定
+/// 谳。此处在 handler 闸后、入库前补两道观测面（放闸前会漏掉真冗余源；放闸后拒绝
+/// 路径零噪音）：
+/// ① info 一条/次调用：ua + tool + metadata 摘要（session_upload_meta_summary）+
+/// 预生成文件名（与 ingest_session_core 同式 {date}-session-{tool}-{sid12}.md，
+/// 同日同参恒一致；入库失败也留来源痕）+ sid 有无（无 sid 单独标「无（时间戳
+/// 缺省）」）；
+/// ② 缺 sid 分支（时间戳缺省=冗余源形态）额外 WARN 一行，文案含 UA。
+/// 脱敏红线：headers 只取 USER_AGENT 一项；metadata 只展开白名单三字段标量值
+///（session_upload_meta_summary），token/key 类头与字段绝不落日志。
+/// 会话上传日志脱敏：仅将 User-Agent 归类为安全状态值，不记录原始客户端字符串。
+fn session_upload_ua(headers: &axum::http::HeaderMap) -> &'static str {
+    let Some(val) = headers.get(axum::http::header::USER_AGENT) else {
+        return "absent";
+    };
+    match val.to_str() {
+        Ok(s) if !s.trim().is_empty() && s.chars().all(|c| c.is_ascii_graphic() || c == ' ') => "present",
+        _ => "invalid",
+    }
+}
+
+/// 严格白名单标识符脱敏：仅允许 `[A-Za-z0-9._-]` 且不含路径分隔符、冒号、`@`、`..` 或空白；
+/// 任何不满足条件的输入（如绝对路径、URL、邮箱或自由文本）统一替换为 `[redacted]`。
+pub(crate) fn sanitize_log_token(raw: &str, max_len: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let safe = !trimmed.contains("..")
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !safe {
+        return "[redacted]".to_string();
+    }
+    trimmed.chars().take(max_len).collect()
+}
+
+/// 会话上传 metadata 摘要：仅保留白名单键（`source` / `tool` / `remote`）；
+/// 字符串值经 `sanitize_log_token` 严格过滤，避免记录私人路径、客户端信息或任意敏感键。
+pub(crate) fn session_upload_meta_summary(body: &serde_json::Value) -> String {
+    let md = &body["metadata"];
+    let mut parts: Vec<String> = vec![];
+    if let Some(s) = md["source"].as_str() {
+        let tok = sanitize_log_token(s, 32);
+        if !tok.is_empty() {
+            parts.push(format!("meta.source={tok}"));
+        }
+    }
+    if let Some(s) = md["tool"].as_str() {
+        let tok = sanitize_log_token(s, 32);
+        if !tok.is_empty() {
+            parts.push(format!("meta.tool={tok}"));
+        }
+    }
+    if let Some(b) = md["remote"].as_bool() {
+        parts.push(format!("meta.remote={b}"));
+    }
+    parts.join(" ")
+}
+
+pub(crate) async fn session_upload_api(headers: axum::http::HeaderMap, uri: axum::http::Uri,
+    axum::Json(body): axum::Json<serde_json::Value>) -> axum::Json<serde_json::Value> {
+    let tool = body["tool"].as_str().unwrap_or("custom").to_string();
+    let empty = vec![];
+    let messages = body["messages"].as_array().unwrap_or(&empty).clone();
+    if messages.is_empty() {
+        return axum::Json(serde_json::json!({"ok": false, "error": "messages 为空"}));
+    }
+    // 空间闸置于模型检查前（纯参数校验先于环境检查，add_document 先例）——
+    // 越权 space 在无嵌入模型环境亦可判（crit3_write_document 同款锚）；
+    // （G-7，）：补条数闸（≥3/≤50，与工具描述「≥3 条消息入库、≤50 条」
+    // 一致）——原仅查空数组，2/51 条均入库。置于空间闸后、模型检查前：同为纯参数校验
+    //（无模型环境亦可判），闸序不动既有 i4 空间闸锚（2 条越权请求仍先报空间越权）。
+    let space = match session_write_space(&headers, &uri, &body) {
+        Ok(s) => s,
+        Err(e) => return axum::Json(serde_json::json!({"ok": false, "error": e})),
+    };
+    let n_msgs_gate = messages.len();
+    if n_msgs_gate < 3 {
+        return axum::Json(serde_json::json!({"ok": false, "error": format!(
+            "会话消息不足：入库须 ≥3 条消息（当前 {n_msgs_gate} 条）")}));
+    }
+    if n_msgs_gate > 50 {
+        return axum::Json(serde_json::json!({"ok": false, "error": format!(
+            "会话消息超限：入库上限 50 条（当前 {n_msgs_gate} 条），请拆分上传")}));
+    }
+    // 脱敏观测：不记录原始 User-Agent、原始 session_id、文件名或私人路径
+    let ua_state = session_upload_ua(&headers);
+    let safe_tool = {
+        let t = sanitize_log_token(&tool, 32);
+        if t.is_empty() { "custom".to_string() } else { t }
+    };
+    let sid_from_meta = body["metadata"]["session_id"].as_str().map(|s| s.to_string());
+    let has_sid = sid_from_meta.is_some();
+    let session_id = sid_from_meta
+        .unwrap_or_else(|| chrono::Local::now().format("%Y%m%d%H%M%S").to_string());
+    if !has_sid {
+        log_event("warn", "session_upload", &format!(
+            "upload missing session_id (using timestamp fallback): ua={ua_state} tool={safe_tool}"));
+    }
+    let meta_summary = session_upload_meta_summary(&body);
+    let sid_mark = if has_sid { "present" } else { "missing_default" };
+    let mut obs = vec![
+        format!("ua={ua_state}"),
+        format!("tool={safe_tool}"),
+    ];
+    if !meta_summary.is_empty() { obs.push(meta_summary); }
+    obs.push(format!("sid={sid_mark}"));
+    obs.push(format!("messages={n_msgs_gate}"));
+    log_event("info", "session_upload", &format!("session_upload: {}", obs.join(" ")));
+    let meta = body["metadata"].clone();
+    let n_msgs = messages.len();
+    // messages 被 move 前扫出 assistant 回答引用的记忆 id（入库成功且无身份才落）
+    let cited = crate::related::session_cited_ids(&messages);
+    let r = tokio::task::spawn_blocking(move ||
+        ingest_session_markdown(&tool, &session_id, &meta, &messages, &space)).await;
+    match r {
+        Ok(Ok((file, chunks))) => {
+            // Ok(Ok) 才落（Ok(Err)/Err 不扫）；有身份（远端/MCP）跳过，防污染全局信号
+            session_cites_log_for_request(&headers, &uri, &cited);
+            axum::Json(serde_json::json!(
+            {"ok": true, "file": file, "messages": n_msgs, "chunks": chunks,
+             "extraction": "deferred"}))
+        }
+        Ok(Err(e)) => axum::Json(serde_json::json!({"ok": false, "error": e})),
+        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// 通用 JSONL 会话解析（支持 zcode/antigravity/codex/cindy/通用 JSONL）
+pub(crate) async fn session_import_api(headers: axum::http::HeaderMap, uri: axum::http::Uri,
+    axum::Json(body): axum::Json<serde_json::Value>) -> axum::Json<serde_json::Value> {
+    let filepath = body["file"].as_str().unwrap_or_default().to_string();
+    let tool = body["tool"].as_str().unwrap_or("custom").to_string();
+    let is_root = identity_principal_of(&headers, &uri).is_none();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let need_cwd = body["space"].as_str().map(str::trim).unwrap_or("").is_empty()
+        && body["cwd"].as_str().map(str::trim).unwrap_or("").is_empty();
+    let fp_clone = filepath.clone();
+    let tool_clone = tool.clone();
+    let parsed = tokio::task::spawn_blocking(
+        move || -> Result<(std::path::PathBuf, Vec<serde_json::Value>, Option<String>, Option<String>), serde_json::Value> {
+            let path = session_import_allowed_path(&fp_clone, &home, is_root)
+                .map_err(|e| serde_json::json!({"error": e}))?;
+            let messages = parse_session_by_tool(&tool_clone, &path);
+            if messages.is_empty() {
+                return Err(serde_json::json!({"error": "no messages parsed"}));
+            }
+            let extracted_cwd = if need_cwd {
+                extract_session_cwd(&tool_clone, &path)
+            } else {
+                None
+            };
+            let extracted_title = session_scan::extract_session_title_for_path(&home, &tool_clone, &path);
+            Ok((path, messages, extracted_cwd, extracted_title))
+        },
+    )
+    .await;
+    let (path, messages, extracted_cwd, extracted_title) = match parsed {
+        Ok(Ok(v)) => v,
+        Ok(Err(err_json)) => return axum::Json(err_json),
+        Err(e) => return axum::Json(serde_json::json!({"error": e.to_string()})),
+    };
+    let mut eff_body = body.clone();
+    if let Some(cwd) = extracted_cwd {
+        eff_body["cwd"] = serde_json::json!(cwd);
+    }
+    // 空间闸置于解析之后（文件/解析错误优先如实回报），模型检查之前
+    let space = match session_write_space(&headers, &uri, &eff_body) {
+        Ok(s) => s,
+        Err(e) => return axum::Json(serde_json::json!({"ok": false, "error": e})),
+    };
+    let session_id = session_id_for_path(&tool, &path);
+    let mut meta = serde_json::json!({"session_id": session_id, "source_file": filepath});
+    if let Some(t) = extracted_title {
+        meta["title"] = serde_json::json!(t);
+    }
+    let n_msgs = messages.len();
+    // messages 被 move 前扫出 assistant 回答引用的记忆 id（入库成功且无身份才落）
+    let cited = crate::related::session_cited_ids(&messages);
+    let r = tokio::task::spawn_blocking(move ||
+        ingest_session_markdown(&tool, &session_id, &meta, &messages, &space)).await;
+    match r {
+        Ok(Ok((file, chunks))) => {
+            // Ok(Ok) 才落（Ok(Err)/Err 不扫）；有身份（st-cli 直连身份 key）跳过
+            session_cites_log_for_request(&headers, &uri, &cited);
+            axum::Json(serde_json::json!(
+            {"ok": true, "file": file, "messages": n_msgs, "chunks": chunks,
+             "extraction": "deferred"}))
+        }
+        Ok(Err(e)) => axum::Json(serde_json::json!({"ok": false, "error": e})),
+        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// 批量导入本机外部 Agent Harness 会话（支持长对话按 3..=50 条分片幂等入库，仅限本机/root）
+pub(crate) async fn sessions_import_batch_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::Json<serde_json::Value> {
+    if identity_principal_of(&headers, &uri).is_some() {
+        return axum::Json(serde_json::json!({
+            "ok": false,
+            "error": "批量扫描导入本机会话是宿主运维动作，身份 key 不可用；请用 st-cli sessions push 或 upload_session"
+        }));
+    }
+    let Some(arr) = body["items"].as_array() else {
+        return axum::Json(serde_json::json!({"ok": false, "error": "缺少 items 数组"}));
+    };
+    if arr.is_empty() || arr.len() > 50 {
+        return axum::Json(serde_json::json!({
+            "ok": false,
+            "error": format!("items 数量须在 1..=50 之间（当前 {} 条）", arr.len())
+        }));
+    }
+    let items: Vec<(String, String)> = arr
+        .iter()
+        .map(|it| {
+            (
+                it["file"].as_str().unwrap_or_default().to_string(),
+                it["tool"].as_str().unwrap_or("custom").to_string(),
+            )
+        })
+        .collect();
+    let explicit_space = body["space"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let home = std::env::var("HOME").unwrap_or_default();
+
+    let res = tokio::task::spawn_blocking(move || -> serde_json::Value {
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut total_chunks = 0usize;
+        let mut results: Vec<serde_json::Value> = Vec::with_capacity(items.len());
+
+        for (filepath, tool) in items {
+            let path = match session_import_allowed_path(&filepath, &home, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    failed += 1;
+                    results.push(serde_json::json!({
+                        "file": filepath, "tool": tool, "ok": false, "error": e
+                    }));
+                    continue;
+                }
+            };
+            let messages = parse_session_all_by_tool(&tool, &path);
+            let batches = split_session_batches(&messages, 50);
+            if batches.is_empty() {
+                skipped += 1;
+                results.push(serde_json::json!({
+                    "file": filepath, "tool": tool, "ok": true, "skipped": true, "reason": "消息不足 3 条"
+                }));
+                continue;
+            }
+            let base_sid = session_id_for_path(&tool, &path);
+            let cwd = extract_session_cwd(&tool, &path);
+            let native_title = session_scan::extract_session_title_for_path(&home, &tool, &path);
+            let space = explicit_space
+                .clone()
+                .or_else(|| resolve_session_route_space(cwd.as_deref(), None))
+                .unwrap_or_else(|| "default".to_string());
+            let mut item_chunks = 0usize;
+            let mut item_files: Vec<String> = Vec::new();
+            let mut item_err: Option<String> = None;
+
+            for (idx, batch) in batches.iter().enumerate() {
+                let part_sid = if idx == 0 {
+                    base_sid.clone()
+                } else {
+                    format!("{base_sid}-p{}", idx + 1)
+                };
+                let mut meta = serde_json::json!({"session_id": part_sid, "source_file": filepath});
+                if let Some(ref t) = native_title {
+                    meta["title"] = serde_json::json!(t);
+                }
+                match ingest_session_markdown(&tool, &part_sid, &meta, batch, &space) {
+                    Ok((f, c)) => {
+                        item_chunks += c;
+                        item_files.push(f);
+                    }
+                    Err(e) => {
+                        item_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = item_err {
+                failed += 1;
+                results.push(serde_json::json!({
+                    "file": filepath, "tool": tool, "ok": false, "error": e
+                }));
+            } else if item_chunks == 0 {
+                skipped += 1;
+                results.push(serde_json::json!({
+                    "file": filepath, "tool": tool, "ok": true, "skipped": true,
+                    "chunks": 0, "files": item_files, "space": space, "reason": "内容未变已存在"
+                }));
+            } else {
+                imported += 1;
+                total_chunks += item_chunks;
+                results.push(serde_json::json!({
+                    "file": filepath, "tool": tool, "ok": true,
+                    "messages": messages.len(), "batches": batches.len(),
+                    "chunks": item_chunks, "files": item_files, "space": space
+                }));
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "imported": imported,
+            "skipped": skipped,
+            "failed": failed,
+            "chunks": total_chunks,
+            "results": results,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(v) => axum::Json(v),
+        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": format!("批量导入工作线程异常: {e}")})),
+    }
+}
+
+/// （利用率票包·隐式引用信号）：会话入库成功后的引用落库守卫——仅无身份（本机
+/// root/Stop 钩子）请求落 access_log(source='cite')。身份请求跳过：cite 是全局
+/// freshness 排序信号（last_access_days_memory 取 MAX(ts) 不分空间），带身份的远端
+/// 回流若也落库，会把身份空间内的引用写进全局信号池，污染共享排序口径。无返回值、
+/// 失败在 log_session_cites 线程内静默，对响应体零影响。
+fn session_cites_log_for_request(headers: &axum::http::HeaderMap, uri: &axum::http::Uri,
+    cited: &[String]) {
+    if identity_principal_of(headers, uri).is_none() {
+        crate::related::log_session_cites(cited);
+    }
+}
+

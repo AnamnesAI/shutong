@@ -1,0 +1,20 @@
+{"id":"S001","question":"写入接口为什么要校验幂等键？","keywords":["idempotency-doc-a"],"type":"decision","decoy":["idempotency-doc-legacy"]}
+{"id":"S002","question":"Webhook 回调超时后重试退避策略怎么配置？","keywords":["webhook-backoff-v2"],"type":"decision","decoy":["webhook-backoff-v1"]}
+{"id":"S003","question":"Redis 缓存击穿与热点 Key 续期方案是什么？","keywords":["redis-hotkey-guard"],"type":"lesson","decoy":["redis-ttl-old"]}
+{"id":"S004","question":"数据库连接池在并发峰值下为什么出现等待超时？","keywords":["db-pool-tuning"],"type":"lesson","decoy":["db-pool-init"]}
+{"id":"S005","question":"同步任务状态机从待调度迁移到已取消的前置守卫条件？","keywords":["sync-fsm-v3"],"type":"note","decoy":["sync-fsm-v1"]}
+{"id":"S006","question":"消息队列消费者反压限流阈值目前是多少？","keywords":["queue-consumer-rate"],"type":"decision","decoy":["queue-consumer-legacy"]}
+{"id":"S007","question":"多租户空间隔离在检索层的过滤时机是如何实现的？","keywords":["tenant-space-filter"],"type":"decision","decoy":["tenant-space-draft"]}
+{"id":"S008","question":"索引异步重装引发查询延迟毛刺的根因与修复方案？","keywords":["index-rebuild-debounce"],"type":"lesson","decoy":["index-rebuild-naive"]}
+{"id":"S009","question":"HTTPS 反向代理前置 SSO 认证如何透传身份头？","keywords":["proxy-sso-headers"],"type":"procedure","decoy":["proxy-direct-note"]}
+{"id":"S010","question":"本地嵌入模型切换后为什么需要重锁模型指纹？","keywords":["model-lock-sha"],"type":"lesson","decoy":["model-cache-old"]}
+{"id":"S011","question":"异步任务队列防重复入队的去重键是如何构造的？","keywords":["queue-dedup-key"],"type":"decision","decoy":["queue-fifo-note"]}
+{"id":"S012","question":"写后读从库延迟导致旧状态覆盖的修复措施？","keywords":["read-after-write-primary"],"type":"lesson","decoy":["read-replica-default"]}
+{"id":"S013","question":"图谱实体合并为什么采取预演与执行两段式确认？","keywords":["entity-merge-twophase"],"type":"decision","decoy":["entity-merge-auto"]}
+{"id":"S014","question":"变更影响面扫描如何从 diff 中提取代码与工单锚点？","keywords":["impact-anchor-extract"],"type":"note","decoy":["impact-full-scan"]}
+{"id":"S015","question":"会话增量同步如何通过字节偏移账本避免重复切片？","keywords":["session-ledger-offset"],"type":"decision"}
+{"id":"S016","question":"结构化日志脱敏规则覆盖了哪些密钥与令牌前缀？","keywords":["log-redact-patterns"],"type":"fact"}
+{"id":"S017","question":"工作记忆半衰期衰减与人工断言保护规则是什么？","keywords":["memory-decay-asserted"],"type":"decision"}
+{"id":"S018","question":"MCP 工具列表按 core 与 full 两档裁剪的原因是什么？","keywords":["mcp-profile-slim"],"type":"decision"}
+{"id":"S019","question":"增量导入语料在正文未变时如何复用向量缓存？","keywords":["ingest-vector-reuse"],"type":"procedure"}
+{"id":"S020","question":"移动端 WebView 壳层如何隔离远端页面的本地 IPC 权限？","keywords":["mobile-ipc-isolation"],"type":"decision"}

@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "android-minimal",
+  "description": "Android WebView shell: grant local onboarding page server-config IPC; remote pages keep zero IPC.",
+  "windows": ["main"],
+  "platforms": ["android"],
+  "permissions": [
+    "core:app:allow-version",
+    "allow-mobile-server-config"
+  ]
+}

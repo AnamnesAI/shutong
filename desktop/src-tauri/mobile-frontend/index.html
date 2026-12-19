@@ -1,0 +1,923 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="theme-color" content="#0b0c0e" />
+  <title>Connect to Shutong Host</title>
+  <style>
+    :root {
+      --bg: #0b0c0e;
+      --card: #12141a;
+      --card2: #181b23;
+      --border: #252a35;
+      --border-focus: #4f8cff;
+      --ink: #f1f5f9;
+      --ink2: #cbd5e1;
+      --subtle: #94a3b8;
+      --primary: #4f8cff;
+      --primary-hover: #3b7bff;
+      --primary-ink: #ffffff;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 10px;
+    }
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      width: 100%;
+      overflow-x: clip;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100dvh;
+      padding: calc(16px + env(safe-area-inset-top)) 16px calc(20px + env(safe-area-inset-bottom));
+    }
+    .wrap {
+      width: 100%;
+      max-width: 440px;
+      min-width: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: #f7f8fc;
+      border: 1px solid rgba(52, 92, 255, 0.25);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      min-width: 0;
+    }
+    .brand-title b {
+      display: block;
+      font-size: 16px;
+      letter-spacing: 0.01em;
+      color: var(--ink);
+    }
+    .brand-title small {
+      display: block;
+      font-size: 11px;
+      color: var(--subtle);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .lang-btn {
+      margin-left: auto;
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card2);
+      color: var(--ink2);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .lang-btn:active {
+      opacity: 0.8;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 18px;
+      min-width: 0;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--ink);
+    }
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 13px;
+      color: var(--subtle);
+    }
+    .field {
+      margin-top: 16px;
+      min-width: 0;
+    }
+    .label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink2);
+    }
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      min-width: 0;
+    }
+    input[type="url"],
+    input[type="text"],
+    input[type="password"] {
+      width: 100%;
+      min-width: 0;
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--card2);
+      color: var(--ink);
+      font-size: 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input.with-suffix {
+      padding-right: 60px;
+    }
+    input:focus {
+      border-color: var(--border-focus);
+    }
+    input::placeholder {
+      color: #64748b;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .toggle-vis {
+      position: absolute;
+      right: 6px;
+      min-height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--card);
+      color: var(--ink2);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 7px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+      background: rgba(79, 140, 255, 0.12);
+      border: 1px solid rgba(79, 140, 255, 0.35);
+      color: #9ec0ff;
+    }
+    .key-status {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 7px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(34, 197, 94, 0.08);
+      border: 1px solid rgba(34, 197, 94, 0.25);
+      font-size: 12px;
+      color: #86efac;
+    }
+    .clear-key-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--ink2);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .alert {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: var(--radius);
+      font-size: 12.5px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .alert-err {
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+    .alert-info {
+      background: rgba(79, 140, 255, 0.10);
+      border: 1px solid rgba(79, 140, 255, 0.28);
+      color: #bfdbfe;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 18px;
+    }
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
+      padding: 10px 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--card2);
+      color: var(--ink2);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+    .btn-primary {
+      width: 100%;
+      border-color: var(--primary);
+      background: var(--primary);
+      color: var(--primary-ink);
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+    .btn-secondary {
+      flex: 1 1 140px;
+    }
+    .btn-ghost {
+      background: transparent;
+      color: var(--subtle);
+    }
+    .btn-danger {
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.08);
+    }
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .guide {
+      margin-top: 18px;
+      padding: 12px 13px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: rgba(24, 27, 35, 0.6);
+      font-size: 12px;
+      color: var(--subtle);
+    }
+    .guide-title {
+      font-weight: 600;
+      color: var(--ink2);
+      margin-bottom: 6px;
+    }
+    .guide ul {
+      margin: 0;
+      padding-left: 17px;
+      display: grid;
+      gap: 4px;
+    }
+    .splash {
+      text-align: center;
+      padding: 10px 4px 4px;
+    }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      margin: 0 auto 14px;
+      border-radius: 999px;
+      border: 2.5px solid rgba(79, 140, 255, 0.22);
+      border-top-color: var(--primary);
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    .host-echo {
+      margin: 8px 0 18px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--card2);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      color: var(--ink2);
+      overflow-wrap: anywhere;
+    }
+    .foot {
+      margin-top: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: #64748b;
+      padding: 0 2px;
+    }
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="24" height="24" viewBox="140 140 744 744" fill="none">
+          <path d="M568 226C398 206 226 350 226 528C226 710 284 798 480 798C682 798 798 694 798 528C798 498 795 470 788 446" stroke="#345CFF" stroke-width="108" stroke-linecap="round"/>
+          <circle cx="738" cy="274" r="86" fill="#DFFF63" stroke="#345CFF" stroke-width="8"/>
+        </svg>
+      </div>
+      <div class="brand-title">
+        <b>Shutong</b>
+        <small>MOBILE CLIENT</small>
+      </div>
+      <button id="btn-lang" type="button" class="lang-btn">中文</button>
+    </div>
+
+    <section class="card">
+      <!-- Mode A: auto-connect splash for configured host -->
+      <div id="splash-view" class="splash hidden">
+        <div class="spinner" aria-hidden="true"></div>
+        <h1 data-i18n="splashTitle">Connecting to Shutong Host</h1>
+        <p class="subtitle" data-i18n="splashSub">Checking remote server availability…</p>
+        <div id="splash-host" class="host-echo"></div>
+        <button id="btn-switch-from-splash" type="button" class="btn" style="width:100%" data-i18n="switchHost">Switch Host</button>
+      </div>
+
+      <!-- Mode B: initial setup / switch host form -->
+      <form id="setup-view" class="hidden" novalidate>
+        <h1 id="form-title">Connect to Shutong Host</h1>
+        <p class="subtitle" data-i18n="formSub">Enter your Shutong host URL and access key, or paste a pairing link generated from the host.</p>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="server-url" data-i18n="urlLabel">Host URL or Pairing Link</label>
+          </div>
+          <div class="input-wrap">
+            <input
+              id="server-url"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              data-i18n-ph="urlPh"
+              placeholder="https://shutong.example.com or pairing link"
+            />
+          </div>
+          <div id="url-hint" class="pill hidden"></div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="server-key" data-i18n="keyLabel">Access Key (Optional)</label>
+          </div>
+          <div class="input-wrap">
+            <input
+              id="server-key"
+              class="with-suffix"
+              type="password"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              data-i18n-ph="keyPh"
+              placeholder="Master or identity key (blank for pairing link / account login)"
+            />
+            <button id="btn-toggle-key" type="button" class="toggle-vis">Show</button>
+          </div>
+          <div id="key-status" class="key-status hidden">
+            <span id="key-status-text"></span>
+            <label class="clear-key-toggle">
+              <input id="chk-clear-key" type="checkbox" />
+              <span data-i18n="clearSavedKey">Clear saved key</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="form-alert" class="alert alert-err hidden" role="alert"></div>
+
+        <div class="actions">
+          <button id="btn-connect" type="submit" class="btn btn-primary">Test &amp; Connect</button>
+          <div class="actions-row">
+            <button id="btn-retry-saved" type="button" class="btn btn-secondary hidden" data-i18n="retryConnect">Retry Connection</button>
+            <button id="btn-force-open" type="button" class="btn btn-secondary hidden" data-i18n="forceOpen">Save &amp; Open Anyway</button>
+            <button id="btn-ignore-probe" type="button" class="btn btn-secondary hidden" data-i18n="ignoreProbe">Open Without Probing</button>
+            <button id="btn-clear-cfg" type="button" class="btn btn-danger btn-secondary hidden" data-i18n="clearCfg">Clear Config</button>
+          </div>
+        </div>
+
+        <div class="guide">
+          <div class="guide-title" data-i18n="guideTitle">Three ways to connect</div>
+          <ul>
+            <li data-i18n-html="guidePair"><b>Pairing link</b>: paste a one-time link from host Remote Access to extract the URL and redeem the key.</li>
+            <li data-i18n-html="guideDirect"><b>URL + Key</b>: enter your host URL and master/identity key for full or read-only access.</li>
+            <li data-i18n-html="guideUrlOnly"><b>URL only</b>: leave key blank and sign in with root credentials or reverse-proxy SSO.</li>
+          </ul>
+        </div>
+      </form>
+    </section>
+
+    <div class="foot">
+      <span data-i18n="footSandbox">Config stays in the local app sandbox only</span>
+      <span id="app-ver"></span>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const LOCALE_KEY = 'shutong_locale'
+      function detectLang() {
+        try {
+          const saved = localStorage.getItem(LOCALE_KEY)
+          if (saved === 'en' || saved === 'zh-CN') return saved
+        } catch {}
+        const langs = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language || 'en']
+        for (const l of langs) {
+          if (String(l || '').toLowerCase().startsWith('zh')) return 'zh-CN'
+        }
+        return 'en'
+      }
+
+      const DICT = {
+        en: {
+          pageTitle: 'Connect to Shutong Host',
+          toggleBtn: '中文',
+          splashTitle: 'Connecting to Shutong Host',
+          splashSub: 'Checking remote server availability…',
+          switchHost: 'Switch Host',
+          formTitleNew: 'Connect to Shutong Host',
+          formTitleEdit: 'Switch or Update Shutong Host',
+          formSub: 'Enter your Shutong host URL and access key, or paste a pairing link generated from the host.',
+          urlLabel: 'Host URL or Pairing Link',
+          urlPh: 'https://shutong.example.com or pairing link',
+          keyLabel: 'Access Key (Optional)',
+          keyPh: 'Master or identity key (blank for pairing link / account login)',
+          showKey: 'Show',
+          hideKey: 'Hide',
+          clearSavedKey: 'Clear saved key',
+          testConnect: 'Test & Connect',
+          probingHost: 'Probing host…',
+          retryConnect: 'Retry Connection',
+          forceOpen: 'Save & Open Anyway',
+          ignoreProbe: 'Open Without Probing',
+          clearCfg: 'Clear Config',
+          guideTitle: 'Three ways to connect',
+          guidePair: '<b>Pairing link</b>: paste a one-time link from host Remote Access to extract the URL and redeem the key.',
+          guideDirect: '<b>URL + Key</b>: enter your host URL and master/identity key for full or read-only access.',
+          guideUrlOnly: '<b>URL only</b>: leave key blank and sign in with root credentials or reverse-proxy SSO.',
+          footSandbox: 'Config stays in the local app sandbox only',
+          noNativeBridge: 'Mobile native bridge not detected (open inside Shutong Android App)',
+          hintPair: 'Detected one-time pairing link: access key will be redeemed after opening host',
+          hintKey: 'Detected embedded access key in URL',
+          hintSavedKey: 'Saved key ({hint}) will be kept if left blank',
+          probeTimeout: 'Connection timed out (no response in 5s)',
+          probeNetErr: 'Network unreachable',
+          openHostErr: 'Failed to open host: {err}',
+          autoConnectErr: 'Cannot reach {base} ({err}). Check network or switch host.',
+          invalidUrlErr: 'Enter a valid http:// or https:// host URL or pairing link',
+          probeFailErr: 'Reachability probe failed ({err}). If behind a custom proxy or self-signed cert, tap "Save & Open Anyway".',
+          clearedInfo: 'Cleared saved host configuration. Enter a new host below.',
+        },
+        'zh-CN': {
+          pageTitle: '连接书童主机',
+          toggleBtn: 'EN',
+          splashTitle: '正在连接书童主机',
+          splashSub: '正在确认远端服务可达性…',
+          switchHost: '切换主机',
+          formTitleNew: '连接书童主机',
+          formTitleEdit: '切换或更新书童主机',
+          formSub: '指定你自己的 Shutong 主机地址与访问密钥，或粘贴主机生成的配对链接。',
+          urlLabel: '主机地址或配对链接',
+          urlPh: 'https://shutong.example.com 或配对链接',
+          keyLabel: '访问密钥（可选）',
+          keyPh: '主密钥 / 身份密钥（配对链接或账号登录可留空）',
+          showKey: '显示',
+          hideKey: '隐藏',
+          clearSavedKey: '清除原密钥',
+          testConnect: '测试并连接',
+          probingHost: '正在探测主机…',
+          retryConnect: '重试连接',
+          forceOpen: '仍直接保存并打开',
+          ignoreProbe: '忽略探测直接打开',
+          clearCfg: '清除配置',
+          guideTitle: '支持三种接入方式',
+          guidePair: '<b>配对链接</b>：粘贴主机「随处访问」生成的一次性配对链接，自动识别地址并兑换密钥。',
+          guideDirect: '<b>地址 + 密钥</b>：填写自建主机地址与主密钥 / 身份密钥，进入完整管理或只读视图。',
+          guideUrlOnly: '<b>仅填地址</b>：密钥留空，打开后使用 root 账号密码或反向代理 SSO 登录。',
+          footSandbox: '配置仅保存在本机应用沙盒',
+          noNativeBridge: '未检测到移动端原生桥接（请在 Shutong Android App 内打开）',
+          hintPair: '已识别一次性配对链接：进入主机后将自动兑换访问密钥',
+          hintKey: '已识别链接内附带密钥',
+          hintSavedKey: '当前已保存密钥（{hint}），留空将保留原密钥',
+          probeTimeout: '连接超时（5 秒无响应）',
+          probeNetErr: '网络不可达',
+          openHostErr: '打开主机失败：{err}',
+          autoConnectErr: '无法连接到 {base}（{err}），请检查网络或切换主机。',
+          invalidUrlErr: '请输入合法的 http:// 或 https:// 主机地址或配对链接',
+          probeFailErr: '主机可达性探测失败（{err}）。若使用了特殊代理或自签名证书，可点击「仍直接保存并打开」。',
+          clearedInfo: '已清除本机保存的主机配置，请重新填写。',
+        },
+      }
+
+      let lang = detectLang()
+      function msg(key, params) {
+        const table = DICT[lang] || DICT.en
+        let s = table[key] !== undefined ? table[key] : (DICT.en[key] || key)
+        if (params) {
+          for (const k of Object.keys(params)) {
+            s = s.split('{' + k + '}').join(String(params[k] ?? ''))
+          }
+        }
+        return s
+      }
+
+      function getInvoke() {
+        if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+          return window.__TAURI__.core.invoke
+        }
+        if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
+          return window.__TAURI_INTERNALS__.invoke
+        }
+        return null
+      }
+
+      async function callCmd(cmd, args) {
+        const inv = getInvoke()
+        if (!inv) {
+          throw new Error(msg('noNativeBridge'))
+        }
+        return await inv(cmd, args || {})
+      }
+
+      const btnLang = document.getElementById('btn-lang')
+      const splashView = document.getElementById('splash-view')
+      const splashHost = document.getElementById('splash-host')
+      const setupView = document.getElementById('setup-view')
+      const formTitle = document.getElementById('form-title')
+      const urlInput = document.getElementById('server-url')
+      const urlHint = document.getElementById('url-hint')
+      const keyInput = document.getElementById('server-key')
+      const btnToggleKey = document.getElementById('btn-toggle-key')
+      const keyStatus = document.getElementById('key-status')
+      const keyStatusText = document.getElementById('key-status-text')
+      const chkClearKey = document.getElementById('chk-clear-key')
+      const formAlert = document.getElementById('form-alert')
+      const btnConnect = document.getElementById('btn-connect')
+      const btnSwitchSplash = document.getElementById('btn-switch-from-splash')
+      const btnRetrySaved = document.getElementById('btn-retry-saved')
+      const btnForceOpen = document.getElementById('btn-force-open')
+      const btnIgnoreProbe = document.getElementById('btn-ignore-probe')
+      const btnClearCfg = document.getElementById('btn-clear-cfg')
+      const appVer = document.getElementById('app-ver')
+
+      let serverState = { configured: false, base: '', has_key: false, key_hint: '' }
+      let probeCtrl = null
+      let splashAborted = false
+      let busy = false
+
+      function applyLang() {
+        document.documentElement.lang = lang
+        document.title = msg('pageTitle')
+        btnLang.textContent = msg('toggleBtn')
+        document.querySelectorAll('[data-i18n]').forEach(el => {
+          el.textContent = msg(el.getAttribute('data-i18n'))
+        })
+        document.querySelectorAll('[data-i18n-html]').forEach(el => {
+          el.innerHTML = msg(el.getAttribute('data-i18n-html'))
+        })
+        document.querySelectorAll('[data-i18n-ph]').forEach(el => {
+          el.setAttribute('placeholder', msg(el.getAttribute('data-i18n-ph')))
+        })
+        formTitle.textContent = serverState.configured ? msg('formTitleEdit') : msg('formTitleNew')
+        btnToggleKey.textContent = keyInput.type === 'password' ? msg('showKey') : msg('hideKey')
+        btnConnect.textContent = busy ? msg('probingHost') : msg('testConnect')
+        updateUrlAndKeyHints()
+      }
+
+      btnLang.addEventListener('click', function () {
+        lang = lang === 'zh-CN' ? 'en' : 'zh-CN'
+        try { localStorage.setItem(LOCALE_KEY, lang) } catch {}
+        applyLang()
+      })
+
+      function showAlert(text, kind) {
+        if (!text) {
+          formAlert.className = 'alert hidden'
+          formAlert.textContent = ''
+          return
+        }
+        formAlert.className = 'alert ' + (kind === 'info' ? 'alert-info' : 'alert-err')
+        formAlert.textContent = text
+      }
+
+      function normalizeInputBase(raw) {
+        const s = String(raw || '').trim()
+        if (!/^https?:\/\//i.test(s)) return ''
+        try {
+          const u = new URL(s)
+          let p = u.pathname.replace(/\/+$/, '')
+          for (const sfx of ['/api/v2/remote_pair/redeem', '/ui', '/remote']) {
+            if (p.endsWith(sfx)) {
+              p = p.slice(0, -sfx.length).replace(/\/+$/, '')
+              break
+            }
+          }
+          return u.origin + p
+        } catch {
+          return ''
+        }
+      }
+
+      function inspectInput(raw) {
+        const s = String(raw || '').trim()
+        if (!s) return { kind: 'empty', base: '' }
+        if (!/^https?:\/\//i.test(s)) return { kind: 'invalid', base: '' }
+        try {
+          const u = new URL(s)
+          if (!u.hostname) return { kind: 'invalid', base: '' }
+          const base = normalizeInputBase(s)
+          const fragQ = u.hash && u.hash.includes('?') ? u.hash.slice(u.hash.indexOf('?') + 1) : ''
+          const fq = new URLSearchParams(fragQ)
+          const p = u.pathname.replace(/\/+$/, '')
+          const hasPair = (p.endsWith('/api/v2/remote_pair/redeem') && !!u.searchParams.get('token'))
+            || !!u.searchParams.get('pair')
+            || !!fq.get('pair')
+          const hasKey = !!u.searchParams.get('key') || !!fq.get('key')
+          return { kind: hasPair ? 'pair' : hasKey ? 'key' : 'url', base }
+        } catch {
+          return { kind: 'invalid', base: '' }
+        }
+      }
+
+      function updateUrlAndKeyHints() {
+        const info = inspectInput(urlInput.value)
+        if (info.kind === 'pair') {
+          urlHint.textContent = msg('hintPair')
+          urlHint.classList.remove('hidden')
+        } else if (info.kind === 'key') {
+          urlHint.textContent = msg('hintKey')
+          urlHint.classList.remove('hidden')
+        } else {
+          urlHint.classList.add('hidden')
+          urlHint.textContent = ''
+        }
+
+        const sameSavedHost = serverState.configured
+          && serverState.has_key
+          && info.base
+          && info.base === serverState.base
+          && info.kind !== 'pair'
+          && !keyInput.value.trim()
+        if (sameSavedHost) {
+          keyStatusText.textContent = msg('hintSavedKey', { hint: serverState.key_hint || '••••' })
+          keyStatus.classList.remove('hidden')
+        } else {
+          keyStatus.classList.add('hidden')
+        }
+      }
+
+      function setFormBusy(nextBusy) {
+        busy = nextBusy
+        btnConnect.disabled = nextBusy
+        btnRetrySaved.disabled = nextBusy
+        btnForceOpen.disabled = nextBusy
+        btnIgnoreProbe.disabled = nextBusy
+        btnClearCfg.disabled = nextBusy
+        btnConnect.textContent = nextBusy ? msg('probingHost') : msg('testConnect')
+      }
+
+      function showSetupForm(opts) {
+        const o = opts || {}
+        splashView.classList.add('hidden')
+        setupView.classList.remove('hidden')
+        formTitle.textContent = serverState.configured ? msg('formTitleEdit') : msg('formTitleNew')
+        if (o.prefill && serverState.base) {
+          urlInput.value = serverState.base
+        }
+        btnClearCfg.classList.toggle('hidden', !serverState.configured)
+        btnRetrySaved.classList.toggle('hidden', !o.fromProbeFail)
+        btnIgnoreProbe.classList.toggle('hidden', !o.fromProbeFail)
+        btnForceOpen.classList.toggle('hidden', !o.showForceSave)
+        showAlert(o.error || '', o.alertKind || 'error')
+        updateUrlAndKeyHints()
+      }
+
+      async function probeReachable(baseUrl, timeoutMs) {
+        if (probeCtrl) probeCtrl.abort()
+        probeCtrl = new AbortController()
+        const timer = setTimeout(() => {
+          if (probeCtrl) probeCtrl.abort()
+        }, timeoutMs || 5000)
+        try {
+          await fetch(baseUrl.replace(/\/+$/, '') + '/api/auth/status', {
+            method: 'GET',
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: probeCtrl.signal,
+          })
+          return { ok: true }
+        } catch (err) {
+          const aborted = err && err.name === 'AbortError'
+          return {
+            ok: false,
+            error: aborted ? msg('probeTimeout') : (err && err.message ? err.message : msg('probeNetErr')),
+          }
+        } finally {
+          clearTimeout(timer)
+          probeCtrl = null
+        }
+      }
+
+      async function startAutoConnect() {
+        splashAborted = false
+        setupView.classList.add('hidden')
+        splashHost.textContent = serverState.base
+        splashView.classList.remove('hidden')
+        const res = await probeReachable(serverState.base, 5000)
+        if (splashAborted) return
+        if (res.ok) {
+          try {
+            await callCmd('mobile_open_saved')
+            return
+          } catch (e) {
+            showSetupForm({
+              prefill: true,
+              fromProbeFail: true,
+              error: msg('openHostErr', { err: e && e.message ? e.message : String(e) }),
+            })
+            return
+          }
+        }
+        showSetupForm({
+          prefill: true,
+          fromProbeFail: true,
+          error: msg('autoConnectErr', { base: serverState.base, err: res.error }),
+        })
+      }
+
+      async function saveAndOpen(force) {
+        if (busy) return
+        const rawUrl = urlInput.value.trim()
+        const info = inspectInput(rawUrl)
+        if (info.kind === 'empty' || info.kind === 'invalid' || !info.base) {
+          showAlert(msg('invalidUrlErr'))
+          return
+        }
+        const rawKey = keyInput.value.trim()
+        const keepExistingKey = !rawKey && !chkClearKey.checked && info.base === serverState.base
+
+        btnForceOpen.classList.add('hidden')
+        showAlert('')
+        setFormBusy(true)
+        try {
+          if (!force) {
+            const probe = await probeReachable(info.base, 5000)
+            if (!probe.ok) {
+              showAlert(msg('probeFailErr', { err: probe.error }))
+              btnForceOpen.classList.remove('hidden')
+              setFormBusy(false)
+              return
+            }
+          }
+          await callCmd('mobile_save_and_open', {
+            url: rawUrl,
+            key: rawKey,
+            keepExistingKey: keepExistingKey,
+          })
+        } catch (e) {
+          showAlert(e && e.message ? e.message : String(e))
+        }
+        setFormBusy(false)
+      }
+
+      btnToggleKey.addEventListener('click', function () {
+        const nextType = keyInput.type === 'password' ? 'text' : 'password'
+        keyInput.type = nextType
+        btnToggleKey.textContent = nextType === 'password' ? msg('showKey') : msg('hideKey')
+      })
+
+      urlInput.addEventListener('input', function () {
+        showAlert('')
+        btnForceOpen.classList.add('hidden')
+        updateUrlAndKeyHints()
+      })
+
+      keyInput.addEventListener('input', function () {
+        showAlert('')
+        if (keyInput.value.trim()) chkClearKey.checked = false
+        updateUrlAndKeyHints()
+      })
+
+      chkClearKey.addEventListener('change', updateUrlAndKeyHints)
+
+      btnSwitchSplash.addEventListener('click', function () {
+        splashAborted = true
+        if (probeCtrl) probeCtrl.abort()
+        showSetupForm({ prefill: true })
+      })
+
+      setupView.addEventListener('submit', function (e) {
+        e.preventDefault()
+        void saveAndOpen(false)
+      })
+
+      btnForceOpen.addEventListener('click', function () {
+        void saveAndOpen(true)
+      })
+
+      btnRetrySaved.addEventListener('click', function () {
+        void startAutoConnect()
+      })
+
+      btnIgnoreProbe.addEventListener('click', async function () {
+        if (busy) return
+        setFormBusy(true)
+        try {
+          await callCmd('mobile_open_saved')
+        } catch (e) {
+          showAlert(e && e.message ? e.message : String(e))
+        }
+        setFormBusy(false)
+      })
+
+      btnClearCfg.addEventListener('click', async function () {
+        if (busy) return
+        setFormBusy(true)
+        try {
+          await callCmd('mobile_clear_server')
+          serverState = { configured: false, base: '', has_key: false, key_hint: '' }
+          urlInput.value = ''
+          keyInput.value = ''
+          chkClearKey.checked = false
+          showSetupForm({ error: msg('clearedInfo'), alertKind: 'info' })
+        } catch (e) {
+          showAlert(e && e.message ? e.message : String(e))
+        }
+        setFormBusy(false)
+      })
+
+      applyLang()
+
+      async function boot() {
+        try {
+          if (window.__TAURI__ && window.__TAURI__.app && typeof window.__TAURI__.app.getVersion === 'function') {
+            const v = await window.__TAURI__.app.getVersion()
+            if (v) appVer.textContent = 'v' + v
+          }
+        } catch { /* ignore version read failure */ }
+
+        const q = new URLSearchParams(location.search)
+        const edit = q.get('edit') === '1'
+        try {
+          const st = await callCmd('mobile_get_server')
+          if (st && typeof st.configured === 'boolean') {
+            serverState = st
+          }
+        } catch (e) {
+          showSetupForm({ error: e && e.message ? e.message : String(e) })
+          return
+        }
+
+        if (serverState.configured && !edit) {
+          void startAutoConnect()
+        } else {
+          showSetupForm({ prefill: true })
+        }
+      }
+
+      void boot()
+    })()
+  </script>
+</body>
+</html>

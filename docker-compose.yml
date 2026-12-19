@@ -1,0 +1,14 @@
+services:
+  shutong:
+    build: .
+    container_name: shutong
+    ports:
+      - "127.0.0.1:8431:8431"
+    environment:
+      ST_HOME: /app/data
+      ST_KERNEL_BIND: 0.0.0.0
+      ST_KERNEL_PORT: "8431"
+    volumes:
+      - ./data:/app/data       # kernel.db / memory.db / 模型缓存 / tokens.json
+      - ./corpus:/app/corpus   # 团队语料目录（可挂 git 仓库）
+    restart: unless-stopped

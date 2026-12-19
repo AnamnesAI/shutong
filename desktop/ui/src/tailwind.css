@@ -1,0 +1,118 @@
+/* UI 统一（Batch 1 · U1）：严格声明 layer 顺序 = theme < base < legacy < utilities
+   必须在所有 @import 之前声明 @layer 且 ./styles.css 先于 utilities.css 导入，
+   保证 Tailwind utilities 永远覆盖 legacy 样式。 */
+@layer theme, base, legacy, utilities;
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
+@import "./styles.css" layer(legacy);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+/* 令牌桥接：Tailwind 色板 → styles.css 变量（亮暗主题自动跟随） */
+@theme inline {
+  --color-background: var(--bg);
+  --color-side-bg: var(--side-bg);
+  --color-foreground: var(--ink);
+  --color-ink: var(--ink);
+  --color-ink2: var(--ink2);
+  --color-subtle: var(--sub);
+  --color-card: var(--card);
+  --color-card2: var(--card2);
+  --color-muted: var(--card2);
+  --color-muted-foreground: var(--sub);
+  --color-border: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-btn-pri-bg: var(--btn-pri-bg);
+  --color-btn-pri-ink: var(--btn-pri-ink);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent-bg);
+  --color-accent-foreground: var(--accent);
+  --color-success: var(--success);
+  --color-warning: var(--amber);
+  --color-destructive: var(--danger);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-plum: var(--plum);
+  --radius-lg: var(--r);
+  --radius-md: var(--r-sm);
+  --radius-sm: 4px;
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* shadcn 兼容变量（组件库约定名，全部桥接到现有令牌） */
+:root {
+  --background: var(--bg);
+  --foreground: var(--ink);
+  --card-foreground: var(--ink);
+  --popover: var(--card);
+  --popover-foreground: var(--ink);
+  --primary: var(--accent);
+  --primary-foreground: #ffffff;
+  --secondary: var(--card2);
+  --secondary-foreground: var(--ink2);
+  --muted: var(--card2);
+  --muted-foreground: var(--sub);
+  --accent-foreground: var(--accent);
+  --destructive: var(--danger);
+  --destructive-foreground: #ffffff;
+  --border: var(--line);
+  --input: var(--line);
+  --ring: var(--accent);
+  --radius: var(--r);
+}
+.dark {
+  --primary-foreground: #0b0c0e;
+  --destructive-foreground: #ffffff;
+}
+
+/* 基础增强（base 层，preflight 之后）：全局排版质感；文档级标签样式限定在 .md 作用域，不污染普通 UI */
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--muted-foreground) 35%, transparent);
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted-foreground) 55%, transparent); }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+
+  /* Markdown 阅读容器（单源排版规约：仅作用于 .md，支持暗浅语义色与嵌套对比度） */
+  .md { max-width: 100%; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; overflow-x: auto; color: var(--ink); }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md h1 { font-size: 1.35em; font-weight: 650; line-height: 1.35; margin: 0.75em 0 0.4em; letter-spacing: -0.01em; }
+  .md h2 { font-size: 1.18em; font-weight: 620; line-height: 1.4; margin: 0.7em 0 0.35em; }
+  .md h3 { font-size: 1.06em; font-weight: 600; line-height: 1.4; margin: 0.65em 0 0.3em; }
+  .md h4, .md h5, .md h6 { font-size: 1em; font-weight: 600; margin: 0.55em 0 0.3em; }
+  .md p { margin: 0.45em 0; }
+  .md ul, .md ol { margin: 0.4em 0; padding-left: 1.45em; }
+  .md ul { list-style: disc; }
+  .md ol { list-style: decimal; }
+  .md li { margin: 0.18em 0; }
+  .md blockquote { margin: 0.5em 0; padding: 0.2em 0.85em; border-left: 3px solid var(--line-strong); color: var(--ink2); }
+  .md hr { margin: 0.85em 0; border: 0; border-top: 1px solid var(--line); }
+  .md code { font-family: var(--font-mono); font-size: 0.9em; background: color-mix(in srgb, var(--ink) 7%, transparent); padding: 1px 5px; border-radius: 4px; }
+  .md pre { font-family: var(--font-mono); font-size: 12px; line-height: 1.55; background: var(--bg); border: 1px solid var(--line); padding: 10px 12px; border-radius: 6px; overflow-x: auto; margin: 0.55em 0; }
+  .md pre code { background: none; padding: 0; font-size: inherit; }
+  .md table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 0.55em 0; font-size: 0.92em; }
+  .md th, .md td { border: 1px solid var(--line); padding: 5px 9px; text-align: left; }
+  .md th { background: color-mix(in srgb, var(--ink) 4%, transparent); font-weight: 600; }
+  .md a { color: var(--accent); text-decoration: none; }
+  .md a:hover { text-decoration: underline; }
+}

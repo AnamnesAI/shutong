@@ -1,0 +1,70 @@
+# 数据与本地环境（每人私有，不入库）
+data/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# 语料原文（私有文档/评审/复盘/规则，不入库）
+corpus/inbox/
+corpus/parsed/
+corpus/raw/
+corpus/archive/
+team_rules.md
+docs/eval-trend.jsonl
+docs/evals/frozen-manifest.json
+docs/evals/MODEL.lock
+*.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+**/keystore.properties
+
+# 系统文件与本地编辑器
+.DS_Store
+.openidea/
+logs/
+!desktop/ui/src/features/logs/
+!desktop/ui/src/features/logs/**
+backups/
+.venv313/
+desktop/target/
+dist/android/*.apk
+
+# 内核运行数据（含记忆与向量索引，禁止入库）
+desktop/kernel.db
+desktop/kernel.db-shm
+desktop/kernel.db-wal
+desktop/ui/node_modules/
+desktop/ui/dist/
+
+# 构建产物不入库（dist=DMG/APK 交付物；gen build/gradle 为可再生缓存）
+dist/
+desktop/src-tauri/gen/android/app/build/
+desktop/src-tauri/gen/android/.gradle/
+desktop/src-tauri/gen/android/build/
+desktop/src-tauri/gen/android/.idea/
+desktop/src-tauri/gen/android/local.properties
+kernel.db
+desktop/kernel.db*
+# 兼容旧版队列文件
+desktop/queue.db*
+docs/evals/frozen-report.log
+docs/evals/rescan-report.log
+kernel.db
+kernel.db-shm
+kernel.db-wal
+desktop/memory.db
+
+desktop/src-tauri/binaries/
+desktop/kernel.db
+desktop/kernel.db-wal
+desktop/kernel.db-shm
+
+# VitePress 文档站点构建产物与依赖
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

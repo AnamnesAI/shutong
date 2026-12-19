@@ -1,0 +1,10 @@
+{
+  "name": "Shutong",
+  "short_name": "Shutong",
+  "start_url": "/ui/",
+  "scope": "/ui/",
+  "display": "standalone",
+  "background_color": "#0b0c0e",
+  "theme_color": "#0b0c0e",
+  "icons": [{ "src": "/ui/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

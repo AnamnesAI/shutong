@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shutong · Local Docs &amp; Access Portal</title>
+<style>
+:root{--bg:#0f1014;--card:#15171d;--line:#262a34;--ink:#e7e9ee;--ink2:#9aa0ab;--acc:#5b7cff;--ok:#1f845a}
+@media(prefers-color-scheme:light){:root{--bg:#f6f7fb;--card:#fff;--line:#e3e5ec;--ink:#1a1c22;--ink2:#5e6472;--acc:#345cff}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
+.wrap{max-width:720px;width:100%;display:grid;gap:14px}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{margin:0;font-size:20px;letter-spacing:-.01em}
+.sub{color:var(--ink2);font-size:13px;margin:2px 0 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.card h2{margin:0 0 6px;font-size:15px}
+.card p{margin:0 0 10px;color:var(--ink2);font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--ink);text-decoration:none;font-size:13px;cursor:pointer}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn:hover{opacity:.9}
+pre{margin:8px 0 0;padding:10px 12px;border-radius:6px;background:rgba(127,127,127,.08);overflow:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1 data-i18n="title">Shutong · Local Docs &amp; Access Portal</h1>
+      <p class="sub" data-i18n-html="subtitle">Full documentation lives in <code>docs/</code> (VitePress / GitHub Pages). This page provides a lightweight local access portal and agent contract.</p>
+    </div>
+    <div class="row">
+      <button id="btn-lang" class="btn" type="button">中文</button>
+      <a class="btn" href="/ui/" data-i18n="back">← Back to Workbench</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 data-i18n="c1Title">1. Complete User Guide &amp; Protocol Reference</h2>
+    <p data-i18n="c1Desc">Covers the full CLI manual, HTTP API routes, 53 MCP tool specs, remote access, and multi-device sync protocols.</p>
+    <div class="row">
+      <span class="sub" data-i18n-html="c1Path">Local source directory: <code>docs/</code> (run <code>cd docs &amp;&amp; npm run dev</code> to preview offline)</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 data-i18n-html="c2Title">2. AI Agent Self-Setup Contract (<code>/skill.md</code>)</h2>
+    <p data-i18n="c2Desc">Send the URL below to Claude Code, Codex, Cursor, or any tool-capable AI agent to configure MCP, hooks, and rules step by step.</p>
+    <div class="row">
+      <a class="btn" href="/skill.md" target="_blank" data-i18n="viewSkill">View /skill.md</a>
+      <button id="btn-copy-skill" class="btn" type="button" onclick="copySkill(this)" data-i18n="copySkill">Copy local /skill.md URL</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 data-i18n="c3Title">3. Quick CLI Setup</h2>
+    <p data-i18n="c3Desc">Install or update MCP and hook configs in your terminal, then restart your AI client and run diagnostics.</p>
+    <pre><code data-i18n="c3Code">st-cli setup --tool codex        # supports codex / claude_code / cursor / gemini_cli / openclaw / zcode / all
+st-cli setup --tool codex --profile core   # compact 8-tool profile for smaller-context models
+st-cli doctor                    # verify kernel connectivity, MCP surface, and local state</code></pre>
+  </div>
+</div>
+<script>
+var LOCALE_KEY = 'shutong_locale';
+function detectLang() {
+  try {
+    var saved = localStorage.getItem(LOCALE_KEY);
+    if (saved === 'en' || saved === 'zh-CN') return saved;
+  } catch (e) {}
+  var list = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language || 'en'];
+  for (var i = 0; i < list.length; i++) {
+    if (String(list[i] || '').toLowerCase().indexOf('zh') === 0) return 'zh-CN';
+  }
+  return 'en';
+}
+var DICT = {
+  en: {
+    pageTitle: 'Shutong · Local Docs & Access Portal',
+    title: 'Shutong · Local Docs & Access Portal',
+    subtitle: 'Full documentation lives in <code>docs/</code> (VitePress / GitHub Pages). This page provides a lightweight local access portal and agent contract.',
+    back: '← Back to Workbench',
+    toggleBtn: '中文',
+    c1Title: '1. Complete User Guide & Protocol Reference',
+    c1Desc: 'Covers the full CLI manual, HTTP API routes, 53 MCP tool specs, remote access, and multi-device sync protocols.',
+    c1Path: 'Local source directory: <code>docs/</code> (run <code>cd docs &amp;&amp; npm run dev</code> to preview offline)',
+    c2Title: '2. AI Agent Self-Setup Contract (<code>/skill.md</code>)',
+    c2Desc: 'Send the URL below to Claude Code, Codex, Cursor, or any tool-capable AI agent to configure MCP, hooks, and rules step by step.',
+    viewSkill: 'View /skill.md',
+    copySkill: 'Copy local /skill.md URL',
+    copiedPrefix: 'Copied: ',
+    promptCopy: 'Copy URL:',
+    c3Title: '3. Quick CLI Setup',
+    c3Desc: 'Install or update MCP and hook configs in your terminal, then restart your AI client and run diagnostics.',
+    c3Code: 'st-cli setup --tool codex        # supports codex / claude_code / cursor / gemini_cli / openclaw / zcode / all\nst-cli setup --tool codex --profile core   # compact 8-tool profile for smaller-context models\nst-cli doctor                    # verify kernel connectivity, MCP surface, and local state'
+  },
+  'zh-CN': {
+    pageTitle: '书童 · 本机文档与接入入口',
+    title: '书童 Shutong · 本机接入与文档入口',
+    subtitle: '完整文档位于仓库 <code>docs/</code>（VitePress / GitHub Pages），本页仅提供轻量化本机入口与代理契约。',
+    back: '← 返回工作台',
+    toggleBtn: 'EN',
+    c1Title: '1. 完整使用手册与协议文档',
+    c1Desc: '包含 CLI 全量命令手册、HTTP API 路由清单、53 个 MCP 工具规格、远程接入与多端同步协议。',
+    c1Path: '本地源码目录：<code>docs/</code>（运行 <code>cd docs &amp;&amp; npm run dev</code> 可离线预览）',
+    c2Title: '2. AI 代理自助安装契约（<code>/skill.md</code>）',
+    c2Desc: '把下方地址直接发给 Claude Code、Codex、Cursor 或任意支持工具调用的 AI 代理，即可按步骤完成 MCP、三事件钩子与规则接入。',
+    viewSkill: '查看 /skill.md',
+    copySkill: '复制本机 /skill.md 地址',
+    copiedPrefix: '已复制: ',
+    promptCopy: '请复制：',
+    c3Title: '3. 常用 CLI 一键接线',
+    c3Desc: '在终端安装或更新 MCP 与钩子配置，完成后重启对应 AI 工具并运行体检。',
+    c3Code: 'st-cli setup --tool codex        # 支持 codex / claude_code / cursor / gemini_cli / openclaw / zcode / all\nst-cli setup --tool codex --profile core   # 小上下文模型可切换 8 工具精简档\nst-cli doctor                    # 验证内核连通性、MCP 工具面与本地状态'
+  }
+};
+var lang = detectLang();
+function applyLang() {
+  var d = DICT[lang] || DICT.en;
+  document.documentElement.lang = lang;
+  document.title = d.pageTitle;
+  document.getElementById('btn-lang').textContent = d.toggleBtn;
+  var nodes = document.querySelectorAll('[data-i18n]');
+  for (var i = 0; i < nodes.length; i++) {
+    var k = nodes[i].getAttribute('data-i18n');
+    if (d[k] !== undefined) nodes[i].textContent = d[k];
+  }
+  var hnodes = document.querySelectorAll('[data-i18n-html]');
+  for (var j = 0; j < hnodes.length; j++) {
+    var hk = hnodes[j].getAttribute('data-i18n-html');
+    if (d[hk] !== undefined) hnodes[j].innerHTML = d[hk];
+  }
+}
+document.getElementById('btn-lang').addEventListener('click', function() {
+  lang = lang === 'zh-CN' ? 'en' : 'zh-CN';
+  try { localStorage.setItem(LOCALE_KEY, lang); } catch (e) {}
+  applyLang();
+});
+applyLang();
+function copySkill(btn){
+  var d = DICT[lang] || DICT.en;
+  var url = window.location.origin + '/skill.md';
+  if(navigator.clipboard){
+    navigator.clipboard.writeText(url).then(function(){
+      btn.textContent = d.copiedPrefix + url;
+      setTimeout(function(){ btn.textContent = (DICT[lang] || DICT.en).copySkill; }, 2000);
+    });
+  } else { prompt(d.promptCopy, url); }
+}
+</script>
+</body>
+</html>

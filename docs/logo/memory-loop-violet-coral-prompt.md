@@ -1,0 +1,3 @@
+Mode: built-in image_gen edit.
+
+Edit the most recent Shutong AI memory logo image. Change only the color palette and clean up the flat color rendering; preserve the exact interlocking folded-page S silhouette, proportions, central four-point negative space and placement. Replace dark forest teal with vivid electric violet #7047EB, replace gold accents with bright coral orange #FF795C. Use clean uniform solid fills with crisp edges; remove mottling, gradients and shading. Background must be solid very pale lavender #F6F3FF, fully opaque. A bright, memorable contemporary AI memory brand mark. One logo only, no text, no added elements, no mockup or shadow.

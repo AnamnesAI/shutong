@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-check-desktop-update"
+description = "Allow the desktop UI to check the configured signed update channel."
+commands.allow = ["check_desktop_update"]
+
+[[permission]]
+identifier = "allow-install-desktop-update"
+description = "Allow an explicit desktop UI click to install a signed update."
+commands.allow = ["install_desktop_update"]

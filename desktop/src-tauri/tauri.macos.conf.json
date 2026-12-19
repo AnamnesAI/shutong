@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/st-kernel", "binaries/st-cli", "binaries/st-mcp"]
+  }
+}

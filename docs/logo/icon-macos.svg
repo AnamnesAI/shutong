@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <title>Shutong macOS app icon</title>
+  <path fill="#F7F8FC" d="M350 100H674C840 100 924 184 924 350V674C924 840 840 924 674 924H350C184 924 100 840 100 674V350C100 184 184 100 350 100Z"/>
+  <g transform="translate(92.16 92.16) scale(.82)">
+  <path d="M568 226C398 206 226 350 226 528C226 710 284 798 480 798C682 798 798 694 798 528C798 498 795 470 788 446" stroke="#345CFF" stroke-width="108" stroke-linecap="round"/>
+  <circle cx="738" cy="274" r="86" fill="#DFFF63" stroke="#345CFF" stroke-width="8"/>
+  </g>
+</svg>
