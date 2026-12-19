@@ -6,7 +6,7 @@
 // parse_*/session_scan_api）+real_main 已搬入 bootstrap.rs（启动引导域），本模块无反向引用
 // 存储引导族（KERNEL_DB/kernel_db/merge_side_dbs_into_kernel/chunks_ensure_*/
 // init_empty_storage）已搬入 conn.rs，本模块经 crate:conn:kernel_db 引用
-use crate::{Connection, MODEL_NOT_INSTALLED, Path, ROOT, export_dir, gguf_path};
+use crate::{Connection, MODEL_NOT_INSTALLED, Path, ROOT, gguf_path};
 use crate::log::log_event;
 use crate::agent::remember_core;
 use crate::conn::kernel_db;
@@ -591,49 +591,25 @@ pub(crate) fn kg(query: String) {
 }
 
 pub(crate) fn search(query: String) {
-    // L0：Parquet 快照余弦（Spike search 原样迁移为内核链路）
+    // 向量余弦诊断检索：直查 kernel.db chunks 活表
     let q = embed_query(&query);
-    let (files, texts, vectors) = load_snapshot();
-    let mut scored: Vec<(usize, f32)> = vectors
+    let rows = crate::retrieval::load_chunks_live();
+    if rows.is_empty() {
+        println!("== st-kernel search（{query}）==");
+        println!("(kernel.db chunks 表为空)");
+        return;
+    }
+    let mut scored: Vec<(usize, f32)> = rows
         .iter()
-        .map(|v| cosine(&q, v))
+        .map(|r| cosine(&q, &r.5))
         .enumerate()
         .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     println!("== st-kernel search（{query}）==");
     for (i, (idx, s)) in scored.iter().take(5).enumerate() {
-        let snippet: String = texts[*idx].chars().take(60).collect();
-        println!("{}. {:.4}  {} | {snippet}…", i + 1, s, files[*idx]);
+        let snippet = head_chars(&rows[*idx].1, 60);
+        println!("{}. {:.4}  {} | {snippet}…", i + 1, s, rows[*idx].0);
     }
-}
-
-pub(crate) fn load_snapshot() -> (Vec<String>, Vec<String>, Vec<Vec<f32>>) {
-    use arrow_array::Array;
-    use arrow_array::cast;
-    use arrow_array::types::Float32Type;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let path = format!("{}/chunks_snapshot.parquet", export_dir());
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("打开 {path}: {e}"));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .expect("parquet 元数据")
-        .build()
-        .expect("reader");
-    let mut files = Vec::new();
-    let mut texts = Vec::new();
-    let mut vectors = Vec::new();
-    for batch in reader.into_iter().flatten() {
-        let f = cast::as_string_array(batch.column_by_name("file").unwrap().as_ref());
-        let t = cast::as_string_array(batch.column_by_name("text").unwrap().as_ref());
-        let v = cast::as_fixed_size_list_array(batch.column_by_name("vector").unwrap().as_ref());
-        for i in 0..f.len() {
-            files.push(f.value(i).to_string());
-            texts.push(t.value(i).to_string());
-            let inner = v.value(i);
-            let fa = cast::as_primitive_array::<Float32Type>(inner.as_ref());
-            vectors.push(fa.values().to_vec());
-        }
-    }
-    (files, texts, vectors)
 }
 
 /// 诊断：打印文本的完整嵌入向量 JSON（对拍用）

@@ -27,9 +27,6 @@ shutong-home = { workspace = true }
 shutong-session = { workspace = true }
 shutong-client = { workspace = true }
 rusqlite = { workspace = true }
-parquet = { version = "53", features = ["arrow"] }
-arrow-array = "53"
-arrow-schema = "53"
 llama-cpp-2 = "0.1"
 # Engine log routing (src/engine_log.rs) calls llama_log_set directly; llama-cpp-2
 # does not expose this hook. Locked to the same crate version as llama-cpp-2.

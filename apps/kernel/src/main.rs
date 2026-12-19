@@ -2,8 +2,7 @@
 //!
 //! 子命令（在仓库任意目录运行，支持 ST_HOME / ST_KERNEL_DB 覆盖）：
 //! spike mem —— 读 data/memory.db：表清单 + 记忆数 + 样例
-//! spike chunks —— 读 data/chunks_snapshot.parquet：行数 + 向量维度 + 样例
-//! （Parquet 快照由旧导出脚本产出；lancedb 直读见 README 注意事项）
+//! spike chunks —— 读 kernel.db：chunks 行数 + 向量维度 + 样例
 //! spike entities —— 读 kernel.db：图谱实体/关系数（v8 单库化：entities.db 已并入主库并改名归档）
 //!
 //! 全部只读连接；任何写路径都不允许（Spike 红线）。
@@ -28,7 +27,7 @@ fn main() {
     }
 }
 
-/// gguf 嵌入查询 → 与 Parquet 快照向量余弦 top-5（Spike 核心验收）
+/// gguf 嵌入查询 → 与 kernel.db chunks 向量余弦 top-5
 fn search(query: String) {
     use llama_cpp_2::context::params::LlamaContextParams;
     use llama_cpp_2::llama_backend::LlamaBackend;
@@ -71,46 +70,41 @@ fn search(query: String) {
     let q: Vec<f32> = emb.iter().map(|v| v / (norm + 1e-9)).collect();
     println!("查询向量 {} 维（已 L2 归一化）", q.len());
 
-    // 读快照全部向量算余弦（top-5）
-    let (files, vectors) = load_snapshot_vectors();
+    // 读 kernel.db 活表向量算余弦（top-5）
+    let (files, vectors) = load_live_chunk_vectors();
     let mut scored: Vec<(usize, f32)> = vectors
         .iter()
         .map(|v| v.iter().zip(q.iter()).map(|(a, b)| a * b).sum::<f32>())
         .enumerate()
         .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     println!("== Rust 检索 top-5（查询: {query}）==");
     for (i, (idx, score)) in scored.iter().take(5).enumerate() {
         println!("{}. {:.4}  {}", i + 1, score, files[*idx]);
     }
 }
 
-fn load_snapshot_vectors() -> (Vec<String>, Vec<Vec<f32>>) {
-    use arrow_array::Array;
-    use arrow_array::cast;
-    use arrow_array::types::Float32Type;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let path = resolved_paths()
-        .data_root
-        .join("chunks_snapshot.parquet")
-        .to_string_lossy()
-        .into_owned();
-    let file = std::fs::File::open(&path).expect("打开快照");
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).expect("元数据");
-    let reader = builder.build().expect("reader");
+fn blob_to_vec(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn load_live_chunk_vectors() -> (Vec<String>, Vec<Vec<f32>>) {
+    let conn = open_ro(&resolved_paths().kernel_db.to_string_lossy());
+    let mut stmt = conn
+        .prepare("SELECT file, vector FROM chunks")
+        .expect("查询 chunks");
     let mut files = Vec::new();
     let mut vectors = Vec::new();
-    for batch in reader.into_iter().flatten() {
-        let f = cast::as_string_array(batch.column_by_name("file").unwrap().as_ref());
-        let v = cast::as_fixed_size_list_array(
-            batch.column_by_name("vector").unwrap().as_ref(),
-        );
-        for i in 0..f.len() {
-            files.push(f.value(i).to_string());
-            let inner = v.value(i);
-            let fa = cast::as_primitive_array::<Float32Type>(inner.as_ref());
-            vectors.push(fa.values().to_vec());
-        }
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .expect("读取 chunks");
+    for row in rows.flatten() {
+        files.push(row.0);
+        vectors.push(blob_to_vec(&row.1));
     }
     (files, vectors)
 }
@@ -172,32 +166,22 @@ fn read_entities() {
 }
 
 fn read_chunks() {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let path = resolved_paths()
-        .data_root
-        .join("chunks_snapshot.parquet")
-        .to_string_lossy()
-        .into_owned();
-    assert!(std::path::Path::new(&path).exists(), "找不到 {path}（先在仓库根执行导出，见 README）");
-    let file = std::fs::File::open(&path).expect("打开快照");
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).expect("读 parquet 元数据");
-    let total = builder.metadata().file_metadata().num_rows();
-    println!("✅ chunks_snapshot.parquet：{total} 行（zstd）");
-    let reader = builder.build().expect("构建 reader");
-    let first = reader.into_iter().next().expect("空文件").expect("读取首批");
-    let fields: Vec<String> = first.schema().fields.iter().map(|f| f.name().clone()).collect();
-    println!("   字段：{fields:?}");
-    if let Some(files) = first.column_by_name("file") {
-        let s = arrow_array::cast::as_string_array(files);
-        println!("   file[0]: {}", s.value(0));
-    }
-    if let Some(texts) = first.column_by_name("text") {
-        let s = arrow_array::cast::as_string_array(texts);
-        let t: String = s.value(0).chars().take(50).collect();
+    let conn = open_ro(&resolved_paths().kernel_db.to_string_lossy());
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+        .unwrap();
+    println!("✅ kernel.db chunks：{total} 行");
+    let sample: Option<(String, String, Vec<u8>)> = conn
+        .query_row(
+            "SELECT file, text, vector FROM chunks LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    if let Some((file, text, vec_blob)) = sample {
+        let t: String = text.chars().take(50).collect();
+        println!("   file[0]: {file}");
         println!("   text[0]: {t}…");
-    }
-    if let Some(vectors) = first.column_by_name("vector") {
-        let list = arrow_array::cast::as_fixed_size_list_array(vectors);
-        println!("   向量维度：{}", list.value_length());
+        println!("   向量维度：{}", vec_blob.len() / 4);
     }
 }

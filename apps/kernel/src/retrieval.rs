@@ -5,12 +5,12 @@
 // axum 预导入四行经编译器核实为死导入，随之移除。仅测试段引用的 31 项避免 lib 构建
 // unused：30 项按前波惯例就地导入各测试 mod（头部的 kg 组因此整体移入 related_tests），
 // QueryVecCache 曾走头部门控，C4 警告清理已随使用点迁出（query_vec_cache_tests 现居 obs.rs）删除。
-use crate::{Connection, RemotePrincipal, export_dir};
+use crate::{Connection, RemotePrincipal};
 use crate::auth::{load_remote_access, remote_key_from_headers, remote_principal_by_key};
-use crate::conn::{chunk_overrides_lookup, chunk_text_hash, chunks_ensure_occurred_columns, data_file, kernel_db};
+use crate::conn::{chunk_overrides_lookup, chunk_text_hash, data_file, kernel_db};
 use crate::ingest::{chunk_effective_date, occurred_dates_map};
 use crate::log::log_event;
-use crate::obs::{blob_to_vec, cosine, embed_query_shared, vec_to_blob};
+use crate::obs::{blob_to_vec, cosine, embed_query_shared};
 use crate::util::row_ok;
 // QueryVecCache 头部门控导入删除——挪移查询缓存使用点后
 // query_vec_cache_tests 已不在本文件，此行测试段零引用，触发 unused import 警告。
@@ -342,49 +342,6 @@ pub(crate) fn load_chunks_live() -> Vec<(String, String, String, String, String,
 }
 
 // V7-3a：chunks 自包含（kernel.db）+ BM25 + 加权 RRF 混合检索 ----------
-
-/// Parquet 快照 → kernel.db chunks 表（带向量 BLOB）。
-/// 此后 Rust 侧检索自包含（不再读 Parquet），C 端单库形态。
-/// G do_search/graph_search 已重接 chunks 活表（本导入仍是
-/// parquet→活表的一次性迁移入口，与检索路径无关）。
-pub(crate) fn import_chunks() {
-    use arrow_array::Array;
-    use arrow_array::cast;
-    use arrow_array::types::Float32Type;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let path = format!("{}/chunks_snapshot.parquet", export_dir());
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("打开 {path}: {e}"));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("元数据").build().expect("reader");
-    let conn = Connection::open(&kernel_db()).expect("kernel.db");
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS chunks(
-           id INTEGER PRIMARY KEY, file TEXT, section TEXT, type TEXT, date TEXT,
-           text TEXT, vector BLOB, vector_i8 BLOB);",
-    ).unwrap();
-    chunks_ensure_occurred_columns(&conn); // H6：自举建表随迁 occurred 双列+部分索引（幂等）
-    // 只覆盖 python 来源行；desktop 原生 ingest/add_document 的块保留
-    conn.execute(
-        "DELETE FROM chunks WHERE (origin IS NULL OR origin='python')", []).unwrap();
-    let mut n = 0;
-    for batch in reader.into_iter().flatten() {
-        let col = |name: &str| cast::as_string_array(batch.column_by_name(name).unwrap().as_ref());
-        let (f, se, ty, d, t) = (col("file"), col("section"), col("type"), col("date"), col("text"));
-        let v = cast::as_fixed_size_list_array(batch.column_by_name("vector").unwrap().as_ref());
-        for i in 0..f.len() {
-            let inner = v.value(i);
-            let fa = cast::as_primitive_array::<Float32Type>(inner.as_ref());
-            conn.execute(
-                "INSERT INTO chunks(file,section,type,date,text,vector,vector_i8,origin) VALUES(?,?,?,?,?,?,?, 'python')",
-                rusqlite::params![
-                    f.value(i), se.value(i), ty.value(i), d.value(i), t.value(i),
-                    vec_to_blob(fa.values()), vec_to_i8_blob_prefix(fa.values(), MRL_DIM),
-                ],
-            ).unwrap();
-            n += 1;
-        }
-    }
-    println!("✓ chunks {n} 条 → kernel.db（自包含）");
-}
 
 /// store.tokenize 的 Rust 直译：ASCII 标识符整 token（≥4，保护 SHA/类名/工单号），
 /// 其余段落 jieba 分词，过滤空白。
@@ -4298,6 +4255,7 @@ pub(crate) use crate::related::*;
 #[cfg(test)]
 pub(crate) mod g_live_table_tests {
     use super::*;
+    use crate::obs::vec_to_blob;
 
     /// 异步并发约束：ST_HOME 夹具持 ST_HOME_TEST_LOCK 全程 + Drop 摘 env + 清临时目录
     /// （C1Env 同款）；Drop 追加 kg 实体常驻置脏（W5Env 先例——db_path 校验亦会自愈，
