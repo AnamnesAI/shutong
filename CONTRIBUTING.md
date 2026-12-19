@@ -4,6 +4,46 @@ Thank you for contributing to Shutong! Please keep changes focused, preserve exi
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map and dependency rules.
 
+## Branch and review policy
+
+Keep `main` stable. All changes must go through a dedicated branch and a reviewed pull request targeting `main`. Direct development, commits, and pushes to `main` are prohibited, including for urgent fixes.
+
+Use one branch per task. Choose a short lowercase description with hyphens.
+
+| Prefix | Purpose | Example |
+|---|---|---|
+| `feature/` | New functionality | `feature/client-version-history` |
+| `fix/` | Bug fixes | `fix/restore-selection` |
+| `refactor/` | Internal restructuring | `refactor/session-parser` |
+| `docs/` | Documentation and contributor guidance | `docs/branch-policy` |
+| `hotfix/` | Urgent release fixes | `hotfix/startup-crash` |
+
+### Start a task
+
+Check the current branch, pending changes, worktrees, and remote names. Identify the upstream GitHub repository `AnamnesAI/shutong` before fetching. In a checkout with multiple remotes, `origin` may point elsewhere.
+
+This example assumes the upstream remote is named `github`. Substitute your actual upstream remote and task name. Give each concurrent contributor or agent a separate worktree.
+
+~~~bash
+git status -sb
+git worktree list
+git remote
+git fetch github refs/heads/main:refs/remotes/github/main
+git worktree add --no-track -b fix/restore-selection ../shutong-restore-selection github/main
+cd ../shutong-restore-selection
+git branch --show-current
+~~~
+
+Keep unrelated local changes in their original worktree. Never bring private branches or their history into the public project. Verify the effective Git author and committer on the new branch before committing.
+
+### Submit and merge
+
+1. Review the full diff, including new files. Run the [local checks](#local-verification-isolated-environment) and the OSS audit. Reserve `bash scripts/oss_audit.sh --history` for release checks on `main`.
+2. Push only the task branch to your fork or authorized GitHub remote. For the example above, a maintainer with write access can use `git push github refs/heads/fix/restore-selection:refs/heads/fix/restore-selection`. Never force-push, mirror, or push all refs.
+3. Open a pull request against `AnamnesAI/shutong:main`. Describe the problem, the change, test results, and any upgrade or rollback implications. Mark unfinished work as draft. Address review comments on the same branch.
+4. A maintainer merges through GitHub after review approval and successful required checks. Resolve failures first and disclose any unverified platforms.
+5. After the merge, confirm the worktree is clean and contains no unmerged work. Remove the completed task worktree and delete its local and remote branches when authorized.
+
 ## Shortest Path: Add a UI Page
 
 1. Create `desktop/ui/src/features/<feature>/<Feature>Page.tsx` (keep pure non-component helpers in `.ts` files to satisfy `react/only-export-components`, and use `import type` / `export type` per `verbatimModuleSyntax`).
