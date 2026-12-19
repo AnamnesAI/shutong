@@ -1,0 +1,8 @@
+# Default owner for the repository
+* @Anamnesai
+
+# Workflows, release automation, and governance
+/.github/ @Anamnesai
+/scripts/ @Anamnesai
+/SECURITY.md @Anamnesai
+/apps/kernel/src/auth.rs @Anamnesai

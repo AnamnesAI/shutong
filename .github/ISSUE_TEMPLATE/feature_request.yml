@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a new feature or improvement for Shutong
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, workflow, or interface you would like to see.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      multiple: true
+      options:
+        - st-kernel
+        - st-cli
+        - st-mcp
+        - Web UI
+        - Desktop App
+        - Android Shell
+        - Docs / Scripts / CI
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)

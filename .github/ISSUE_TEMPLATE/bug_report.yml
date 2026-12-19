@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible bug in Shutong
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** report security vulnerabilities here. Use [GitHub Security Advisories](https://github.com/AnamnesAI/shutong/security/advisories/new) instead.
+        Before submitting, remove any tokens, passwords, private domains, or personal file paths from logs.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - st-kernel
+        - st-cli
+        - st-mcp
+        - Web UI
+        - Desktop App (macOS / Windows)
+        - Android Shell
+        - Docs / Scripts / CI
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and platform
+      placeholder: "e.g., 0.6.238-beta.1 on macOS 15 arm64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or screenshots (optional)
+      render: text
+
+  - type: checkboxes
+    id: sanitize
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed all tokens, credentials, private URLs, and personal data from this report.
+          required: true

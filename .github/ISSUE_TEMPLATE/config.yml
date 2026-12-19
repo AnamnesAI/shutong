@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/AnamnesAI/shutong/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.
+  - name: Documentation
+    url: https://github.com/AnamnesAI/shutong/tree/main/docs
+    about: Architecture, CLI, MCP, and deployment guides.

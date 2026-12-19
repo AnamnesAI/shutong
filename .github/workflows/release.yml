@@ -1,0 +1,316 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag label for a dry-run build (does not create a GitHub Release)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_tag_push: ${{ steps.meta.outputs.is_tag_push }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          ref_type = os.environ["REF_TYPE"]
+          is_tag_push = ref_type == "tag"
+          raw_tag = os.environ["REF_NAME"] if is_tag_push else (os.environ.get("INPUT_TAG") or "").strip()
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          tauri_ver = json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+
+          if not raw_tag:
+              raw_tag = f"v{cargo_ver}"
+
+          if not raw_tag.startswith("v"):
+              sys.exit(f"Release tag must start with 'v', got: {raw_tag}")
+          version = raw_tag[1:]
+          semver_re = re.compile(
+              r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+              r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+          )
+          if not semver_re.fullmatch(version):
+              sys.exit(f"Invalid SemVer version in tag: {version}")
+
+          if is_tag_push:
+              if cargo_ver != version:
+                  sys.exit(f"Cargo.toml workspace version ({cargo_ver}) != tag version ({version})")
+              if tauri_ver != version:
+                  sys.exit(f"tauri.conf.json version ({tauri_ver}) != tag version ({version})")
+
+          is_prerelease = "-" in version
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={raw_tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              out.write(f"is_tag_push={'true' if is_tag_push else 'false'}\n")
+          print(f"tag={raw_tag} version={version} prerelease={is_prerelease} tag_push={is_tag_push}")
+          PY
+
+      - name: Run OSS audit unit tests
+        run: python3 -I -B scripts/oss_audit_test.py
+
+      - name: Run OSS compliance audit
+        run: bash scripts/oss_audit.sh
+
+      - name: Run API inventory generator unit tests
+        run: python3 -B scripts/gen_api_inventory_test.py
+
+      - name: Check lightweight client dependency graphs
+        run: python3 -B scripts/check_lightweight_deps.py
+
+  build-macos-arm64:
+    needs: gate
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop/src-tauri -> target
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@cargo-tauri
+
+      - name: Install, check, build, and test Web UI
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          npx --no-install tsc -b
+          npm run build
+          npm test
+
+      - name: Build release binaries and prepare sidecars
+        run: bash scripts/build_ui.sh
+
+      - name: Verify kernel --version has no storage side effects
+        run: |
+          TMP_BASE="$(mktemp -d)"
+          mkdir -p "$TMP_BASE/home" "$TMP_BASE/data"
+          OUT="$(cd "$TMP_BASE" && HOME="$TMP_BASE/home" ST_HOME="$TMP_BASE/data" \
+            ST_VAULT=0 ST_AUTH_MIRROR=0 \
+            "$PWD/target/release/st-kernel" --version)"
+          echo "$OUT"
+          test -z "$(ls -A "$TMP_BASE/data")"
+          test -x target/release/st-cli
+          test -x target/release/st-mcp
+          rm -rf "$TMP_BASE"
+
+      - name: Build Tauri macOS desktop bundle (DMG + app)
+        working-directory: desktop/src-tauri
+        run: |
+          cargo tauri build --ci --bundles dmg,app --config tauri.macos.conf.json -- --locked
+
+      - name: Package macOS release assets
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          mkdir -p release-assets
+          DMG_SRC="$(find desktop/src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)"
+          test -n "$DMG_SRC"
+          cp "$DMG_SRC" "release-assets/Shutong_${VERSION}_aarch64.dmg"
+
+          STAGE_FULL="$(mktemp -d)"
+          cp target/release/st-kernel target/release/st-cli target/release/st-mcp LICENSE "$STAGE_FULL/"
+          chmod +x "$STAGE_FULL/st-kernel" "$STAGE_FULL/st-cli" "$STAGE_FULL/st-mcp"
+          tar czf "release-assets/shutong-macos-arm64-v${VERSION}.tar.gz" -C "$STAGE_FULL" st-kernel st-cli st-mcp LICENSE
+          rm -rf "$STAGE_FULL"
+
+          STAGE_CLI="$(mktemp -d)"
+          cp target/release/st-cli target/release/st-mcp LICENSE "$STAGE_CLI/"
+          cp scripts/cli-setup.sh "$STAGE_CLI/setup.sh"
+          chmod +x "$STAGE_CLI/st-cli" "$STAGE_CLI/st-mcp" "$STAGE_CLI/setup.sh"
+          tar czf "release-assets/shutong-cli-macos-arm64-v${VERSION}.tar.gz" -C "$STAGE_CLI" st-cli st-mcp setup.sh LICENSE
+          rm -rf "$STAGE_CLI"
+
+          ls -lh release-assets/
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos-arm64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-linux-x64:
+    needs: gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ clang libclang-dev pkg-config
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install, check, build, and test Web UI
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          npx --no-install tsc -b
+          npm run build
+          npm test
+
+      - name: Build Linux release binaries
+        run: |
+          cargo build --locked --release \
+            -p shutong-kernel --bin st-kernel \
+            -p shutong-cli --bin st-cli \
+            -p shutong-mcp --bin st-mcp
+
+      - name: Verify kernel --version has no storage side effects
+        run: |
+          TMP_BASE="$(mktemp -d)"
+          mkdir -p "$TMP_BASE/home" "$TMP_BASE/data"
+          OUT="$(cd "$TMP_BASE" && HOME="$TMP_BASE/home" ST_HOME="$TMP_BASE/data" \
+            ST_VAULT=0 ST_AUTH_MIRROR=0 \
+            "$PWD/target/release/st-kernel" --version)"
+          echo "$OUT"
+          test -z "$(ls -A "$TMP_BASE/data")"
+          test -x target/release/st-cli
+          test -x target/release/st-mcp
+          rm -rf "$TMP_BASE"
+
+      - name: Package Linux release assets
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          mkdir -p release-assets
+
+          STAGE_FULL="$(mktemp -d)"
+          cp target/release/st-kernel target/release/st-cli target/release/st-mcp LICENSE "$STAGE_FULL/"
+          chmod +x "$STAGE_FULL/st-kernel" "$STAGE_FULL/st-cli" "$STAGE_FULL/st-mcp"
+          tar czf "release-assets/shutong-linux-x86_64-v${VERSION}.tar.gz" -C "$STAGE_FULL" st-kernel st-cli st-mcp LICENSE
+          rm -rf "$STAGE_FULL"
+
+          STAGE_CLI="$(mktemp -d)"
+          cp target/release/st-cli target/release/st-mcp LICENSE "$STAGE_CLI/"
+          cp scripts/cli-setup.sh "$STAGE_CLI/setup.sh"
+          chmod +x "$STAGE_CLI/st-cli" "$STAGE_CLI/st-mcp" "$STAGE_CLI/setup.sh"
+          tar czf "release-assets/shutong-cli-linux-x86_64-v${VERSION}.tar.gz" -C "$STAGE_CLI" st-cli st-mcp setup.sh LICENSE
+          rm -rf "$STAGE_CLI"
+
+          ls -lh release-assets/
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-linux-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    needs: [gate, build-macos-arm64, build-linux-x64]
+    if: needs.gate.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist-assets
+        run: |
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.gate.outputs.is_prerelease }}
+        run: |
+          FLAGS=(--draft --generate-notes --title "Shutong ${TAG}")
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          cat > /tmp/release-notes.md <<EOF
+          ## Install / Verification
+
+          - **Verify checksums**:
+            \`\`\`bash
+            sha256sum -c SHA256SUMS.txt   # Linux
+            shasum -a 256 -c SHA256SUMS.txt   # macOS
+            \`\`\`
+          - **macOS (Apple Silicon, ad-hoc signed)**:
+            If Gatekeeper blocks the first launch of the unsigned open-source DMG build, remove the quarantine attribute after verifying \`SHA256SUMS.txt\`:
+            \`\`\`bash
+            xattr -dr com.apple.quarantine /Applications/Shutong.app
+            \`\`\`
+          - **Artifacts (${VERSION})**:
+            - \`Shutong_${VERSION}_aarch64.dmg\` — macOS Apple Silicon Desktop App
+            - \`shutong-macos-arm64-v${VERSION}.tar.gz\` — macOS Apple Silicon full suite (\`st-kernel\`, \`st-cli\`, \`st-mcp\`)
+            - \`shutong-cli-macos-arm64-v${VERSION}.tar.gz\` — macOS Apple Silicon lightweight client (\`st-cli\`, \`st-mcp\`, \`setup.sh\`)
+            - \`shutong-linux-x86_64-v${VERSION}.tar.gz\` — Linux x86_64 full suite (\`st-kernel\`, \`st-cli\`, \`st-mcp\`)
+            - \`shutong-cli-linux-x86_64-v${VERSION}.tar.gz\` — Linux x86_64 lightweight client (\`st-cli\`, \`st-mcp\`, \`setup.sh\`)
+            - \`SHA256SUMS.txt\` — SHA-256 checksums for all assets
+          EOF
+          gh release create "$TAG" dist-assets/* "${FLAGS[@]}" --notes-file /tmp/release-notes.md
