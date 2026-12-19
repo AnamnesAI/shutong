@@ -297,11 +297,12 @@ jobs:
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.gate.outputs.tag }}
           VERSION: ${{ needs.gate.outputs.version }}
           IS_PRERELEASE: ${{ needs.gate.outputs.is_prerelease }}
         run: |
-          FLAGS=(--draft --generate-notes --title "Shutong ${TAG}")
+          FLAGS=(--repo "$GH_REPO" --verify-tag --draft --generate-notes --title "Shutong ${TAG}")
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             FLAGS+=(--prerelease)
           fi
