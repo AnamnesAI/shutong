@@ -23,7 +23,7 @@ use crate::queue::{
     community_summaries_native, crystal_native, ingest_inbox_native, kg_extract_pending,
     kg_index_native, kg_invalidate, nmem_import_path, NmemImportOpts, task_result_json, wiki_batch_native,
 };
-use crate::retrieval::{hybrid_search, import_chunks};
+use crate::retrieval::hybrid_search;
 use crate::rules_api::{
     guidance_ensure, routes_add_on, routes_list_on, routes_rm_on, rules_act_on, rules_add_on,
     rules_budget, rules_budget_info, rules_render_markdown, rules_stack,
@@ -174,7 +174,10 @@ pub(crate) fn real_main() {
         "kg" => kg(arg.expect("用法: st-kernel kg <查询>")),
         "stats" => stats(),
         "embeddbg" => embeddbg(arg.expect("用法: st-kernel embeddbg <文本>")),
-        "import-chunks" => import_chunks(),
+        "import-chunks" => {
+            eprintln!("import-chunks 已退役：请直接使用 `st-kernel ingest` 导入语料到 kernel.db");
+            std::process::exit(2);
+        }
         "ingest" => { let _ = ingest(arg.unwrap_or_else(|| "inbox".into())); },
         "anchordbg" => {
             let d = arg.expect("用法: anchordbg <日期> <文本>");
