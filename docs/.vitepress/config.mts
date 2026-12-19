@@ -35,6 +35,7 @@ export default defineConfig({
           { text: '多端同步协议', link: '/SYNC-PROTOCOL' },
           { text: '数据归属设计', link: '/DATA-OWNERSHIP' },
           { text: '存储演进说明', link: '/STORAGE-EVOLUTION' },
+          { text: '版本更新与双回滚', link: '/UPGRADE-BACKUP-RESTORE' },
         ],
       },
       { text: '检索评测', link: '/evals/' },
@@ -61,6 +62,7 @@ export default defineConfig({
         items: [
           { text: '数据归属设计', link: '/DATA-OWNERSHIP' },
           { text: '存储演进说明', link: '/STORAGE-EVOLUTION' },
+          { text: '版本更新与双回滚', link: '/UPGRADE-BACKUP-RESTORE' },
         ],
       },
       {

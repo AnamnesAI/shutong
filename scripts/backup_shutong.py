@@ -354,7 +354,31 @@ def prune(kind):
 
 # 子命令 ----------
 
+def upgrade_lock_active(src_home=None):
+    """Return True if an active, unexpired `.upgrade.lock` exists for a live PID."""
+    base = src_home or SRC_HOME
+    lock_path = os.path.join(base, "backups", "upgrades", ".upgrade.lock")
+    if not os.path.isfile(lock_path):
+        return False
+    try:
+        with open(lock_path, encoding="utf-8") as f:
+            info = json.load(f)
+        pid = int(info.get("pid", 0))
+        expires_at = float(info.get("expires_at", 0))
+        if pid <= 0 or expires_at <= time.time():
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def cmd_run(a):
+    if upgrade_lock_active(SRC_HOME):
+        log("run：检测到有效 .upgrade.lock，升级进行中，跳过本轮备份")
+        return 0
     os.makedirs(LOCAL, mode=0o700, exist_ok=True)
     lock = open(os.path.join(LOCAL, ".lock"), "a")
     try:

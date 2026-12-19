@@ -2,4 +2,5 @@
 
 pub(crate) mod model_test;
 pub(crate) mod sessions;
+pub(crate) mod upgrade;
 pub(crate) mod wiki_gen;

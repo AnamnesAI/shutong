@@ -227,6 +227,41 @@ for i in range(35):
     open(os.path.join(b.LOCAL, "daily", "daily-202501%02d-040000.tar.xz" % (i + 1)), "w").write("x")
 expect("清理只保留最新 30 份", len(b.prune("daily")) == 5 and len(b.stamps("daily")) == 30)
 
+# .upgrade.lock silence check (active skips cleanly; stale allows backup)
+lock_dir = os.path.join(home, "backups", "upgrades")
+os.makedirs(lock_dir, exist_ok=True)
+lock_file = os.path.join(lock_dir, ".upgrade.lock")
+with open(lock_file, "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "pid": os.getpid(),
+            "owner": "test",
+            "operation": "apply",
+            "restore_point_id": "rp-test",
+            "started_at": int(time.time()),
+            "expires_at": int(time.time()) + 300,
+        },
+        f,
+    )
+expect("active .upgrade.lock detected", b.upgrade_lock_active(home) is True)
+kernel_before = list(b.stamps("kernel"))
+rc_locked = run("run", "--force", "--only", "kernel")
+expect("active .upgrade.lock skips backup cleanly", rc_locked == 0 and b.stamps("kernel") == kernel_before)
+with open(lock_file, "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "pid": 999999,
+            "owner": "old",
+            "operation": "apply",
+            "restore_point_id": "rp-old",
+            "started_at": 1,
+            "expires_at": 2,
+        },
+        f,
+    )
+expect("stale .upgrade.lock ignored", b.upgrade_lock_active(home) is False)
+os.remove(lock_file)
+
 print()
 print("测试结果：%d 项失败 ｜ 临时目录 %s" % (len(fails), T))
 if "--keep" not in sys.argv:

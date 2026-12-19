@@ -9,6 +9,9 @@ use tauri::Manager;
 #[cfg(desktop)] use tauri_plugin_updater::UpdaterExt;
 
 #[cfg(desktop)]
+mod upgrade;
+
+#[cfg(desktop)]
 struct KernelProc(Mutex<Option<Child>>);
 
 #[cfg(desktop)]
@@ -954,7 +957,21 @@ pub fn run() {
         None,
     ))
     .invoke_handler(tauri::generate_handler![
-      check_desktop_update, install_desktop_update, write_client_config, restart_app
+      check_desktop_update,
+      install_desktop_update,
+      write_client_config,
+      restart_app,
+      upgrade::upgrade_get_status,
+      upgrade::upgrade_set_channel,
+      upgrade::upgrade_check,
+      upgrade::upgrade_preflight,
+      upgrade::upgrade_apply,
+      upgrade::upgrade_list_restore_points,
+      upgrade::upgrade_rollback,
+      upgrade::upgrade_delete_restore_point,
+      upgrade::backup_get_status,
+      upgrade::backup_run_now,
+      upgrade::backup_verify_latest
     ])
     .manage(KernelProc(Mutex::new(child)))
     .on_window_event(|w, e| {

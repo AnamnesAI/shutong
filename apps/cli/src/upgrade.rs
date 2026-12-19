@@ -1,0 +1,439 @@
+//! `st-cli upgrade` subcommand family for host-side atomic upgrade, restore points, and rollback.
+
+use crate::client::remote_client_mode;
+use crate::{die, pretty, Args};
+use serde_json::{json, Value};
+use shutong_upgrade::{
+    apply_exit_code, apply_upgrade, check_disk_gate, detect_cow_supported, disk_free_bytes,
+    evaluate_channel_transition, inspect_lock, list_restore_points, manual_rollback, preflight,
+    prune_restore_points, read_sqlite_user_version, ApplyOutcome, ApplyRequest, BundleManifest,
+    Channel, ChannelConfig, ChannelFeed, LockStatus, MacOsLaunchdController, RollbackMode,
+    RollbackRequest, ServiceController, UpgradePaths, BIN_NAMES, CURRENT_KNOWN_SCHEMA_VERSION,
+    DEFAULT_RETENTION_KEEP,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::exit;
+
+fn file_size_or_zero(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn parse_rollback_mode(raw: Option<&str>) -> Result<RollbackMode, String> {
+    match raw.unwrap_or("bin-only").trim().to_ascii_lowercase().as_str() {
+        "bin-only" | "bin_only" => Ok(RollbackMode::BinOnly),
+        "bin-and-data" | "bin_and_data" => Ok(RollbackMode::BinAndData),
+        other => Err(format!(
+            "Invalid rollback mode '{other}' (expected bin-only or bin-and-data)"
+        )),
+    }
+}
+
+fn parse_keep(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        None => Ok(DEFAULT_RETENTION_KEEP),
+        Some(s) => s
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid --keep value '{s}' (expected non-negative integer)")),
+    }
+}
+
+fn build_local_status(paths: &UpgradePaths, runtime: Option<&Value>) -> (Value, bool) {
+    let manifest = BundleManifest::read(&paths.bin_dir);
+    let mut bins_ok = manifest.is_some();
+    let mut bins_map = serde_json::Map::new();
+    for name in BIN_NAMES {
+        let p = paths.bin_dir.join(name);
+        let present = p.is_file();
+        let matches = manifest
+            .as_ref()
+            .and_then(|m| m.bins.get(name))
+            .map(|exp| {
+                present
+                    && shutong_upgrade::sha256_file(&p)
+                        .map(|act| act == *exp)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !present || (manifest.is_some() && !matches) {
+            bins_ok = false;
+        }
+        bins_map.insert(
+            name.to_string(),
+            json!({ "present": present, "matches_manifest": matches }),
+        );
+    }
+
+    let rt_ver = runtime
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str());
+    let rt_bid = runtime
+        .and_then(|v| v.get("build_id"))
+        .and_then(|v| v.as_str());
+    let mf_ver = manifest.as_ref().map(|m| m.version.as_str());
+    let mf_bid = manifest.as_ref().and_then(|m| m.build_id.as_deref());
+    let build_mismatch = matches!((rt_bid, mf_bid), (Some(a), Some(b)) if a != b);
+    let ver_mismatch = matches!((rt_ver, mf_ver), (Some(a), Some(b)) if a != b);
+    let consistent = bins_ok && !build_mismatch && !ver_mismatch;
+
+    let kdb = paths.st_home.join("kernel.db");
+    let mdb = paths.st_home.join("memory.db");
+    let free = disk_free_bytes(&paths.st_home).unwrap_or(0);
+    let cow = detect_cow_supported(&paths.upgrades_dir);
+    let disk_gate = check_disk_gate(free, file_size_or_zero(&kdb), file_size_or_zero(&mdb), cow);
+    let schema = read_sqlite_user_version(&kdb).unwrap_or(CURRENT_KNOWN_SCHEMA_VERSION);
+    let mem_schema = read_sqlite_user_version(&mdb).unwrap_or(0);
+    let channel_cfg = ChannelConfig::read(&paths.channel_config_path());
+    let lock = match inspect_lock(&paths.lock_path(), shutong_upgrade::now_unix()) {
+        LockStatus::Free => json!({"status": "free"}),
+        LockStatus::Active(i) => json!({"status": "active", "info": i}),
+        LockStatus::Stale(i) => json!({"status": "stale", "info": i}),
+    };
+    let rps = list_restore_points(&paths.upgrades_dir, rt_bid.or(mf_bid));
+
+    let payload = json!({
+        "kernel_reachable": runtime.is_some(),
+        "kernel_version": rt_ver,
+        "build_id": rt_bid,
+        "kernel_schema_version": schema,
+        "memory_schema_version": mem_schema,
+        "manifest_sync": {
+            "status": if manifest.is_none() { "missing" } else if consistent { "ok" } else { "mismatch" },
+            "bins_consistent": consistent,
+            "manifest_version": mf_ver,
+            "manifest_build_id": mf_bid,
+            "bins": bins_map,
+        },
+        "channel_config": channel_cfg,
+        "lock": lock,
+        "disk_gate": disk_gate,
+        "restore_point_count": rps.len(),
+    });
+    (payload, consistent)
+}
+
+fn load_feed(feed_source: &str) -> Result<ChannelFeed, String> {
+    if feed_source.starts_with("http://") || feed_source.starts_with("https://") {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        let resp = client
+            .get(feed_source)
+            .send()
+            .map_err(|e| format!("Failed to fetch feed URL: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Feed request returned HTTP {}", resp.status()));
+        }
+        return resp
+            .json::<ChannelFeed>()
+            .map_err(|e| format!("Failed to parse channel feed JSON: {e}"));
+    }
+    let text = fs::read_to_string(feed_source)
+        .map_err(|e| format!("Failed to read feed file '{feed_source}': {e}"))?;
+    serde_json::from_str::<ChannelFeed>(&text)
+        .map_err(|e| format!("Failed to parse channel feed JSON: {e}"))
+}
+
+fn probe_runtime_json(ctrl: &MacOsLaunchdController) -> Option<Value> {
+    ctrl.probe_runtime()
+        .and_then(|p| serde_json::to_value(p).ok())
+}
+
+pub(crate) fn upgrade_cmd(a: &Args) {
+    if remote_client_mode() {
+        die("`st-cli upgrade` is a host-only operation and cannot run in remote thin-client mode.");
+    }
+    let sub = a.pos(1);
+    let as_json = a.flag("json");
+    let paths = UpgradePaths::from_env();
+    let ctrl = MacOsLaunchdController::from_env();
+
+    match sub {
+        "" | "status" => {
+            let runtime = probe_runtime_json(&ctrl);
+            let (payload, consistent) = build_local_status(&paths, runtime.as_ref());
+            if as_json {
+                println!("{}", pretty(&payload));
+            } else {
+                println!(
+                    "Version: kernel={} manifest={}",
+                    payload["kernel_version"].as_str().unwrap_or("unreachable"),
+                    payload["manifest_sync"]["manifest_version"]
+                        .as_str()
+                        .unwrap_or("missing")
+                );
+                println!(
+                    "Build ID: {}",
+                    payload["build_id"]
+                        .as_str()
+                        .or_else(|| payload["manifest_sync"]["manifest_build_id"].as_str())
+                        .unwrap_or("unknown")
+                );
+                println!(
+                    "Schema: kernel=v{} memory=v{}",
+                    payload["kernel_schema_version"], payload["memory_schema_version"]
+                );
+                println!(
+                    "Manifest sync: {} | Lock: {} | Restore points: {}",
+                    payload["manifest_sync"]["status"].as_str().unwrap_or("unknown"),
+                    payload["lock"]["status"].as_str().unwrap_or("unknown"),
+                    payload["restore_point_count"]
+                );
+            }
+            if !consistent {
+                exit(1);
+            }
+        }
+        "check" => {
+            let mut cfg = ChannelConfig::read(&paths.channel_config_path());
+            if let Some(ch_raw) = a.opt("channel") {
+                match Channel::parse(ch_raw) {
+                    Ok(c) => cfg.channel = c,
+                    Err(e) => die(&e),
+                }
+            }
+            let feed_url = a.opt("feed").map(str::to_string).or_else(|| cfg.custom_feed_url.clone());
+            let Some(feed_src) = feed_url.filter(|s| !s.trim().is_empty()) else {
+                let payload = json!({
+                    "ok": true,
+                    "channel": cfg.channel,
+                    "configured": false,
+                    "message": "No update feed configured; pass --feed <url-or-file> or configure a custom feed URL."
+                });
+                if as_json {
+                    println!("{}", pretty(&payload));
+                } else {
+                    println!("{}", payload["message"].as_str().unwrap_or_default());
+                }
+                return;
+            };
+            let feed = load_feed(&feed_src).unwrap_or_else(|e| die(&e));
+            let runtime = probe_runtime_json(&ctrl);
+            let cur_ver = runtime
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| BundleManifest::read(&paths.bin_dir).map(|m| m.version))
+                .unwrap_or_else(|| "0.0.0".to_string());
+            let cur_bid = runtime
+                .as_ref()
+                .and_then(|v| v.get("build_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
+            let cur_schema = read_sqlite_user_version(&paths.st_home.join("kernel.db"))
+                .unwrap_or(CURRENT_KNOWN_SCHEMA_VERSION);
+            let decision = evaluate_channel_transition(
+                cfg.channel,
+                &cur_ver,
+                cur_bid.as_deref(),
+                cur_schema,
+                &feed,
+            );
+            let payload = json!({
+                "ok": true,
+                "configured": true,
+                "current_channel": cfg.channel,
+                "current_version": cur_ver,
+                "current_schema": cur_schema,
+                "feed": feed,
+                "decision": decision,
+            });
+            if as_json {
+                println!("{}", pretty(&payload));
+            } else {
+                println!("Channel: {} | Target: {} ({})", cfg.channel.as_str(), feed.version, feed.channel.as_str());
+                println!("Decision: {:?} — {}", decision.kind, decision.reason);
+            }
+        }
+        "preflight" => {
+            let from_dir = a
+                .opt("from-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| die("Missing required --from-dir <dir>"));
+            let mut req = ApplyRequest::new(from_dir);
+            req.allow_downgrade = a.flag("allow-downgrade");
+            let report = preflight(&paths, &req, &ctrl, None, None);
+            if as_json {
+                println!("{}", pretty(&serde_json::to_value(&report).unwrap_or(Value::Null)));
+            } else {
+                println!(
+                    "Preflight: {} (snapshot_mode={})",
+                    if report.ok { "PASS" } else { "BLOCKED" },
+                    report.snapshot_mode.as_str()
+                );
+                for c in &report.checks {
+                    println!("  [{:?}] {}: {}", c.severity, c.key, c.message);
+                }
+            }
+            if !report.ok {
+                exit(2);
+            }
+        }
+        "apply" => {
+            let from_dir = a
+                .opt("from-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| die("Missing required --from-dir <dir>"));
+            let mut req = ApplyRequest::new(from_dir);
+            req.allow_downgrade = a.flag("allow-downgrade");
+            if let Some(ch_raw) = a.opt("channel") {
+                req.channel = Channel::parse(ch_raw).unwrap_or_else(|e| die(&e));
+            }
+            let outcome = apply_upgrade(&paths, &req, &ctrl, None, None, |ev| {
+                if !as_json {
+                    eprintln!("[{}/{}] {}% {}", ev.step_index, ev.step_total, ev.percent, ev.log_line);
+                }
+            });
+            let code = apply_exit_code(&outcome);
+            if as_json {
+                println!("{}", pretty(&serde_json::to_value(&outcome).unwrap_or(Value::Null)));
+            } else {
+                match &outcome {
+                    ApplyOutcome::Verified { version, restore_point_id, .. } => {
+                        println!("UPGRADE_OK version={version} restore_point={}", restore_point_id.as_deref().unwrap_or("none"));
+                    }
+                    ApplyOutcome::PreflightBlocked { report } => {
+                        eprintln!("Preflight blocked upgrade ({} checks).", report.checks.len());
+                    }
+                    ApplyOutcome::AbortedNoChange { reason, .. } => {
+                        eprintln!("Upgrade aborted with no change: {reason}");
+                    }
+                    ApplyOutcome::RolledBack { reason, data_restored, .. } => {
+                        eprintln!("Upgrade failed and automatically rolled back (data_restored={data_restored}): {reason}");
+                    }
+                    ApplyOutcome::NeedsIntervention { reason, .. } => {
+                        eprintln!("NEEDS_INTERVENTION: {reason}");
+                    }
+                }
+            }
+            if code != 0 {
+                exit(code);
+            }
+        }
+        "list" => {
+            let cur_bid = ctrl
+                .probe_runtime()
+                .and_then(|p| p.build_id)
+                .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
+            let rps = list_restore_points(&paths.upgrades_dir, cur_bid.as_deref());
+            if as_json {
+                println!("{}", pretty(&serde_json::to_value(&rps).unwrap_or(Value::Null)));
+            } else if rps.is_empty() {
+                println!("No upgrade restore points found.");
+            } else {
+                for rp in &rps {
+                    let prot = if rp.protected { " [protected]" } else { "" };
+                    println!(
+                        "{}  {} -> {}  v{}  {}  {:?}{}",
+                        rp.id,
+                        rp.from_version,
+                        rp.to_version,
+                        rp.from_schema_version,
+                        rp.snapshot_mode.as_str(),
+                        rp.state,
+                        prot
+                    );
+                }
+            }
+        }
+        "rollback" => {
+            let id = a.pos(2);
+            if id.is_empty() {
+                die("Missing restore point ID: st-cli upgrade rollback <id> [--mode bin-only|bin-and-data] [--yes]");
+            }
+            let mode = parse_rollback_mode(a.opt("mode")).unwrap_or_else(|e| die(&e));
+            let mut req = RollbackRequest::new(id.to_string(), mode);
+            req.confirm_data_loss = a.flag("yes");
+            req.force = a.flag("force");
+            let outcome = manual_rollback(&paths, &req, &ctrl, |ev| {
+                if !as_json {
+                    eprintln!("[{}/{}] {}% {}", ev.step_index, ev.step_total, ev.percent, ev.log_line);
+                }
+            });
+            let code = apply_exit_code(&outcome);
+            if as_json {
+                println!("{}", pretty(&serde_json::to_value(&outcome).unwrap_or(Value::Null)));
+            } else {
+                match &outcome {
+                    ApplyOutcome::Verified { version, restore_point_id, .. } => {
+                        println!("ROLLBACK_OK version={version} ref={}", restore_point_id.as_deref().unwrap_or("none"));
+                    }
+                    ApplyOutcome::AbortedNoChange { reason, .. } => {
+                        eprintln!("Rollback refused/aborted: {reason}");
+                    }
+                    ApplyOutcome::NeedsIntervention { reason, .. } => {
+                        eprintln!("NEEDS_INTERVENTION: {reason}");
+                    }
+                    other => eprintln!("Rollback outcome: {other:?}"),
+                }
+            }
+            if code != 0 {
+                exit(code);
+            }
+        }
+        "prune" => {
+            let keep = parse_keep(a.opt("keep")).unwrap_or_else(|e| die(&e));
+            let dry_run = a.flag("dry-run");
+            let cur_bid = ctrl
+                .probe_runtime()
+                .and_then(|p| p.build_id)
+                .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
+            let rep = prune_restore_points(&paths.upgrades_dir, keep, cur_bid.as_deref(), dry_run)
+                .unwrap_or_else(|e| die(&e));
+            if as_json {
+                println!("{}", pretty(&serde_json::to_value(&rep).unwrap_or(Value::Null)));
+            } else {
+                println!(
+                    "Prune (keep={}, dry_run={}): removed={}, protected={}",
+                    rep.keep,
+                    rep.dry_run,
+                    rep.removed.len(),
+                    rep.protected.len()
+                );
+            }
+        }
+        other => die(&format!(
+            "Unknown upgrade subcommand '{other}' (expected status|check|preflight|apply|list|rollback|prune)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_helpers_validate_mode_and_keep() {
+        assert_eq!(parse_rollback_mode(None).unwrap(), RollbackMode::BinOnly);
+        assert_eq!(
+            parse_rollback_mode(Some("bin-and-data")).unwrap(),
+            RollbackMode::BinAndData
+        );
+        assert_eq!(
+            parse_rollback_mode(Some("bin_and_data")).unwrap(),
+            RollbackMode::BinAndData
+        );
+        assert!(parse_rollback_mode(Some("invalid")).is_err());
+        assert_eq!(parse_keep(None).unwrap(), DEFAULT_RETENTION_KEEP);
+        assert_eq!(parse_keep(Some("5")).unwrap(), 5);
+        assert!(parse_keep(Some("-1")).is_err());
+    }
+
+    #[test]
+    fn build_local_status_detects_missing_manifest() {
+        let root = std::env::temp_dir().join(format!("st-cli-upgrade-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = UpgradePaths::new(root.join("st_home"), root.join("bin"), root.join("backups"));
+        fs::create_dir_all(&paths.st_home).unwrap();
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        let (val, consistent) = build_local_status(&paths, None);
+        assert!(!consistent);
+        assert_eq!(val["manifest_sync"]["status"], "missing");
+        assert_eq!(val["lock"]["status"], "free");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -26,6 +26,7 @@ path = "src/bin/llmprobe.rs"
 shutong-home = { workspace = true }
 shutong-session = { workspace = true }
 shutong-client = { workspace = true }
+shutong-upgrade = { workspace = true }
 rusqlite = { workspace = true }
 parquet = { version = "53", features = ["arrow"] }
 arrow-array = "53"

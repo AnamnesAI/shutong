@@ -182,10 +182,38 @@ do_actions() {
     echo "$tag freeze tid=$ftid span=${fspan}s hold=${fhold}s sample=$sample_tag tail=$tail_file autorestart=$restart_tag"
 }
 
+# Return 0 when an active, unexpired upgrade lock exists (live PID).
+upgrade_lock_active() {
+    local lock_file="${1:-$ST_DATA/backups/upgrades/.upgrade.lock}"
+    [ -f "$lock_file" ] || return 1
+    python3 - "$lock_file" <<'PY' 2>/dev/null
+import json, os, sys, time
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        info = json.load(f)
+    pid = int(info.get("pid", 0))
+    expires_at = float(info.get("expires_at", 0))
+    if pid <= 0 or expires_at <= time.time():
+        sys.exit(1)
+    os.kill(pid, 0)
+    sys.exit(0)
+except PermissionError:
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+}
+
 # 主流程
 
 main() {
     local work freeze
+    if upgrade_lock_active "$ST_DATA/backups/upgrades/.upgrade.lock"; then
+        if [ -d "$(dirname "$EVENT_LOG")" ]; then
+            printf '%s skip reason=upgrade_lock_active\n' "$(date +%Y-%m-%dT%H:%M:%S)" >> "$EVENT_LOG" 2>/dev/null || true
+        fi
+        exit 0
+    fi
     work=$(mktemp -d "${TMPDIR:-/tmp}/shutong-freeze-wd.XXXXXX") || exit 0
     WD_TMPDIR="$work"
 
@@ -260,6 +288,15 @@ selftest() {
     local base; base=$(LC_ALL=C date -j -f "%Y-%m-%dT%H:%M:%S" "2000-01-01T00:02:01" "+%s")
     check "活动性-末条距今600s仍触发" "tokio-rt-worker#11 121 182" "$(scan "$td/g1_pos.log" $((base + 600)))"
     check "活动性-末条距今601s判历史不触发" "" "$(scan "$td/g1_pos.log" $((base + 601)))"
+
+    # 5. .upgrade.lock silence check (active vs stale) ----
+    local now_ep; now_ep=$(date +%s)
+    printf '{"pid":%s,"owner":"test","operation":"apply","restore_point_id":"rp","started_at":%s,"expires_at":%s}\n' \
+        "$$" "$now_ep" "$((now_ep + 300))" > "$td/active.lock"
+    if upgrade_lock_active "$td/active.lock"; then check "upgrade-lock-active" "yes" "yes"; else check "upgrade-lock-active" "yes" "no"; fi
+    printf '{"pid":999999,"owner":"old","operation":"apply","restore_point_id":"rp","started_at":1,"expires_at":2}\n' \
+        > "$td/stale.lock"
+    if upgrade_lock_active "$td/stale.lock"; then check "upgrade-lock-stale" "no" "yes"; else check "upgrade-lock-stale" "no" "no"; fi
 
     echo "----------------------------------------"
     if [ "$fails" -eq 0 ]; then

@@ -3045,6 +3045,7 @@ dependencies = [
  "shutong-client",
  "shutong-home",
  "shutong-session",
+ "shutong-upgrade",
 ]
 
 [[package]]
@@ -3085,6 +3086,7 @@ dependencies = [
  "shutong-client",
  "shutong-home",
  "shutong-session",
+ "shutong-upgrade",
  "tokenizers 0.21.4",
  "tokio",
  "tower",
@@ -3104,6 +3106,18 @@ name = "shutong-session"
 version = "0.6.238-beta.2"
 dependencies = [
  "rusqlite",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "shutong-upgrade"
+version = "0.6.238-beta.2"
+dependencies = [
+ "chrono",
+ "libc",
+ "semver",
+ "serde",
  "serde_json",
  "sha2",
 ]

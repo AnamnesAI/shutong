@@ -8,13 +8,14 @@ import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 import { apiGet, apiPost } from '../../api'
 import { intlLocale, t, useI18n, type MessageKey } from '../../i18n'
-import { Cpu, Sliders, Gauge, Shield, DatabaseBackup, Sparkles } from 'lucide-react'
+import { Cpu, Sliders, Gauge, Shield, DatabaseBackup, Sparkles, RefreshCw } from 'lucide-react'
 import { catalogMeta, metaBadge } from '../../model_catalog'
 import { useEffect, useState } from 'react'
 import { Sel } from '../../sel'
 import { useApi, useArm } from '../../shared'
 import { type Row, text } from '../../shared/workspaceHelpers'
 import { BackupWizard, NmemImport, SettingsBackup } from '../../wizard'
+import { VersionPage } from './VersionPage'
 
 type Intelligence=Record<string,{label:string;description:string;value:boolean}>
 type Option={label:string;provider?:string;local?:boolean;size_mb?:number;base_url?:string;model?:string;api_key_masked?:string;api_key?:string;enabled?:boolean;format?:string}
@@ -307,7 +308,7 @@ function AutomationPaceCard({ cfg, patchCfg }: { cfg: Config; patchCfg: (k: keyo
   </SectionBlock>
 }
 
-export type SettingsSection = 'intel' | 'models' | 'budget' | 'strategy' | 'account' | 'backup'
+export type SettingsSection = 'intel' | 'models' | 'budget' | 'strategy' | 'account' | 'backup' | 'version'
 
 const SETTINGS_NAV: { id: SettingsSection; labelKey: MessageKey; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'intel', labelKey: 'settings.nav.intel', icon: Sparkles },
@@ -316,6 +317,7 @@ const SETTINGS_NAV: { id: SettingsSection; labelKey: MessageKey; icon: React.Com
   { id: 'strategy', labelKey: 'settings.nav.strategy', icon: Sliders },
   { id: 'account', labelKey: 'settings.nav.account', icon: Shield },
   { id: 'backup', labelKey: 'settings.nav.backup', icon: DatabaseBackup },
+  { id: 'version', labelKey: 'settings.nav.version', icon: RefreshCw },
 ]
 
 export function SettingsPage({ initialSection = 'intel' }: { initialSection?: SettingsSection }) {
@@ -472,6 +474,7 @@ export function SettingsPage({ initialSection = 'intel' }: { initialSection?: Se
             <NmemImport />
             <SettingsBackup />
           </div>}
+          {section === 'version' && <VersionPage onOpenBackup={() => setSection('backup')} />}
         </div>
       </div>
       {showSaveBar && <div className="shrink-0 border-t border-border bg-card/85 backdrop-blur px-4 py-2.5 md:px-7">

@@ -585,6 +585,73 @@ else
 fi
 [ "$APPLY" -eq 1 ] || { say "DRY-RUN：前置校验全部通过，未改动任何生产文件（加 --apply 执行）"; exit 0; }
 
+LOCK_DIR="${ST_DEPLOY_LOCK_DIR:-${ST_HOME:-$HOME/.shutong}/backups/upgrades}"
+LOCK_FILE="$LOCK_DIR/.upgrade.lock"
+LOCK_ACQUIRED=0
+release_upgrade_lock() {
+  if [ "$LOCK_ACQUIRED" -eq 1 ] && [ -f "$LOCK_FILE" ]; then
+    python3 - "$LOCK_FILE" "$$" <<'PY' >/dev/null 2>&1 || true
+import json, os, sys
+path, my_pid = sys.argv[1], int(sys.argv[2])
+try:
+    with open(path, encoding="utf-8") as f:
+        info = json.load(f)
+    if int(info.get("pid", 0)) == my_pid:
+        os.remove(path)
+except Exception:
+    pass
+PY
+  fi
+}
+acquire_upgrade_lock() {
+  mkdir -p "$LOCK_DIR"
+  chmod 700 "$LOCK_DIR" 2>/dev/null || true
+  python3 - "$LOCK_FILE" "$$" <<'PY' || exit 1
+import json, os, sys, time
+path, my_pid = sys.argv[1], int(sys.argv[2])
+now = int(time.time())
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        pid = int(info.get("pid", 0))
+        exp = int(info.get("expires_at", 0))
+        alive = False
+        if pid > 0 and exp > now:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except PermissionError:
+                alive = True
+            except OSError:
+                alive = False
+        if alive:
+            print(f"⛔ .upgrade.lock is held by active pid={pid} ({info.get('operation', 'unknown')})")
+            sys.exit(1)
+    except Exception:
+        pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+payload = {
+    "pid": my_pid,
+    "owner": "deploy_kernel.sh",
+    "operation": "apply",
+    "restore_point_id": "",
+    "started_at": now,
+    "expires_at": now + 600,
+}
+fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+    f.write("\n")
+PY
+  LOCK_ACQUIRED=1
+  trap release_upgrade_lock EXIT
+}
+acquire_upgrade_lock
+
 TS=$(date +%Y%m%d-%H%M%S)
 mkdir -p "$BK"
 say "① 备份旧三件套 → $(backup_zip)"

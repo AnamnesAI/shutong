@@ -7,6 +7,7 @@ members = [
     "crates/shutong-home",
     "crates/shutong-client",
     "crates/shutong-session",
+    "crates/shutong-upgrade",
 ]
 default-members = ["apps/kernel", "apps/cli", "apps/mcp"]
 exclude = ["desktop/src-tauri"]
@@ -20,6 +21,7 @@ license = "Apache-2.0"
 shutong-home = { path = "crates/shutong-home" }
 shutong-client = { path = "crates/shutong-client" }
 shutong-session = { path = "crates/shutong-session" }
+shutong-upgrade = { path = "crates/shutong-upgrade" }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

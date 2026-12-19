@@ -1126,6 +1126,7 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUTS: &[&[u8]] = &[
     include_bytes!("http/mod.rs"),
     include_bytes!("http/model_test.rs"),
     include_bytes!("http/sessions.rs"),
+    include_bytes!("http/upgrade.rs"),
     include_bytes!("http/wiki_gen.rs"),
     include_bytes!("ingest.rs"),
     include_bytes!("kg.rs"),
@@ -1156,6 +1157,11 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUTS: &[&[u8]] = &[
     include_bytes!("../../../crates/shutong-home/src/home_policy.rs"),
     include_bytes!("../../../crates/shutong-home/src/lib.rs"),
     include_bytes!("../../../crates/shutong-session/src/lib.rs"),
+    include_bytes!("../../../crates/shutong-upgrade/src/lib.rs"),
+    include_bytes!("../../../crates/shutong-upgrade/src/lock.rs"),
+    include_bytes!("../../../crates/shutong-upgrade/src/manifest.rs"),
+    include_bytes!("../../../crates/shutong-upgrade/src/snapshot.rs"),
+    include_bytes!("../../../crates/shutong-upgrade/src/state_machine.rs"),
     include_bytes!("../../../desktop/ui/dist/index.html"),
 ];
 
@@ -1187,6 +1193,7 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUT_PATHS: &[&str] = &[
     "apps/kernel/src/http/mod.rs",
     "apps/kernel/src/http/model_test.rs",
     "apps/kernel/src/http/sessions.rs",
+    "apps/kernel/src/http/upgrade.rs",
     "apps/kernel/src/http/wiki_gen.rs",
     "apps/kernel/src/ingest.rs",
     "apps/kernel/src/kg.rs",
@@ -1217,6 +1224,11 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUT_PATHS: &[&str] = &[
     "crates/shutong-home/src/home_policy.rs",
     "crates/shutong-home/src/lib.rs",
     "crates/shutong-session/src/lib.rs",
+    "crates/shutong-upgrade/src/lib.rs",
+    "crates/shutong-upgrade/src/lock.rs",
+    "crates/shutong-upgrade/src/manifest.rs",
+    "crates/shutong-upgrade/src/snapshot.rs",
+    "crates/shutong-upgrade/src/state_machine.rs",
     "desktop/ui/dist/index.html",
 ];
 
@@ -2155,6 +2167,7 @@ mod t13_review_tests {
             "crates/shutong-client/src",
             "crates/shutong-home/src",
             "crates/shutong-session/src",
+            "crates/shutong-upgrade/src",
         ];
         // #4：交叉编译测试产物在无源码树环境显式跳过对账。
         if !repo_root.join("apps/kernel/src").exists() {
