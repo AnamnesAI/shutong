@@ -19,13 +19,15 @@ DOMAIN_BASE="${ST_UPDATER_BASE:?请设置 ST_UPDATER_BASE，例如 https://shuto
 # 用户名。二进制不全时跳过扫描并提示（TGZ/SIG 缺失由上方守卫拦，此处防目录形态异常）。
 BIN_APP="$ART/Shutong.app/Contents/MacOS/app"
 BIN_KR="$ART/Shutong.app/Contents/MacOS/st-kernel"
-if [ -f "$BIN_APP" ] && [ -f "$BIN_KR" ]; then
-    LEAK=$(strings -a "$BIN_APP" "$BIN_KR" 2>/dev/null \
+BIN_CLI="$ART/Shutong.app/Contents/MacOS/st-cli"
+BIN_MCP="$ART/Shutong.app/Contents/MacOS/st-mcp"
+if [ -f "$BIN_APP" ] && [ -f "$BIN_KR" ] && [ -f "$BIN_CLI" ] && [ -f "$BIN_MCP" ]; then
+    LEAK=$(strings -a "$BIN_APP" "$BIN_KR" "$BIN_CLI" "$BIN_MCP" 2>/dev/null \
       | grep -oE "sk-[A-Za-z0-9-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{12,}|${USER:-unknown_user_never_matches}" \
   | grep -cE '[0-9]|ghp_|AKIA|'"${USER:-unknown_user_never_matches}" || true)
     [ "${LEAK:-0}" -eq 0 ] || { echo "⛔ 泄漏扫描命中 ${LEAK} 处（密钥形态或用户名 ${USER:-}），禁止发布" >&2; exit 1; }
 else
-    echo "⚠ 泄漏门跳过：bundle 双二进制不全（$BIN_APP / ${BIN_KR}）"
+    echo "⚠ 泄漏门跳过：bundle 四二进制不全（$BIN_APP / ${BIN_KR} / ${BIN_CLI} / ${BIN_MCP}）"
 fi
 mkdir -p "$UPD_DIR"
 cp "$TGZ" "$UPD_DIR/$DEST"

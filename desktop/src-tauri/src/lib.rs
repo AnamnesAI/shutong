@@ -90,10 +90,35 @@ async fn install_desktop_update(handle: tauri::AppHandle) -> Result<(), String> 
 
 #[cfg(desktop)]
 fn persistent_data_dir() -> Option<PathBuf> {
-  std::env::var_os("HOME").map(|home| {
-    PathBuf::from(home)
-      .join("Library/Application Support/com.shutong.desktop")
-  })
+  #[cfg(target_os = "macos")]
+  {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|home| {
+      PathBuf::from(home).join("Library/Application Support/com.shutong.desktop")
+    })
+  }
+  #[cfg(target_os = "windows")]
+  {
+    std::env::var_os("LOCALAPPDATA")
+      .filter(|v| !v.is_empty())
+      .map(|dir| PathBuf::from(dir).join("com.shutong.desktop"))
+      .or_else(|| {
+        std::env::var_os("USERPROFILE")
+          .or_else(|| std::env::var_os("HOME"))
+          .filter(|v| !v.is_empty())
+          .map(|home| PathBuf::from(home).join(".shutong"))
+      })
+  }
+  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+  {
+    std::env::var_os("XDG_DATA_HOME")
+      .filter(|v| !v.is_empty())
+      .map(|dir| PathBuf::from(dir).join("com.shutong.desktop"))
+      .or_else(|| {
+        std::env::var_os("HOME")
+          .filter(|v| !v.is_empty())
+          .map(|home| PathBuf::from(home).join(".local/share/com.shutong.desktop"))
+      })
+  }
 }
 
 #[cfg(desktop)] fn copy_missing(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -198,6 +223,392 @@ fn restore_missing_bins(bundle_dir: &Path, bin_dir: &Path) -> std::io::Result<Ve
         restored.push(name);
     }
     Ok(restored)
+}
+
+#[cfg(desktop)]
+const BIN_NAMES: [&str; 3] = ["st-kernel", "st-cli", "st-mcp"];
+
+#[cfg(desktop)]
+const BUNDLE_MANIFEST_FILE: &str = ".bundle-manifest.json";
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinFileMeta {
+    size: u64,
+    sha256: String,
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BundleManifest {
+    version: String,
+    bins: Vec<(String, BinFileMeta)>,
+}
+
+#[cfg(desktop)]
+impl BundleManifest {
+    fn from_dir(dir: &Path, version: &str) -> std::io::Result<Option<Self>> {
+        let mut bins = Vec::with_capacity(BIN_NAMES.len());
+        for name in BIN_NAMES {
+            let p = dir.join(name);
+            let meta = match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() && m.len() > 0 => m,
+                _ => return Ok(None),
+            };
+            let sha256 = sha256_file(&p)?;
+            bins.push((
+                name.to_string(),
+                BinFileMeta {
+                    size: meta.len(),
+                    sha256,
+                },
+            ));
+        }
+        Ok(Some(Self {
+            version: version.to_string(),
+            bins,
+        }))
+    }
+
+    fn meta_for(&self, name: &str) -> Option<&BinFileMeta> {
+        self.bins.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &self.bins {
+            map.insert(
+                k.clone(),
+                serde_json::json!({ "size": v.size, "sha256": v.sha256 }),
+            );
+        }
+        serde_json::json!({ "version": self.version, "bins": map })
+    }
+
+    fn read(bin_dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(bin_dir.join(BUNDLE_MANIFEST_FILE)).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let version = v["version"].as_str()?.trim().to_string();
+        let obj = v["bins"].as_object()?;
+        let mut bins = Vec::with_capacity(BIN_NAMES.len());
+        for name in BIN_NAMES {
+            let entry = obj.get(name)?;
+            bins.push((
+                name.to_string(),
+                BinFileMeta {
+                    size: entry["size"].as_u64()?,
+                    sha256: entry["sha256"].as_str()?.to_string(),
+                },
+            ));
+        }
+        Some(Self { version, bins })
+    }
+
+    fn write(&self, bin_dir: &Path) -> std::io::Result<()> {
+        let target = bin_dir.join(BUNDLE_MANIFEST_FILE);
+        let tmp = bin_dir.join(format!("{BUNDLE_MANIFEST_FILE}.new"));
+        let bytes = serde_json::to_vec_pretty(&self.to_json())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &target).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+}
+
+#[cfg(desktop)]
+#[derive(Debug, PartialEq, Eq)]
+enum BinSyncOutcome {
+    UpToDate,
+    Installed(Vec<&'static str>),
+    Repaired(Vec<&'static str>),
+    Upgraded { from: String, to: String },
+    Adopted,
+    SkippedDowngrade { installed: String, bundled: String },
+    SkippedUnverifiedExisting,
+    PartialBundleFallback(Vec<&'static str>),
+}
+
+/// Pure-Rust SHA-256 (zero external crate dependency).
+#[cfg(desktop)]
+fn sha256_bytes(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(temp1);
+            d = c; c = b; b = a; a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+#[cfg(desktop)]
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(sha256_bytes(&bytes))
+}
+
+#[cfg(desktop)]
+fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn parse(raw: &str) -> Option<semver::Version> {
+        let version = raw.trim();
+        semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
+    }
+    Some(parse(a)?.cmp_precedence(&parse(b)?))
+}
+
+#[cfg(desktop)]
+fn stage_and_swap_all_three(
+    bundle_dir: &Path,
+    bin_dir: &Path,
+    bundled: &BundleManifest,
+) -> std::io::Result<()> {
+    // Phase 1: stage all 3 into .new and verify size + sha256 before touching live binaries.
+    let mut staged: Vec<(&'static str, PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(3);
+    for name in BIN_NAMES {
+        let src = bundle_dir.join(name);
+        let dst = bin_dir.join(name);
+        let tmp = bin_dir.join(format!("{name}.new"));
+        let bak = bin_dir.join(format!("{name}.bak"));
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::fs::copy(&src, &tmp) {
+            for (_, _, t, _) in &staged {
+                let _ = std::fs::remove_file(t);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(e.kind(), format!("{name} stage copy: {e}")));
+        }
+        let expected = bundled.meta_for(name);
+        let actual_meta = std::fs::metadata(&tmp)?;
+        let actual_sha = sha256_file(&tmp)?;
+        if let Some(exp) = expected {
+            if actual_meta.len() != exp.size || actual_sha != exp.sha256 {
+                for (_, _, t, _) in &staged {
+                    let _ = std::fs::remove_file(t);
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{name} staged checksum mismatch"),
+                ));
+            }
+        }
+        staged.push((name, dst, tmp, bak));
+    }
+
+    // Phase 2: move existing binaries to .bak (for rollback), then move .new into place.
+    let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut swapped: Vec<PathBuf> = Vec::new();
+    for (name, dst, tmp, bak) in &staged {
+        if dst.exists() {
+            let _ = std::fs::remove_file(bak);
+            if let Err(e) = std::fs::rename(dst, bak) {
+                // Roll back earlier moves
+                for s in &swapped {
+                    let _ = std::fs::remove_file(s);
+                }
+                for (orig, b) in backed_up.iter().rev() {
+                    let _ = std::fs::rename(b, orig);
+                }
+                for (_, _, t, _) in &staged {
+                    let _ = std::fs::remove_file(t);
+                }
+                return Err(std::io::Error::new(e.kind(), format!("{name} backup rename: {e}")));
+            }
+            backed_up.push((dst.clone(), bak.clone()));
+        }
+        if let Err(e) = std::fs::rename(tmp, dst) {
+            for s in &swapped {
+                let _ = std::fs::remove_file(s);
+            }
+            for (orig, b) in backed_up.iter().rev() {
+                let _ = std::fs::rename(b, orig);
+            }
+            for (_, _, t, _) in &staged {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(std::io::Error::new(e.kind(), format!("{name} swap rename: {e}")));
+        }
+        swapped.push(dst.clone());
+    }
+
+    // Phase 3: write manifest and remove .bak only after all 3 binaries are in place.
+    if let Err(e) = bundled.write(bin_dir) {
+        // Restore backups so manifest and binaries never diverge silently.
+        for s in &swapped {
+            let _ = std::fs::remove_file(s);
+        }
+        for (orig, b) in backed_up.iter().rev() {
+            let _ = std::fs::rename(b, orig);
+        }
+        return Err(e);
+    }
+    for (_, bak) in backed_up {
+        let _ = std::fs::remove_file(bak);
+    }
+    Ok(())
+}
+
+/// Consistent 3-binary lifecycle manager:
+/// - partial/incomplete bundle falls back to `restore_missing_bins` (never clobbers live bins);
+/// - fresh install atomically stages & installs all 3 + writes `.bundle-manifest.json`;
+/// - newer bundled version upgrades atomically with backup & rollback;
+/// - older bundled version refuses silent downgrade;
+/// - same version is a zero-write no-op when hashes match, repairs missing files,
+///   and detects same-version rebuilt content when live bins still match the manifest;
+/// - never touches databases, corpus, config, or credentials.
+#[cfg(desktop)]
+fn sync_bundle_bins(
+    bundle_dir: &Path,
+    bin_dir: &Path,
+    bundle_version: &str,
+) -> std::io::Result<BinSyncOutcome> {
+    std::fs::create_dir_all(bin_dir)?;
+    let Some(bundled) = BundleManifest::from_dir(bundle_dir, bundle_version)? else {
+        let restored = restore_missing_bins(bundle_dir, bin_dir)?;
+        return Ok(BinSyncOutcome::PartialBundleFallback(restored));
+    };
+
+    let present_count = BIN_NAMES.iter().filter(|n| bin_dir.join(n).is_file()).count();
+    if present_count == 0 {
+        stage_and_swap_all_three(bundle_dir, bin_dir, &bundled)?;
+        return Ok(BinSyncOutcome::Installed(BIN_NAMES.to_vec()));
+    }
+
+    if let Some(installed) = BundleManifest::read(bin_dir) {
+        let Some(ord) = compare_semver(bundle_version, &installed.version) else {
+            return Ok(BinSyncOutcome::SkippedUnverifiedExisting);
+        };
+        if ord == std::cmp::Ordering::Less {
+            return Ok(BinSyncOutcome::SkippedDowngrade {
+                installed: installed.version,
+                bundled: bundle_version.to_string(),
+            });
+        }
+        if ord == std::cmp::Ordering::Greater {
+            let from = installed.version;
+            stage_and_swap_all_three(bundle_dir, bin_dir, &bundled)?;
+            return Ok(BinSyncOutcome::Upgraded {
+                from,
+                to: bundle_version.to_string(),
+            });
+        }
+        // Same version: check missing, identical, rebuilt-same-version, or externally replaced.
+        if present_count < BIN_NAMES.len() {
+            let restored = restore_missing_bins(bundle_dir, bin_dir)?;
+            let current = BundleManifest::from_dir(bin_dir, bundle_version)?;
+            if let Some(cur) = current {
+                let _ = cur.write(bin_dir);
+            }
+            return Ok(BinSyncOutcome::Repaired(restored));
+        }
+        let disk = BundleManifest::from_dir(bin_dir, &installed.version)?;
+        if let Some(ref d) = disk {
+            if d.bins == bundled.bins {
+                return Ok(BinSyncOutcome::UpToDate);
+            }
+            if d.bins == installed.bins {
+                stage_and_swap_all_three(bundle_dir, bin_dir, &bundled)?;
+                return Ok(BinSyncOutcome::Upgraded {
+                    from: format!("{} (prev-build)", installed.version),
+                    to: format!("{} (new-build)", bundle_version),
+                });
+            }
+        }
+        return Ok(BinSyncOutcome::SkippedUnverifiedExisting);
+    }
+
+    // No manifest yet (legacy 0.6.237 installation).
+    if present_count < BIN_NAMES.len() {
+        let restored = restore_missing_bins(bundle_dir, bin_dir)?;
+        if let Some(cur) = BundleManifest::from_dir(bin_dir, bundle_version)? {
+            if cur.bins == bundled.bins {
+                let _ = cur.write(bin_dir);
+            }
+        }
+        return Ok(BinSyncOutcome::Repaired(restored));
+    }
+    if let Some(disk) = BundleManifest::from_dir(bin_dir, bundle_version)? {
+        if disk.bins == bundled.bins {
+            bundled.write(bin_dir)?;
+            return Ok(BinSyncOutcome::Adopted);
+        }
+    }
+    // Never execute an unmanifested legacy binary to probe its version:
+    // older st-kernel builds run init_empty_storage() before parsing CLI flags.
+    Ok(BinSyncOutcome::SkippedUnverifiedExisting)
+}
+
+#[cfg(desktop)]
+fn fetch_runtime_info() -> Option<(u64, Option<String>)> {
+    use std::io::{Read, Write};
+    let mut conn = TcpStream::connect_timeout(
+        &"127.0.0.1:8431".parse().unwrap(),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(3)));
+    conn.write_all(b"GET /api/runtime HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut response = String::new();
+    conn.take(16384).read_to_string(&mut response).ok()?;
+    let (_, body) = response.split_once("\r\n\r\n")?;
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let api_version = v["api_version"].as_u64()?;
+    let version = v["version"].as_str().map(str::to_string);
+    Some((api_version, version))
 }
 
 // ═══ ：客户端模式——本机不跑内核，WebView 直连远端主机（client.json 在场即启用）═══
@@ -376,7 +787,7 @@ async fn restart_app(handle: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(desktop)]
 pub fn run() {
-  // 按本进程 exe 定位内核（不依赖 cwd）：bundle=同目录 sidecar；开发=desktop/target/{debug,release}
+  // 按本进程 exe 定位内核（不依赖 cwd）：bundle=同目录 sidecar；开发=仓根 target/{debug,release}（保留旧 desktop/target 兼容回落）
   let exe_dir = std::env::current_exe().ok()
     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
   let exe = exe_dir
@@ -384,6 +795,8 @@ pub fn run() {
     .map(|d| {
       [
         d.join("st-kernel"),
+        d.join("../../../../target/debug/st-kernel"),
+        d.join("../../../../target/release/st-kernel"),
         d.join("../../../target/debug/st-kernel"),
         d.join("../../../target/release/st-kernel"),
       ]
@@ -394,42 +807,68 @@ pub fn run() {
     .unwrap_or_else(|| std::path::PathBuf::from("st-kernel"));
 
   // 数据根与库位置：优先沿用已有环境变量；仓库开发形态自动推导
-  //（内核在 <repo>/shutong/desktop/target/{debug,release}/ → data=<repo>/shutong/data，
-  // kernel.db=<repo>/shutong/desktop/kernel.db 现役位置）
+  //（内核在 <repo>/target/{debug,release}/ → repo=<repo>；兼容旧 <repo>/desktop/target/{debug,release}/）
   let exe_abs = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-  let dev_data = exe_abs.parent()        // desktop/target/{debug,release}
-    .and_then(|p| p.parent())            // desktop/target
-    .and_then(|p| p.parent())            // desktop/
-    .and_then(|p| p.parent())            // 仓库根 shutong/
-    .map(|repo| repo.join("data"));
-  let dev_kernel_db = exe_abs.parent()
-    .and_then(|p| p.parent())            // desktop/target
-    .and_then(|p| p.parent())            // desktop/
-    .map(|d| d.join("kernel.db"));
-  // F-：repo 布局探测必须先于 prepare_persistent_data——该函数尾部无条件
-  // set_var("ST_HOME", AppSupport)，若先执行它，repo_layout 分支永远进不去（原为死代码）。
-  // 两种形态：
-  // 仓库开发形态（data/config.json + desktop/kernel.db 在场）：跳过持久目录迁移，
-  // ST_HOME 直指仓库 data/、ST_KERNEL_DB 指向 desktop/kernel.db——改库即测，数据不双份；
-  // 发行形态（bundle 后无仓库布局）：prepare_persistent_data 把旧资产迁到 AppSupport
-  // 并设 ST_HOME/ST_KERNEL_DB。
+  let repo_root = exe_abs.parent()
+    .and_then(|p| p.parent())
+    .and_then(|p| p.parent())
+    .and_then(|candidate| {
+      if candidate.join("Cargo.toml").is_file() && candidate.join("apps/kernel/Cargo.toml").is_file() {
+        Some(candidate.to_path_buf())
+      } else {
+        candidate.parent().map(|p| p.to_path_buf())
+      }
+    });
+  let dev_data = repo_root.as_ref().map(|repo| repo.join("data"));
+  let dev_legacy_kdb = repo_root.as_ref().map(|repo| repo.join("desktop/kernel.db"));
+  let dev_data_kdb = repo_root.as_ref().map(|repo| repo.join("data/kernel.db"));
+  let has_legacy_kdb = dev_legacy_kdb.as_ref().map(|d| d.is_file()).unwrap_or(false);
+  let has_data_kdb = dev_data_kdb.as_ref().map(|d| d.is_file()).unwrap_or(false);
+  let dev_kernel_db = match (has_legacy_kdb, has_data_kdb) {
+    (true, true) => {
+      if std::env::var_os("ST_KERNEL_DB").is_none() {
+        eprintln!(
+          "[data] 检测到多套仓库内核数据库（desktop/kernel.db 与 data/kernel.db）；请显式设置 ST_KERNEL_DB，当前暂不自动覆盖或迁移。"
+        );
+      }
+      None
+    }
+    (true, false) => dev_legacy_kdb,
+    (false, true) => dev_data_kdb,
+    (false, false) => None,
+  };
   let repo_layout = dev_data.as_ref().map(|d| d.join("config.json").exists()).unwrap_or(false)
-    && dev_kernel_db.as_ref().map(|d| d.exists()).unwrap_or(false);
+    && dev_kernel_db.is_some();
   if !repo_layout {
     prepare_persistent_data(&exe_abs);
-    // BIN 自检补齐：包内三件套缺失时纯复制
-    // 补回，紧随其后原有的「launchd_managed && !port_alive 等待循环」正好等到 launchd
-    // 对补回文件的自动拉起（每 ~10s 自行重试，3s 内回来）——故不做任何 launchctl 调用。
-    // 日志走 eprintln（[data] 前缀照 prepare_persistent_data 同款）：此处尚在 setup 之前，
-    // tauri_plugin_log 文件日志（ST_HOME/logs/app）还没注册，壳层此阶段无文件日志可用。
     if let (Some(bundle_dir), Some(bin_dir)) =
         (exe_abs.parent().map(|p| p.to_path_buf()), persistent_data_dir().map(|d| d.join("bin"))) {
-      match restore_missing_bins(&bundle_dir, &bin_dir) {
-        Ok(names) if !names.is_empty() => {
+      match sync_bundle_bins(&bundle_dir, &bin_dir, env!("CARGO_PKG_VERSION")) {
+        Ok(BinSyncOutcome::UpToDate) => {}
+        Ok(BinSyncOutcome::Installed(names)) => {
+          eprintln!("[data] 首次安装三件套: {} → {}", names.join(", "), bin_dir.display());
+        }
+        Ok(BinSyncOutcome::Repaired(names)) if !names.is_empty() => {
           eprintln!("[data] 启动自检补齐缺失 BIN: {} → {}", names.join(", "), bin_dir.display());
         }
-        Ok(_) => {}
-        Err(e) => eprintln!("[data] 启动自检补齐 BIN 失败（{}）: {e}", bin_dir.display()),
+        Ok(BinSyncOutcome::Repaired(_)) => {}
+        Ok(BinSyncOutcome::Upgraded { from, to }) => {
+          eprintln!("[data] 三件套已原子升级: {from} → {to}（{}）", bin_dir.display());
+        }
+        Ok(BinSyncOutcome::Adopted) => {
+          eprintln!("[data] 已接管现役三件套清单（{}）", bin_dir.display());
+        }
+        Ok(BinSyncOutcome::SkippedDowngrade { installed, bundled }) => {
+          eprintln!("[data] 拒绝静默降级 BIN: 现役 {installed} > 包内 {bundled}");
+        }
+        Ok(BinSyncOutcome::SkippedUnverifiedExisting) => {
+          eprintln!("[data] 保留现役未知构建三件套（避免静默覆盖）；如需换装请运行 scripts/deploy_kernel.sh");
+        }
+        Ok(BinSyncOutcome::PartialBundleFallback(names)) if !names.is_empty() => {
+          eprintln!("[data] 包内三件套不全，仅补齐缺失: {} → {}", names.join(", "), bin_dir.display());
+        }
+        Ok(BinSyncOutcome::PartialBundleFallback(_)) => {}
+        Err(e) => eprintln!("[data] 启动同步 BIN 失败（{}）: {e}", bin_dir.display()),
       }
     }
   }
@@ -485,7 +924,24 @@ pub fn run() {
     }
   }
 
-  let compatible_kernel = if client_mode.is_some() { true } else { kernel_compatible() };
+  let compatible_kernel = if client_mode.is_some() {
+    true
+  } else {
+    match fetch_runtime_info() {
+      Some((api_v, running_ver)) => {
+        if let Some(rv) = running_ver.as_deref() {
+          if rv != env!("CARGO_PKG_VERSION") {
+            eprintln!(
+              "[runtime] 运行中内核版本 ({rv}) 与桌面 App ({}) 不一致，建议重启内核或运行 scripts/deploy_kernel.sh。",
+              env!("CARGO_PKG_VERSION")
+            );
+          }
+        }
+        api_v == 1
+      }
+      None => kernel_compatible(),
+    }
+  };
   tauri::Builder::default()
     .on_page_load(move |window, _| {
       if !compatible_kernel {
@@ -578,14 +1034,18 @@ pub fn run() {
       {
         use tauri_plugin_log::{Target, TargetKind};
         let logs_dir = std::env::var("ST_HOME")
-          .map(|p| p + "/logs")
-          .unwrap_or_else(|_| "../data/logs".into());
+          .ok()
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .map(|p| PathBuf::from(p).join("logs"))
+          .or_else(|| persistent_data_dir().map(|d| d.join("logs")))
+          .unwrap_or_else(|| std::env::temp_dir().join("shutong-logs"));
         let _ = std::fs::create_dir_all(&logs_dir);
         let _ = app.handle().plugin(
           tauri_plugin_log::Builder::default()
             .level(log::LevelFilter::Info)
             .targets([Target::new(TargetKind::Folder {
-              path: logs_dir.into(),
+              path: logs_dir,
               file_name: Some("app".into()),
             })])
             .build(),
@@ -1126,6 +1586,220 @@ mod bin_selfheal_tests {
         let restored = restore_missing_bins(&root.join("no-such-bundle"), &bin).unwrap();
         assert!(restored.is_empty());
         assert!(bin.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sync_bundle_bins_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let n = SYNC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "shutong-sync-bins-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_bundle(dir: &Path, tag: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for name in BIN_NAMES {
+            let p = dir.join(name);
+            let mut body = name.as_bytes().to_vec();
+            body.push(b'-');
+            body.extend_from_slice(tag);
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perm = std::fs::metadata(&p).unwrap().permissions();
+                perm.set_mode(0o755);
+                std::fs::set_permissions(&p, perm).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn semver_prerelease_numeric_order_and_metadata() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let versions = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta",
+                        "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+                        "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0"];
+        for pair in versions.windows(2) {
+            assert_eq!(compare_semver(pair[0], pair[1]), Some(Less));
+            assert_eq!(compare_semver(pair[1], pair[0]), Some(Greater));
+        }
+        assert_eq!(compare_semver("v1.0.0-rc.2+dev-01", "1.0.0-rc.2+prod"), Some(Equal));
+        for invalid in ["1.0.0-rc.01", "01.0.0", "1.0.0+bad..tag", "1.0.0-"] {
+            assert_eq!(compare_semver(invalid, "1.0.0"), None);
+        }
+    }
+
+    #[test]
+    fn semver_ordering_handles_core_and_prerelease() {
+        assert_eq!(compare_semver("0.6.238", "0.6.237"), Some(std::cmp::Ordering::Greater));
+        assert_eq!(compare_semver("0.6.236", "0.6.237"), Some(std::cmp::Ordering::Less));
+        assert_eq!(compare_semver("0.6.237", "0.6.237"), Some(std::cmp::Ordering::Equal));
+        assert_eq!(compare_semver("0.6.237", "0.6.237-rc.1"), Some(std::cmp::Ordering::Greater));
+    }
+
+    #[test]
+    fn sha256_known_vector_matches_rfc() {
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn fresh_install_then_noop_then_repair_missing() {
+        let root = temp_root("lifecycle");
+        let (bundle, bin) = (root.join("bundle"), root.join("bin"));
+        make_bundle(&bundle, b"v1");
+
+        let r1 = sync_bundle_bins(&bundle, &bin, "0.6.237").unwrap();
+        assert_eq!(r1, BinSyncOutcome::Installed(BIN_NAMES.to_vec()));
+        assert!(bin.join(BUNDLE_MANIFEST_FILE).is_file());
+
+        let r2 = sync_bundle_bins(&bundle, &bin, "0.6.237").unwrap();
+        assert_eq!(r2, BinSyncOutcome::UpToDate);
+
+        std::fs::remove_file(bin.join("st-mcp")).unwrap();
+        let r3 = sync_bundle_bins(&bundle, &bin, "0.6.237").unwrap();
+        assert_eq!(r3, BinSyncOutcome::Repaired(vec!["st-mcp"]));
+        assert!(bin.join("st-mcp").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn upgrades_newer_and_refuses_silent_downgrade() {
+        let root = temp_root("upgrade-downgrade");
+        let (b1, b2, bin) = (root.join("b1"), root.join("b2"), root.join("bin"));
+        make_bundle(&b1, b"237");
+        make_bundle(&b2, b"238");
+
+        sync_bundle_bins(&b1, &bin, "0.6.237").unwrap();
+        let up = sync_bundle_bins(&b2, &bin, "0.6.238").unwrap();
+        assert_eq!(
+            up,
+            BinSyncOutcome::Upgraded {
+                from: "0.6.237".to_string(),
+                to: "0.6.238".to_string(),
+            }
+        );
+        assert_eq!(std::fs::read(bin.join("st-kernel")).unwrap(), b"st-kernel-238");
+
+        let down = sync_bundle_bins(&b1, &bin, "0.6.237").unwrap();
+        assert_eq!(
+            down,
+            BinSyncOutcome::SkippedDowngrade {
+                installed: "0.6.238".to_string(),
+                bundled: "0.6.237".to_string(),
+            }
+        );
+        assert_eq!(
+            std::fs::read(bin.join("st-kernel")).unwrap(),
+            b"st-kernel-238",
+            "downgrade must never overwrite newer binaries"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn detects_same_version_rebuild_when_manifest_matches() {
+        let root = temp_root("rebuilt");
+        let (b1, b2, bin) = (root.join("b1"), root.join("b2"), root.join("bin"));
+        make_bundle(&b1, b"buildA");
+        make_bundle(&b2, b"buildB");
+
+        sync_bundle_bins(&b1, &bin, "0.6.237").unwrap();
+        let r = sync_bundle_bins(&b2, &bin, "0.6.237").unwrap();
+        assert_eq!(
+            r,
+            BinSyncOutcome::Upgraded {
+                from: "0.6.237 (prev-build)".to_string(),
+                to: "0.6.237 (new-build)".to_string(),
+            }
+        );
+        assert_eq!(std::fs::read(bin.join("st-cli")).unwrap(), b"st-cli-buildB");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn preserves_manually_deployed_unknown_bins_and_handles_partial_bundle() {
+        let root = temp_root("manual-partial");
+        let (b1, b2, partial, bin) = (
+            root.join("b1"),
+            root.join("b2"),
+            root.join("partial"),
+            root.join("bin"),
+        );
+        make_bundle(&b1, b"m1");
+        make_bundle(&b2, b"m2");
+        sync_bundle_bins(&b1, &bin, "0.6.237").unwrap();
+
+        // Simulate manual deploy changing st-kernel bytes
+        std::fs::write(bin.join("st-kernel"), b"custom-live-kernel").unwrap();
+        let r = sync_bundle_bins(&b2, &bin, "0.6.237").unwrap();
+        assert_eq!(r, BinSyncOutcome::SkippedUnverifiedExisting);
+        assert_eq!(std::fs::read(bin.join("st-kernel")).unwrap(), b"custom-live-kernel");
+
+        // Partial bundle only repairs missing, never overwrites live bins
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("st-mcp"), b"partial-mcp").unwrap();
+        std::fs::remove_file(bin.join("st-mcp")).unwrap();
+        let r2 = sync_bundle_bins(&partial, &bin, "0.6.238").unwrap();
+        assert_eq!(r2, BinSyncOutcome::PartialBundleFallback(vec!["st-mcp"]));
+        assert_eq!(std::fs::read(bin.join("st-kernel")).unwrap(), b"custom-live-kernel");
+        assert_eq!(std::fs::read(bin.join("st-mcp")).unwrap(), b"partial-mcp");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn atomic_swap_cleans_temp_and_backup_files() {
+        let root = temp_root("atomic");
+        let (b1, b2, bin) = (root.join("b1"), root.join("b2"), root.join("bin"));
+        make_bundle(&b1, b"old");
+        make_bundle(&b2, b"new");
+        sync_bundle_bins(&b1, &bin, "0.6.237").unwrap();
+        sync_bundle_bins(&b2, &bin, "0.6.238").unwrap();
+        for name in BIN_NAMES {
+            assert!(!bin.join(format!("{name}.new")).exists());
+            assert!(!bin.join(format!("{name}.bak")).exists());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmanifested_legacy_binary_is_never_executed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("no-exec-legacy");
+        let (bundle, bin) = (root.join("bundle"), root.join("bin"));
+        let sentinel = root.join("EXECUTED_SENTINEL");
+        make_bundle(&bundle, b"new-06238");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!("#!/bin/sh\necho touched > \"{}\"\necho 'st-kernel 0.6.237'\n", sentinel.display());
+        for name in BIN_NAMES {
+            let p = bin.join(name);
+            std::fs::write(&p, &script).unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let outcome = sync_bundle_bins(&bundle, &bin, "0.6.238").unwrap();
+        assert_eq!(outcome, BinSyncOutcome::SkippedUnverifiedExisting);
+        assert!(
+            !sentinel.exists(),
+            "unmanifested legacy st-kernel must NEVER be executed"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

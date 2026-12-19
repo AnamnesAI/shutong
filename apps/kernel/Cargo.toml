@@ -1,0 +1,61 @@
+[package]
+name = "shutong-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autobins = false
+
+[lib]
+name = "shutong_desktop_spike"
+path = "src/lib.rs"
+
+[[bin]]
+name = "st-kernel"
+path = "src/bin/kernel.rs"
+
+[[bin]]
+name = "spike"
+path = "src/main.rs"
+
+[[bin]]
+name = "llmprobe"
+path = "src/bin/llmprobe.rs"
+
+[dependencies]
+shutong-home = { workspace = true }
+shutong-session = { workspace = true }
+shutong-client = { workspace = true }
+rusqlite = { workspace = true }
+parquet = { version = "53", features = ["arrow"] }
+arrow-array = "53"
+arrow-schema = "53"
+llama-cpp-2 = "0.1"
+# Engine log routing (src/engine_log.rs) calls llama_log_set directly; llama-cpp-2
+# does not expose this hook. Locked to the same crate version as llama-cpp-2.
+llama-cpp-sys-2 = "0.1"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+serde_json = { workspace = true }
+jieba-rs = "0.7"
+reqwest = { workspace = true }
+# Local LLM candle Qwen3 GGUF.
+# Metal feature (objc2 chain, Apple-only) is gated to macOS target below so
+# Windows/Linux build pure CPU.
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+regex = "1"
+chrono = { workspace = true }
+sha2 = { workspace = true }
+sha1 = "0.10"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time"] }
+getrandom = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11", features = ["metal"] }
+candle-nn = { version = "0.11", features = ["metal"] }

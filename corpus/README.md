@@ -39,4 +39,4 @@ origin: ""              # 原始出处（工单号/URL/git SHA/团队会话等�
 
 1. **inbox 只进不改**：入库后文件不修改、不删除（原文层是快照，修订通过新文件进入）
 2. **敏感内容分级**：`confidential: internal` 的内容只走本地 Embedding，永不出机器
-3. **单一职责**：本目录只存语料原文，索引存储在 `$ST_HOME/kernel.db`（SQLite），源码位于 `../desktop/`
+3. **单一职责**：本目录只存语料原文，索引存储在 `$ST_HOME/kernel.db`（SQLite），源码位于 `../apps/` 与 `../crates/`

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 桌面端更新与薄客户端打包发布：发布到本地 /updater/ 静态目录（配合自托管反向代理分发）。
-# 前置：desktop/ 下已带签名构建 ——
+# 前置：desktop/src-tauri/ 下已带签名构建 ——
 # TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/shutong-updater.key)" \
 # TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" ~/.cargo/bin/cargo-tauri build
 set -euo pipefail
@@ -36,16 +36,26 @@ mkdir -p "$UPD_DIR"
 find "$UPD_DIR" \( -name '*.tar.gz' -o -name '*.sig' \) | grep -v "_$VERSION" | grep -v '^shutong-cli-' | xargs -r rm -f 2>/dev/null || true
 
 # 构建并打包薄客户端 CLI/MCP
-if (cd "$ROOT/desktop" && cargo build --release --bin st-cli --bin st-mcp >/dev/null 2>&1); then
-  if [ ! -f "$ROOT/desktop/target/release/st-cli" ] || [ ! -f "$ROOT/desktop/target/release/st-mcp" ]; then
+CALL_PWD="$(pwd)"
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$ROOT/target"
+fi
+export CARGO_TARGET_DIR="$TARGET_DIR"
+if (cd "$ROOT" && cargo build --locked --release -p shutong-cli --bin st-cli -p shutong-mcp --bin st-mcp >/dev/null 2>&1); then
+  if [ ! -f "$TARGET_DIR/release/st-cli" ] || [ ! -f "$TARGET_DIR/release/st-mcp" ]; then
     echo "⛔ 薄客户端二进制不全（st-cli / st-mcp 缺失）——中止"; exit 1
   fi
-  LEAK_CLI=$(leak_count "$ROOT/desktop/target/release/st-cli" "$ROOT/desktop/target/release/st-mcp")
+  LEAK_CLI=$(leak_count "$TARGET_DIR/release/st-cli" "$TARGET_DIR/release/st-mcp")
   if [ "${LEAK_CLI:-0}" -ne 0 ]; then
     echo "⛔ 薄客户端泄漏扫描命中 ${LEAK_CLI} 处（密钥形态或用户名 ${USER:-}）——中止"; exit 1
   fi
   CLI_TMP=$(mktemp -d)
-  cp "$ROOT/desktop/target/release/st-cli" "$ROOT/desktop/target/release/st-mcp" "$CLI_TMP/" \
+  cp "$TARGET_DIR/release/st-cli" "$TARGET_DIR/release/st-mcp" "$CLI_TMP/" \
     && cp "$ROOT/scripts/cli-setup.sh" "$CLI_TMP/setup.sh" \
     && tar czf "$UPD_DIR/shutong-cli-macos-arm64.tar.gz" -C "$CLI_TMP" st-cli st-mcp setup.sh \
     && echo "已发布薄客户端包 → $UPD_DIR/shutong-cli-macos-arm64.tar.gz（/updater/ 通道）"

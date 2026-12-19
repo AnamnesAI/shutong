@@ -1,6 +1,6 @@
 # 书童 st-cli 完整手册（CLI-GUIDE）
 
-> **事实源**：本文命令清单与四段式详情（【用途】【参数】【语义定义】【注意】）整理自 `desktop/src/bin/cli/main.rs` 的 `COMMANDS` 注册表（35 条，六域分组），命令实时帮助以 `st-cli help <命令>` 输出为准。
+> **事实源**：本文命令清单与四段式详情（【用途】【参数】【语义定义】【注意】）整理自 `apps/cli/src/main.rs` 的 `COMMANDS` 注册表（35 条，六域分组），命令实时帮助以 `st-cli help <命令>` 输出为准。
 > **线上版**：接入快速指南见内核 `/skill.md` 页（单页精简版）。
 
 ## 目录
@@ -675,7 +675,7 @@ args 白名单：**仅 review_auto** 可加 `--backlog` 与 `--dry-run`，其余
 
 ## 与 MCP 工具面的对应关系
 
-st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多落在同一内核端点上。下表逐条对照（素材：`desktop/src/mcp_tools.rs` TOOLS 表与 `main.rs` dispatch 实参，未列出的 CLI 命令为 CLI 独有通道；身份作用域内工具面差异见「身份 key 权限与工具面隔离」节）：
+st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多落在同一内核端点上。下表逐条对照（素材：`crates/shutong-client/src/mcp_tools.rs` TOOLS 表与 `main.rs` dispatch 实参，未列出的 CLI 命令为 CLI 独有通道；身份作用域内工具面差异见「身份 key 权限与工具面隔离」节）：
 
 | st-cli 命令 | MCP 工具 | 内核端点 | 备注 |
 |---|---|---|---|

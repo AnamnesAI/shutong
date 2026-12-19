@@ -35,7 +35,16 @@
 set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-STCLI="$REPO/desktop/target/release/st-cli"
+CALL_PWD="$(pwd)"
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$REPO/target"
+fi
+STCLI="$TARGET_DIR/release/st-cli"
 MANIFEST="$REPO/docs/evals/frozen-manifest.json"
 REPORT_LOG="$REPO/docs/evals/rescan-report.log"
 OUT_DIR=/tmp/rescan
@@ -63,7 +72,7 @@ for a in "$@"; do
   [ "$a" = "--frozen" ] || usage
 done
 
-[ -x "$STCLI" ] || die "st-cli 不存在: ${STCLI}——先 cd desktop && cargo build --release"
+[ -x "$STCLI" ] || die "st-cli 不存在: ${STCLI}——先 cargo build --release -p shutong-cli --bin st-cli"
 
 # ── manifest 最后一条 + 快照 sha 校验（防污染后静默评测）────
 manifest_last() {

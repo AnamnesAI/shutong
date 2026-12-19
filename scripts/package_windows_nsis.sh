@@ -31,10 +31,19 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DESKTOP="$REPO_ROOT/desktop"
-TAURI_DIR="$DESKTOP/src-tauri"
+CALL_PWD="$(pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$REPO_ROOT/target"
+fi
+export CARGO_TARGET_DIR="$TARGET_DIR"
+TAURI_DIR="$REPO_ROOT/desktop/src-tauri"
 TARGET_TRIPLE="x86_64-pc-windows-msvc"
-REL="$DESKTOP/target/$TARGET_TRIPLE/release"
+REL="$TARGET_DIR/$TARGET_TRIPLE/release"
 UPD_DIR="${ST_DATA_UPD:-$( [ -d "$HOME/.shutong" ] && echo "$HOME/.shutong/updater" || echo "$REPO_ROOT/data/updater" )}"
 DOMAIN_BASE="${ST_UPDATER_BASE:-https://shutong.example.com/updater}"
 BUILD_USER="${USER:?未取到 USER}"
@@ -96,6 +105,7 @@ fi
 # ---------------------------------------------------------------------------
 step "第 2 段·sidecar 就位 + 构建机用户名等长清除"
 SIDECAR="$TAURI_DIR/binaries/st-kernel-${TARGET_TRIPLE}.exe"
+mkdir -p "$TAURI_DIR/binaries"
 cp "$REL/st-kernel.exe" "$SIDECAR"
 ORIG="/Users/${BUILD_USER}/"
 REPL="/Users/$(printf 'x%.0s' $(seq 1 ${#BUILD_USER}))/"

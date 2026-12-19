@@ -1,19 +1,18 @@
 # Shutong Desktop & Core (`st-kernel` / `st-cli` / `st-mcp`)
 
-本目录包含书童的纯 Rust 核心服务、CLI/MCP 薄客户端、React Web UI（`desktop/ui`）以及 Tauri 桌面/移动端壳（`desktop/src-tauri`）。
+本目录保留 React Web UI（`desktop/ui`）以及 Tauri 桌面/移动端壳（`desktop/src-tauri`）。Rust 核心服务、CLI、MCP 与共享库已迁至仓库根目录的 Cargo Workspace（`Cargo.toml`、`apps/*`、`crates/*`）。
 
 ## 目录结构
 
 ```text
 desktop/
-├── src/             # st-kernel / st-cli / st-mcp 核心源码（SQLite + llama.cpp GGUF + 常驻 FlatIndex）
-├── ui/              # React + TypeScript + Vite Web UI（构建产物嵌入 st-kernel，服务于 /ui/）
-└── src-tauri/       # Tauri 2 桌面（macOS / Windows）与 Android 客户端工程
+├── ui/              # React + TypeScript + Vite Web UI（构建产物由 apps/kernel/build.rs 嵌入 st-kernel，服务于 /ui/）
+└── src-tauri/       # Tauri 2 桌面（macOS / Windows）与 Android 客户端工程（独立 Cargo.lock 与 [workspace]）
 ```
 
 ## 本地构建与开发
 
-1. **先构建前端资源**（`desktop/build.rs` 会将 `ui/dist/` 嵌入二进制）：
+1. **先构建前端资源**（`apps/kernel/build.rs` 会将 `desktop/ui/dist/` 嵌入 `st-kernel`；`st-cli` / `st-mcp` 无需前端产物即可独立构建）：
 
 ```bash
 cd desktop/ui
@@ -21,13 +20,11 @@ npm ci
 npm run build
 ```
 
-2. **构建与测试核心二进制**：
+2. **构建与测试核心二进制**（在仓库根目录执行）：
 
 ```bash
-cd desktop
-cargo build --release --bin st-kernel --bin st-cli --bin st-mcp
-cargo test --lib
-cargo test --bin st-cli
+cargo build --locked --release -p shutong-kernel --bin st-kernel -p shutong-cli --bin st-cli -p shutong-mcp --bin st-mcp
+cargo test --locked --workspace --no-fail-fast
 ```
 
 3. **桌面壳与测试**：
@@ -56,7 +53,7 @@ TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo test --lib
 
 - 运行时设置 `ST_UPDATE_ENDPOINT=https://your-domain.example.com/updater/latest.json`（`ST_NO_UPDATE=1` 显式关闭）。
 - 自建发布签名流程：
-  1. 同步版本号：`desktop/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/src/api_remote.rs`
+  1. 同步版本号：根 `Cargo.toml`（`[workspace.package]`）与 `desktop/src-tauri/tauri.conf.json`（`server_version` 与 `serverInfo.version` 自动继承 `version.workspace`）
   2. 带签名构建：设置 `TAURI_SIGNING_PRIVATE_KEY` 后执行 `cargo-tauri build`
   3. 上传 `latest.json` 与安装包至自建 HTTPS 静态通道（配置 `ST_UPDATER_BASE` 后运行 `scripts/publish_updater.sh`）
 - 客户端内置 minisign 验签，更新清单本身无需隐私鉴权 token。

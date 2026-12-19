@@ -1,0 +1,24 @@
+[package]
+name = "shutong-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autobins = false
+
+[[bin]]
+name = "st-cli"
+path = "src/main.rs"
+
+[dependencies]
+shutong-home = { workspace = true }
+shutong-client = { workspace = true }
+shutong-session = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }

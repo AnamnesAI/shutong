@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate docs/API-INVENTORY.md directly from desktop/src/lib.rs and mcp_tools.rs."""
+"""Generate docs/API-INVENTORY.md directly from apps/kernel/src/lib.rs and crates/shutong-client/src/mcp_tools.rs."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LIB_RS = ROOT / "desktop/src/lib.rs"
-AUTH_RS = ROOT / "desktop/src/auth.rs"
-MCP_TOOLS_RS = ROOT / "desktop/src/mcp_tools.rs"
+LIB_RS = ROOT / "apps/kernel/src/lib.rs"
+AUTH_RS = ROOT / "apps/kernel/src/auth.rs"
+MCP_TOOLS_RS = ROOT / "crates/shutong-client/src/mcp_tools.rs"
 UI_DIR = ROOT / "desktop/ui/src"
-CLI_DIR = ROOT / "desktop/src/bin/cli"
+CLI_DIR = ROOT / "apps/cli/src"
 OUT_MD = ROOT / "docs/API-INVENTORY.md"
 
 CONST_PATHS = {
@@ -335,7 +335,7 @@ def main() -> None:
     lines = [
         "# HTTP API 接口清单",
         "",
-        "> 本文档由 `scripts/gen_api_inventory.py` 自动从 `desktop/src/lib.rs` 路由表与 `desktop/src/mcp_tools.rs` 提取生成。",
+        "> 本文档由 `scripts/gen_api_inventory.py` 自动从 `apps/kernel/src/lib.rs` 路由表与 `crates/shutong-client/src/mcp_tools.rs` 提取生成。",
         "",
         f"- **`.route(...)` 注册数**：**{len(raw_routes)}**",
         f"- **方法 × 路径总行数**：**{total_rows}**（同一路径支持多个 HTTP 方法时分列）",

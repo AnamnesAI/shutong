@@ -6,9 +6,15 @@ Local-first long-term memory kernel (`st-kernel`), CLI (`st-cli`), MCP server (`
 
 | Path | Role |
 |---|---|
-| `desktop/src/` | Rust workspace for `st-kernel`, `st-cli`, `st-mcp`, HTTP routes (`lib.rs`), and MCP registry (`mcp_tools.rs`) |
-| `desktop/ui/` | React + TypeScript + Vite Web UI embedded into the kernel binary |
-| `desktop/src-tauri/` | Tauri v2 desktop & Android shell (`src/lib.rs`, `frontend/docs.html`, `frontend/skill.md`) |
+| `Cargo.toml` / `Cargo.lock` | Root Cargo Workspace (`resolver = "2"`, excludes `desktop/src-tauri`) |
+| `apps/kernel/` | `shutong-kernel`: `st-kernel`, `spike`, `llmprobe`, library `shutong_desktop_spike`, HTTP routes (`src/lib.rs`), UI embedding (`build.rs`) |
+| `apps/cli/` | `shutong-cli`: standalone `st-cli` binary |
+| `apps/mcp/` | `shutong-mcp`: lightweight stdio MCP server `st-mcp` (no SQLite/ML/UI build script) |
+| `crates/shutong-home/` | Pure-std `ST_HOME` isolation, path derivation & credential policy |
+| `crates/shutong-session/` | Shared session scanning & read-only SQLite/JSONL parsers (`rusqlite` bundled) |
+| `crates/shutong-client/` | Shared 53-tool MCP registry (`src/mcp_tools.rs`), HTTP dispatch & bridge client |
+| `desktop/ui/` | React + TypeScript + Vite Web UI embedded into `st-kernel` by `apps/kernel/build.rs` |
+| `desktop/src-tauri/` | Standalone Tauri v2 desktop & Android shell (independent `Cargo.lock` & `[workspace]`) |
 | `docs/` | Standalone VitePress site deployed to GitHub Pages (`.github/workflows/docs.yml`) |
 | `scripts/` | Audit (`oss_audit.sh`), inventory generator (`gen_api_inventory.py`), build, and sandbox scripts |
 
@@ -16,16 +22,16 @@ Local-first long-term memory kernel (`st-kernel`), CLI (`st-cli`), MCP server (`
 
 Read the matching reference before editing a subsystem:
 
-- **MCP tools or permission scopes** → `desktop/src/mcp_tools.rs` and [docs/MCP-RUST-DESIGN.md](docs/MCP-RUST-DESIGN.md)
-- **HTTP routes** → `desktop/src/lib.rs` and [docs/API-INVENTORY.md](docs/API-INVENTORY.md)
-- **CLI subcommands, hooks, or client config** → `desktop/src/bin/cli/main.rs` and [docs/CLI-GUIDE.md](docs/CLI-GUIDE.md)
+- **MCP tools or permission scopes** → `crates/shutong-client/src/mcp_tools.rs` and [docs/MCP-RUST-DESIGN.md](docs/MCP-RUST-DESIGN.md)
+- **HTTP routes** → `apps/kernel/src/lib.rs` and [docs/API-INVENTORY.md](docs/API-INVENTORY.md)
+- **CLI subcommands, hooks, or client config** → `apps/cli/src/main.rs` and [docs/CLI-GUIDE.md](docs/CLI-GUIDE.md)
 - **Remote proxy auth or security model** → [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md) and [SECURITY.md](SECURITY.md)
 - **Sync protocol, SQLite ownership, or schema** → [docs/SYNC-PROTOCOL.md](docs/SYNC-PROTOCOL.md), [docs/DATA-OWNERSHIP.md](docs/DATA-OWNERSHIP.md), and [docs/STORAGE-EVOLUTION.md](docs/STORAGE-EVOLUTION.md)
 
 ## Invariants
 
-- **MCP 3-tier lockstep**: Classify every tool defined in `desktop/src/mcp_tools.rs` in exactly one of `SPACE_SCOPED_TOOLS`, `SPACE_UNSUPPORTED_TOOLS`, or `SPACE_EXEMPT_TOOLS`, and keep `CORE_PROFILE_TOOLS` and `docs/MCP-RUST-DESIGN.md` / `docs/CLI-GUIDE.md` synchronized.
-- **Route inventory sync**: Whenever `.route(...)` registrations change in `desktop/src/lib.rs`, run `python3 scripts/gen_api_inventory.py` to regenerate `docs/API-INVENTORY.md`.
+- **MCP 3-tier lockstep**: Classify every tool defined in `crates/shutong-client/src/mcp_tools.rs` in exactly one of `SPACE_SCOPED_TOOLS`, `SPACE_UNSUPPORTED_TOOLS`, or `SPACE_EXEMPT_TOOLS`, and keep `CORE_PROFILE_TOOLS` and `docs/MCP-RUST-DESIGN.md` / `docs/CLI-GUIDE.md` synchronized.
+- **Route inventory sync**: Whenever `.route(...)` registrations change in `apps/kernel/src/lib.rs`, run `python3 scripts/gen_api_inventory.py` to regenerate `docs/API-INVENTORY.md`.
 - **IPC isolation boundary**: Keep zero Tauri native IPC privileges exposed to remote Web UI (`/remote`) origins or the Android shell.
 - **Internationalization (i18n)**: Keep Web UI source files under `desktop/ui/src/` (except `desktop/ui/src/i18n/locales/zh-CN.ts`) free of unextracted CJK strings; add new user-facing copy to both `en.ts` and `zh-CN.ts` with matching keys and `{var}` placeholders (`npm test` enforces parity). Use English by default for new code comments, error messages, and logs.
 - **Documentation split**: Keep `desktop/src-tauri/frontend/docs.html` as a lightweight local portal; author full documentation under `docs/`. VitePress runs with `ignoreDeadLinks: false`, so wrap angle-bracket placeholders like `` `<command>` `` in backticks outside fenced code blocks.
@@ -43,8 +49,11 @@ bash scripts/oss_audit.sh
 # Web UI (if desktop/ui/ changed)
 cd desktop/ui && npx tsc -b && npm run build && npm run lint && npm test
 
-# Rust kernel & CLI (if desktop/src/ or embedded frontend/ changed)
-cd desktop && cargo check --bins && cargo test --lib && cargo test --bin st-cli
+# Rust workspace (requires desktop/ui/dist for shutong-kernel; CLI/MCP build without UI)
+cargo check --locked --workspace --all-targets && cargo test --locked --workspace --no-fail-fast
+
+# Lightweight client build check (no UI dist required)
+python3 -B scripts/check_lightweight_deps.py
 
 # Tauri shell (if desktop/src-tauri/ changed)
 cd desktop/src-tauri && TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo test --lib

@@ -26,9 +26,17 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DESKTOP="$REPO_ROOT/desktop"
+CALL_PWD="$(pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$REPO_ROOT/target"
+fi
 TARGET_TRIPLE="x86_64-pc-windows-msvc"
-REL="$DESKTOP/target/$TARGET_TRIPLE/release"
+REL="$TARGET_DIR/$TARGET_TRIPLE/release"
 DEPS="$REL/deps"
 UPD_DIR="${ST_DATA_UPD:-$( [ -d "$HOME/.shutong" ] && echo "$HOME/.shutong/updater" || echo "$REPO_ROOT/data/updater" )}"
 DATE="$(date +%F)"
@@ -70,8 +78,8 @@ TEST_MCP="$(pick_test_exe st_mcp)"
 # 新鲜度：任一源码/清单新于任一主产物或测试产物 → 过期
 STALE=0
 for f in "$REL/st-kernel.exe" "$REL/st-cli.exe" "$REL/st-mcp.exe" "$TEST_LIB" "$TEST_CLI" "$TEST_MCP"; do
-  NEWEST_SRC="$(find "$DESKTOP/src" -name '*.rs' -newer "$f" -print -quit 2>/dev/null || true)"
-  if [[ -n "$NEWEST_SRC" || "$DESKTOP/Cargo.toml" -nt "$f" ]]; then
+  NEWEST_SRC="$(find "$REPO_ROOT/apps" "$REPO_ROOT/crates" -name '*.rs' -newer "$f" -print -quit 2>/dev/null || true)"
+  if [[ -n "$NEWEST_SRC" || "$REPO_ROOT/Cargo.toml" -nt "$f" || "$REPO_ROOT/apps/kernel/Cargo.toml" -nt "$f" || "$REPO_ROOT/apps/cli/Cargo.toml" -nt "$f" || "$REPO_ROOT/apps/mcp/Cargo.toml" -nt "$f" ]]; then
     fail "产物过期：$(basename "$f") 有更新的源码（如 ${NEWEST_SRC}）"; STALE=1
   fi
 done
@@ -82,11 +90,11 @@ if [[ $STALE -ne 0 ]]; then
        CARGO_TARGET_<TRIPLE>_RUSTFLAGS，host 构建不受染）；CL_FLAGS 经 cargo-xwin 折进
        target 级 CFLAGS_<triple> 使 llama 的 cmake 侧也 /MT——直改 CFLAGS 会毒化 host 侧
        jieba→include-flate→zstd proc-macro 链（mac clang 不识 /MT）：
-       cd desktop
+       cd "$REPO_ROOT"
        env RUSTFLAGS="--remap-path-prefix=/Users/${USER}=/buildhome -C target-feature=+crt-static" \\
-           CL_FLAGS="/MT" cargo xwin build --target x86_64-pc-windows-msvc --release
+           CL_FLAGS="/MT" cargo xwin build --workspace --target x86_64-pc-windows-msvc --release
        env RUSTFLAGS="--remap-path-prefix=/Users/${USER}=/buildhome -C target-feature=+crt-static" \\
-           CL_FLAGS="/MT" cargo xwin build --target x86_64-pc-windows-msvc --release --tests
+           CL_FLAGS="/MT" cargo xwin build --workspace --target x86_64-pc-windows-msvc --release --tests
      注：由 /MD 切 /MT 须先清 llama 构建缓存（scripts/check_windows.sh --clean-llama）。
 TIP
   exit 1

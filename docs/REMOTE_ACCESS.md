@@ -45,8 +45,8 @@ HTTPS 入口可使用 ForwardAuth SSO 身份代理。代理认证后覆盖并注
 ## 验证与回滚
 
 ```bash
-cargo build --manifest-path desktop/Cargo.toml --bin st-kernel
-cargo test --manifest-path desktop/Cargo.toml --lib auth
+cargo build --locked -p shutong-kernel --bin st-kernel
+cargo test --locked -p shutong-kernel --lib auth
 st-cli doctor
 ```
 

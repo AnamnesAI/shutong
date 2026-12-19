@@ -6,7 +6,16 @@ umask 077
 set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-KREL="$REPO/desktop/target/release"
+CALL_PWD="$(pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) _ST_TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) _ST_TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  _ST_TARGET_DIR="$REPO/target"
+fi
+KREL="$_ST_TARGET_DIR/release"
 
 die() { echo "✗ $*" >&2; exit 1; }
 
@@ -40,7 +49,7 @@ cmd_start() {
   local SB="/tmp/st-sb-$tag"
   [ ! -e "$SB" ] || die "沙箱已存在: $SB —— 先执行 scripts/sandbox.sh stop $tag"
 
-  [ -x "$KREL/st-kernel" ] || die "内核二进制不存在: $KREL/st-kernel —— 先 cd desktop && cargo build --release"
+  [ -x "$KREL/st-kernel" ] || die "内核二进制不存在: $KREL/st-kernel —— 先 cargo build --release -p shutong-kernel --bin st-kernel"
 
   ST_DATA_HOME="${ST_HOME:-$HOME/.shutong}"
   if [ -z "${ST_HOME:-}" ] && [ ! -d "$ST_DATA_HOME" ]; then ST_DATA_HOME="$REPO/data"; fi
@@ -87,7 +96,7 @@ PY
   # ── 4. 启动（消融四件套 + 隔离域声明；log/pid/port 留痕供 stop 用）────────
   echo "$port" > "$SB/port"
   (
-    cd "$REPO/desktop"
+    cd "$REPO"
     unset ST_SHUTONG_TOKEN ST_MCP_BASE ST_CLI_BASE ST_TRUST_REMOTE_AUTH
     ST_KERNEL_BIND=127.0.0.1 ST_KERNEL_PORT="$port" ST_HOME="$SB/data" ST_KERNEL_DB="$SB/kernel.db" \
     ST_NO_AGENT_SCHEDULER=1 ST_NO_AUTOMATION_DISPATCHER=1 ST_NO_QUEUE_RUNNER=1 \
@@ -113,7 +122,7 @@ PY
 
   echo "✓ 沙箱就绪  BASE=http://127.0.0.1:$port"
   echo "  令牌文件: $SB/token（仅本机使用）"
-  echo "  st-cli:   ST_CLI_BASE=http://127.0.0.1:$port desktop/target/release/st-cli ..."
+  echo "  st-cli:   ST_CLI_BASE=http://127.0.0.1:$port $KREL/st-cli ..."
   echo "  清理:     scripts/sandbox.sh stop $tag"
 }
 

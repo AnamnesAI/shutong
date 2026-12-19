@@ -7,7 +7,7 @@
 **面向个人与团队的本地优先、自托管 AI 工作记忆工作台**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Built_with-Rust-orange.svg)](desktop/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Built_with-Rust-orange.svg)](Cargo.toml)
 [![Tauri 2](https://img.shields.io/badge/Shell-Tauri_2-24C8DB.svg)](desktop/src-tauri/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-53_Tools-6366F1.svg)](docs/MCP-RUST-DESIGN.md)
 [![Deployment](https://img.shields.io/badge/Deploy-Self--Hosted-22C55E.svg)](docker-compose.yml)
@@ -193,8 +193,16 @@ st-cli export                                   # 导出 Obsidian / OKF 开放�
 shutong/
 ├── README.md               # 英文主说明（默认）
 ├── README.zh-CN.md         # 简体中文说明
+├── Cargo.toml              # Rust 工作区根清单（apps/* + crates/*；排除 desktop/src-tauri）
+├── apps/
+│   ├── kernel/             # shutong-kernel（st-kernel、spike、llmprobe）
+│   ├── cli/                # shutong-cli（st-cli）
+│   └── mcp/                # shutong-mcp（st-mcp）
+├── crates/
+│   ├── shutong-home/       # 纯 std 的 ST_HOME 隔离与凭证策略库
+│   ├── shutong-session/    # 共享会话扫描与 SQLite/JSONL 解析库
+│   └── shutong-client/     # 共享 53 工具 MCP 注册表与 HTTP 桥接客户端
 ├── desktop/
-│   ├── src/                # Rust 核心后端（st-kernel / st-cli / st-mcp）
 │   ├── src-tauri/          # 桌面端与 Android Tauri 壳及本地引导页
 │   └── ui/                 # React + Tailwind + Sigma.js Web 工作台（/ui/）
 ├── docs/                   # 架构文档、协议规范、CLI 手册与示例评测集
@@ -247,7 +255,7 @@ shutong/
 ```bash
 bash scripts/oss_audit.sh
 (cd desktop/ui && npx tsc -b && npm run build)
-(cd desktop && cargo test --lib && cargo test --bin st-cli)
+cargo test --workspace --no-fail-fast
 ```
 
 安全漏洞上报与自托管加固指南请见 [SECURITY.md](SECURITY.md)。仓库模块职责、依赖方向与新增页面/接口指引请见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。

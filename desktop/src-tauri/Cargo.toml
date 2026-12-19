@@ -8,7 +8,10 @@ repository = ""
 edition = "2021"
 rust-version = "1.77.2"
 
-# 防泄漏第二层：剥离符号表（同 desktop/Cargo.toml 注释）
+# 防泄漏第二层：剥离符号表（同根 Cargo.toml 注释）
+# 独立工作区边界：保持与根 Cargo Workspace 隔离（独立版本、锁文件与 release profile）
+[workspace]
+
 [profile.release]
 strip = true
 
@@ -29,6 +32,7 @@ tauri = { version = "2.11.3", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+semver = "1"
 tauri = { version = "2.11.3", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 tauri-plugin-updater = "2"

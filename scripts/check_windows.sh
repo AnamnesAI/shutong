@@ -33,9 +33,18 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DESKTOP="$REPO_ROOT/desktop"
+CALL_PWD="$(pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$REPO_ROOT/target"
+fi
+export CARGO_TARGET_DIR="$TARGET_DIR"
 TARGET_TRIPLE="x86_64-pc-windows-msvc"
-WIN_TARGET_DIR="$DESKTOP/target/$TARGET_TRIPLE"
+WIN_TARGET_DIR="$TARGET_DIR/$TARGET_TRIPLE"
 
 # cargo-xwin 缓存目录（ninja/lld-link/clang-cl/cmake 工具链所在；Linux 宿主为 ~/.cache）
 case "$(uname -s)" in
@@ -199,8 +208,8 @@ ok "环境自检五项通过"
 
 # ---------------------------------------------------------------------------
 step "第 2 段·cargo xwin check --all-targets（含测试目标）"
-cd "$DESKTOP" || { fail "desktop/ 目录不存在"; exit 1; }
-if cargo xwin check --target "$TARGET_TRIPLE" --all-targets; then
+cd "$REPO_ROOT" || { fail "仓库根目录不存在"; exit 1; }
+if cargo xwin check --workspace --target "$TARGET_TRIPLE" --all-targets; then
   ok "Windows check --all-targets 零错误"
 else
   fail "Windows check 失败（exit $?)"
@@ -216,7 +225,7 @@ if [[ $SKIP_BUILD -eq 1 ]]; then
 fi
 
 step "第 3 段·cargo xwin build --release（产出 .exe）"
-if cargo xwin build --target "$TARGET_TRIPLE" --release; then
+if cargo xwin build --workspace --target "$TARGET_TRIPLE" --release; then
   ok "Windows release build 成功"
 else
   fail "Windows release build 失败（exit $?）"

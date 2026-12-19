@@ -9,12 +9,22 @@ set -u
 set -o pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-STCLI="$ROOT/desktop/target/release/st-cli"
+CALL_PWD="$(pwd)"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "$CARGO_TARGET_DIR" in
+    /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+    *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+  esac
+else
+  TARGET_DIR="$ROOT/target"
+fi
+export CARGO_TARGET_DIR="$TARGET_DIR"
+STCLI="$TARGET_DIR/release/st-cli"
 APP="$ROOT/desktop/src-tauri/target/release/bundle/macos/Shutong.app"
 BIN_APP="$APP/Contents/MacOS/app"
 BIN_KR="$APP/Contents/MacOS/st-kernel"
-BIN_CLI="$ROOT/desktop/target/release/st-cli"   # 薄客户端包实际发布件（publish_updater 第三层同口径）
-BIN_MCP="$ROOT/desktop/target/release/st-mcp"
+BIN_CLI="$TARGET_DIR/release/st-cli"   # 薄客户端包实际发布件（publish_updater 第三层同口径）
+BIN_MCP="$TARGET_DIR/release/st-mcp"
 BASE="${ST_CLI_BASE:-http://127.0.0.1:8431}"   # eval 先注 base（缺省生产只读）
 
 TMP="$(mktemp -d /tmp/st-release.XXXXXXXX)" || exit 1
@@ -287,14 +297,14 @@ echo "仓库：$ROOT ｜ eval base：$BASE"
 # ══════════════════════ 第 1 步：测试门 ══════════════════════
 step_header 1
 echo "… cargo test（并行）：ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0"
-( cd "$ROOT/desktop" && ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test ) 2>&1 | tee "$LOG_TEST1"
+( cd "$ROOT" && ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test --workspace ) 2>&1 | tee "$LOG_TEST1"
 rc=$?
 [ "$rc" -eq 0 ] || fail 1 "cargo test（并行）退出码 ${rc}（日志 ${LOG_TEST1}）"
 P1=$(sum_test_field "$LOG_TEST1" passed); F1=$(sum_test_field "$LOG_TEST1" failed)
 [ "$F1" -eq 0 ] && [ "$P1" -gt 0 ] || fail 1 "并行跑 failed=${F1} passed=${P1}（须 0 failed，日志 ${LOG_TEST1}）"
 
 echo "… cargo test -- --test-threads=1（单线程）"
-( cd "$ROOT/desktop" && ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test -- --test-threads=1 ) 2>&1 | tee "$LOG_TEST2"
+( cd "$ROOT" && ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test --workspace -- --test-threads=1 ) 2>&1 | tee "$LOG_TEST2"
 rc=$?
 [ "$rc" -eq 0 ] || fail 1 "cargo test（单线程）退出码 ${rc}（日志 ${LOG_TEST2}）"
 P2=$(sum_test_field "$LOG_TEST2" passed); F2=$(sum_test_field "$LOG_TEST2" failed)
@@ -311,7 +321,7 @@ fi
 # 残缺趋势行；同时用于泄漏检查——清单纳入 st-cli / st-mcp 后，重建必须先于扫描。
 # 重建产物覆盖全部后续 $STCLI 使用点（第 3 strict / 第 4 lenient / 第 5 冻结门）。
 echo "… cargo build --release --bin st-cli --bin st-mcp（新鲜度保障：强制重建，增量约秒级）"
-if ! ( cd "$ROOT/desktop" && cargo build --release --bin st-cli --bin st-mcp ) >"$LOG_REBUILD" 2>&1; then
+if ! ( cd "$ROOT" && cargo build --locked --release -p shutong-cli --bin st-cli -p shutong-mcp --bin st-mcp ) >"$LOG_REBUILD" 2>&1; then
   echo "── cargo build 失败日志尾部（${LOG_REBUILD}）──" >&2
   tail -30 "$LOG_REBUILD" >&2
   fail 2 "薄客户端二进制重建失败（编译错误=代码不可发版）——完整日志 ${LOG_REBUILD}"
@@ -437,7 +447,7 @@ if [ "${SKIP_GUIDE_GATE:-0}" = "1" ]; then
 elif [ -z "$CHANGED" ]; then
   echo "变更集为空（未提交 diff 与上一笔提交均无文件）——引导门无对象，空过"
   echo "✅ 第 7 步过：引导同步门（变更集为空）"
-elif ! printf '%s\n' "$CHANGED" | grep -xE 'desktop/src/mcp_tools\.rs|desktop/src/bin/cli/setup\.rs' >/dev/null; then
+elif ! printf '%s\n' "$CHANGED" | grep -xE 'crates/shutong-client/src/mcp_tools\.rs|apps/cli/src/setup\.rs' >/dev/null; then
   echo "变更集 $(printf '%s\n' "$CHANGED" | wc -l | tr -d ' ') 个文件，不含 mcp_tools.rs / setup.rs——引导门不触发"
   echo "✅ 第 7 步过：引导同步门（未触发，空过）"
 else
@@ -448,7 +458,7 @@ else
   fi
   # b) 强一致性：skill.md 工具名覆盖 ≥ TOOLS 数 × 0.9（×10 整数比较防浮点；
   # 允许文档措辞差异但基本全覆盖，缺失清单打印辅助修）
-  MCP_TOOLS_RS="$ROOT/desktop/src/mcp_tools.rs"
+  MCP_TOOLS_RS="$ROOT/crates/shutong-client/src/mcp_tools.rs"
   SKILL_MD="$ROOT/desktop/src-tauri/frontend/skill.md"
   [ -f "$MCP_TOOLS_RS" ] || fail 7 "缺 ${MCP_TOOLS_RS}——无法提取 TOOLS 表"
   [ -f "$SKILL_MD" ]     || fail 7 "缺 ${SKILL_MD}——无法比对工具覆盖"

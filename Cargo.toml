@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/kernel",
+    "apps/cli",
+    "apps/mcp",
+    "crates/shutong-home",
+    "crates/shutong-client",
+    "crates/shutong-session",
+]
+default-members = ["apps/kernel", "apps/cli", "apps/mcp"]
+exclude = ["desktop/src-tauri"]
+
+[workspace.package]
+version = "0.6.237"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+shutong-home = { path = "crates/shutong-home" }
+shutong-client = { path = "crates/shutong-client" }
+shutong-session = { path = "crates/shutong-session" }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+chrono = "0.4"
+getrandom = "0.3"
+
+[profile.dev]
+debug = false
+
+[profile.release]
+opt-level = 2
+strip = true

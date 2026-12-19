@@ -1,0 +1,11 @@
+[package]
+name = "shutong-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

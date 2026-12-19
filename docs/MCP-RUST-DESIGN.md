@@ -1,6 +1,6 @@
 # Rust MCP 协议与 53 工具规格
 
-> `st-kernel` 内置的 Streamable HTTP MCP 服务端（`/mcp`）与独立的 stdio 桥接客户端 `st-mcp` 共享同一份工具定义源文件（`desktop/src/mcp_tools.rs`）。
+> `st-kernel` 内置的 Streamable HTTP MCP 服务端（`/mcp`）与独立的 stdio 桥接客户端 `st-mcp` 共享同一份工具定义源文件（`crates/shutong-client/src/mcp_tools.rs`）。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ## 4. Schema 结构防漂移锚点
 
-`desktop/src/mcp_tools.rs` 内的单测 `u2_schema_structure_hash_anchor` 对去除了 `description` 文本后的 53 个工具 JSON Schema（`required`、参数名、枚举值、类型、`example`）计算确定性哈希，用于防止无意破坏工具调用契约：
+`crates/shutong-client/src/mcp_tools.rs` 内的单测 `u2_schema_structure_hash_anchor` 对去除了 `description` 文本后的 53 个工具 JSON Schema（`required`、参数名、枚举值、类型、`example`）计算确定性哈希，用于防止无意破坏工具调用契约：
 
 - 当前 `u2::STRUCT_HASH`：**`0x2e3768e3de9744f0`**
 - 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,400、`fs_find` ≤ 800、`remember` ≤ 800、`search_sessions` ≤ 900），53 个工具总计不超过预设预算上限。

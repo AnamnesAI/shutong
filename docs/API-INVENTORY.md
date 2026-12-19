@@ -1,6 +1,6 @@
 # HTTP API 接口清单
 
-> 本文档由 `scripts/gen_api_inventory.py` 自动从 `desktop/src/lib.rs` 路由表与 `desktop/src/mcp_tools.rs` 提取生成。
+> 本文档由 `scripts/gen_api_inventory.py` 自动从 `apps/kernel/src/lib.rs` 路由表与 `crates/shutong-client/src/mcp_tools.rs` 提取生成。
 
 - **`.route(...)` 注册数**：**289**
 - **方法 × 路径总行数**：**305**（同一路径支持多个 HTTP 方法时分列）

@@ -54,7 +54,7 @@ blackbox_env_init() {
   echo "blackbox_env: 端口=${port} 基址=${BLACKBOX_BASE}（ST_VAULT=0 ST_AUTH_MIRROR=0 已导出）"
 }
 
-# 起测试内核：默认找 desktop/target/{release,debug}/st-kernel；记 PID 到
+# 起测试内核：默认找 ${CARGO_TARGET_DIR:-<repo>/target}/{release,debug}/st-kernel；记 PID 到
 # BLACKBOX_PID_FILE；等 /api/auth/status 就绪（最多 20s）。
 # 停止只按 PID kill（blackbox_env_cleanup / blackbox_kernel_stop）——红线：
 # 禁止 pkill -f（避免影响其他实例）。
@@ -62,9 +62,14 @@ blackbox_kernel_start() {
   [ -n "${BLACKBOX_DIR:-}" ] || { echo "blackbox_env: 先 blackbox_env_init" >&2; return 1; }
   local bin="${1:-}"
   if [ -z "$bin" ]; then
+    local target_dir="${CARGO_TARGET_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/target}"
+    case "$target_dir" in
+      /*) ;;
+      *) target_dir="$(pwd)/$target_dir" ;;
+    esac
     for cand in \
-      "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/desktop/target/release/st-kernel" \
-      "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/desktop/target/debug/st-kernel"; do
+      "$target_dir/release/st-kernel" \
+      "$target_dir/debug/st-kernel"; do
       if [ -x "$cand" ]; then bin="$cand"; break; fi
     done
   fi

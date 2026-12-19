@@ -27,7 +27,7 @@ features:
     details: 支持 Streamable HTTP (/mcp) 与 stdio (st-mcp)，内置 SCOPED (27) / UNSUPPORTED (21) / EXEMPT (5) 三层空间权限隔离。
     link: /MCP-RUST-DESIGN
   - title: 289 条 HTTP 路由清单
-    details: 与 desktop/src/lib.rs 源码同源生成的最新 HTTP API 全景参考，按核心、认证与 V2 分域组织。
+    details: 与 apps/kernel/src/lib.rs 源码同源生成的最新 HTTP API 全景参考，按核心、认证与 V2 分域组织。
     link: /API-INVENTORY
   - title: 远程接入与多端同步
     details: 涵盖反向代理、一次性配对码兑换、角色钉住、Outbox/Inbox 增量事件与分块 Blob 同步协议。

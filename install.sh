@@ -2,7 +2,9 @@
 # Shutong team one-command installer (pure Rust, zero Python)
 # Usage: git clone <repo> && cd shutong && bash install.sh [--skip-build]
 set -euo pipefail
+CALL_PWD="$(pwd)"
 cd "$(dirname "$0")"
+ROOT="$(pwd)"
 
 _st_lang="${SHUTONG_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}"
 case "$_st_lang" in
@@ -30,28 +32,75 @@ echo "✅ $(cargo --version)"
 
 # 2. Build binaries (kernel / CLI / MCP)
 if [ "${1:-}" != "--skip-build" ]; then
-    msg "🔨 cargo build --release (st-kernel / st-cli / st-mcp)..." \
-        "🔨 cargo build --release（st-kernel / st-cli / st-mcp）..."
-    (cd desktop && cargo build --release --bin st-kernel --bin st-cli --bin st-mcp)
+    msg "🔨 cargo build --locked --release (st-kernel / st-cli / st-mcp)..." \
+        "🔨 cargo build --locked --release（st-kernel / st-cli / st-mcp）..."
+    (cd "$ROOT" && cargo build --locked --release -p shutong-kernel --bin st-kernel -p shutong-cli --bin st-cli -p shutong-mcp --bin st-mcp)
 else
     msg "⏭️  Skipping build (--skip-build)" \
         "⏭️  跳过构建（--skip-build）"
 fi
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    case "$CARGO_TARGET_DIR" in
+        /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+        *) TARGET_DIR="$CALL_PWD/$CARGO_TARGET_DIR" ;;
+    esac
+else
+    TARGET_DIR="$ROOT/target"
+fi
 for b in st-kernel st-cli st-mcp; do
-    if [ ! -f "desktop/target/release/$b" ]; then
+    if [ ! -f "$TARGET_DIR/release/$b" ]; then
         msg "❌ Missing binary: $b" "❌ 缺 $b 二进制"
         exit 1
     fi
 done
 msg "✅ Binaries ready" "✅ 三件套就绪"
 
-# 3. Deploy to App bin dir (shared stable path for launchd & connectors)
+# 3. Deploy to App bin dir (staged .new + codesign + atomic mv + rollback on failure)
 BIN="$HOME/Library/Application Support/com.shutong.desktop/bin"
 mkdir -p "$BIN"
+VER="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 for b in st-kernel st-cli st-mcp; do
-    cp "desktop/target/release/$b" "$BIN/$b"
-    codesign --force --sign - "$BIN/$b" >/dev/null 2>&1 || true
+    cp "$TARGET_DIR/release/$b" "$BIN/$b.new"
+    chmod +x "$BIN/$b.new"
+    xattr -c "$BIN/$b.new" 2>/dev/null || true
+    codesign --force --sign - "$BIN/$b.new" >/dev/null 2>&1 || true
 done
+BACKED_UP=""
+SWAPPED=""
+rollback_install() {
+    for s in $SWAPPED; do rm -f "$BIN/$s" 2>/dev/null || true; done
+    for s in $BACKED_UP; do mv -f "$BIN/$s.bak" "$BIN/$s" 2>/dev/null || true; done
+    for b in st-kernel st-cli st-mcp; do rm -f "$BIN/$b.new" 2>/dev/null || true; done
+}
+for b in st-kernel st-cli st-mcp; do
+    if [ -f "$BIN/$b" ]; then
+        mv -f "$BIN/$b" "$BIN/$b.bak" || { rollback_install; exit 1; }
+        BACKED_UP="$BACKED_UP $b"
+    fi
+    mv -f "$BIN/$b.new" "$BIN/$b" || { rollback_install; exit 1; }
+    SWAPPED="$SWAPPED $b"
+done
+for b in $BACKED_UP; do rm -f "$BIN/$b.bak" 2>/dev/null || true; done
+if command -v python3 >/dev/null 2>&1 && [ -n "$VER" ]; then
+    python3 - "$BIN" "$VER" <<'PY' || true
+import hashlib, json, os, sys
+d, ver = sys.argv[1], sys.argv[2]
+bins = {}
+for name in ("st-kernel", "st-cli", "st-mcp"):
+    p = os.path.join(d, name)
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    bins[name] = {"size": os.path.getsize(p), "sha256": h.hexdigest()}
+tmp = os.path.join(d, ".bundle-manifest.json.new")
+dst = os.path.join(d, ".bundle-manifest.json")
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"version": ver, "bins": bins}, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.replace(tmp, dst)
+PY
+fi
 msg "✅ Deployed → $BIN" "✅ 已部署 → $BIN"
 
 # 4. launchd kernel service (127.0.0.1:8431: UI / search / MCP / queue)

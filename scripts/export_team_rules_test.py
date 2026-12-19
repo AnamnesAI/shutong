@@ -23,7 +23,7 @@ import export_team_rules as etr  # noqa: E402
 
 FAKE_TOKEN = "fake-token-for-test-DO-NOT-LEAK-0123456789"
 
-# 形状对齐 desktop/src/api_rules.rs:rules_api 的 rules 数组行
+# 形状对齐 apps/kernel/src/api_rules.rs:rules_api 的 rules 数组行
 RULES_RESPONSE = {
     "rules": [
         {"id": "r3", "scope": "space", "space_id": "demo", "kind": "manual", "title": "空间规则-后",

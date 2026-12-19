@@ -11,7 +11,7 @@
 
 数据来源：GET {kernel}/api/v2/rules?space={space}
     响应 {"rules": [{id,scope,space_id,kind,title,content,status,confidence,evidence,
-                     updated_at,outcomes}], "stack": [...]}（见 desktop/src/api_rules.rs
+                     updated_at,outcomes}], "stack": [...]}（见 apps/kernel/src/api_rules.rs
     的 rules_api）。只取 status='active' 的规则，按 scope, updated_at 排序。
 
 令牌：从 ~/.shutong/cli_token 读（环境变量 SHUTONG_TOKEN_FILE 可指向别的令牌文件，供测试用），

@@ -7,7 +7,7 @@
 **Local-First, Self-Hosted AI Working-Memory Workbench for Individuals & Teams**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Built_with-Rust-orange.svg)](desktop/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Built_with-Rust-orange.svg)](Cargo.toml)
 [![Tauri 2](https://img.shields.io/badge/Shell-Tauri_2-24C8DB.svg)](desktop/src-tauri/Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-53_Tools-6366F1.svg)](docs/MCP-RUST-DESIGN.md)
 [![Deployment](https://img.shields.io/badge/Deploy-Self--Hosted-22C55E.svg)](docker-compose.yml)
@@ -194,8 +194,16 @@ Full command reference: [docs/CLI-GUIDE.md](docs/CLI-GUIDE.md).
 shutong/
 ├── README.md               # English README (default)
 ├── README.zh-CN.md         # Simplified Chinese README
+├── Cargo.toml              # Rust workspace root (apps/* + crates/*; excludes desktop/src-tauri)
+├── apps/
+│   ├── kernel/             # shutong-kernel (st-kernel, spike, llmprobe)
+│   ├── cli/                # shutong-cli (st-cli)
+│   └── mcp/                # shutong-mcp (st-mcp)
+├── crates/
+│   ├── shutong-home/       # Pure-std ST_HOME isolation & credential policy
+│   ├── shutong-session/    # Shared session scanner & SQLite/JSONL parsers
+│   └── shutong-client/     # Shared 53-tool MCP registry & HTTP bridge client
 ├── desktop/
-│   ├── src/                # Rust backend (st-kernel / st-cli / st-mcp)
 │   ├── src-tauri/          # Desktop & Android Tauri shell and mobile onboarding
 │   └── ui/                 # React + Tailwind + Sigma.js Web workbench (/ui/)
 ├── docs/                   # Architecture, protocol specs, CLI manual, and sample evals
@@ -248,7 +256,7 @@ Before submitting a pull request, run the built-in compliance audit, UI build, a
 ```bash
 bash scripts/oss_audit.sh
 (cd desktop/ui && npx tsc -b && npm run build)
-(cd desktop && cargo test --lib && cargo test --bin st-cli)
+cargo test --workspace --no-fail-fast
 ```
 
 For vulnerability reporting and self-hosting hardening advice, see [SECURITY.md](SECURITY.md). For repository layout, dependency rules, and contributor workflows, see [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
