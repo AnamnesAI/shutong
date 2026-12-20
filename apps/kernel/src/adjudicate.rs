@@ -1138,7 +1138,10 @@ mod r16_5_flag_reopen_tests {
         assert_eq!(r1["stale"], serde_json::json!(1));
         let fid = evt_id("stale", "cry_1");
         // 模拟 archive_crystal 关闭后再恢复结晶（archived=0），且成员仍过时
-        c.execute("UPDATE flags SET status='resolved', reason=reason||'（裁决：archive_crystal @ 2026-12-06）', deferred_until='2026-12-20' WHERE id=?", [&fid]).unwrap();
+        let deferred_future = (chrono::Utc::now() + chrono::Duration::days(14))
+            .format("%Y-%m-%d")
+            .to_string();
+        c.execute("UPDATE flags SET status='resolved', reason=reason||'（裁决：archive_crystal @ 2026-12-06）', deferred_until=? WHERE id=?", [&deferred_future, &fid]).unwrap();
         let r2 = review_detect_core(&c).unwrap();
         assert_eq!(r2["stale"], serde_json::json!(1), "已归档关闭后复原若仍过时须重开: {r2}");
         let (st, def): (String, String) = c.query_row(
@@ -1169,7 +1172,9 @@ mod r16_5_flag_reopen_tests {
         let fid = evt_id("contradiction", key);
 
         // 1) ignored 终态不重开
-        c.execute("INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at) VALUES(?,'contradiction','[\"ca\",\"cb\"]','手工忽略','ignored','2026-10-01T00:00:00Z','2026-12-30T00:00:00Z')", [&fid]).unwrap();
+        let future_exp = (chrono::Utc::now() + chrono::Duration::days(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        c.execute("INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at) VALUES(?,'contradiction','[\"ca\",\"cb\"]','手工忽略','ignored','2026-10-01T00:00:00Z',?)", [&fid, &future_exp]).unwrap();
         assert_eq!(review_detect_core(&c).unwrap()["contradiction"], serde_json::json!(0));
 
         // 2) keep_both 人工豁免不重开
@@ -1881,13 +1886,15 @@ mod duplicate_cluster_tests {
         } else {
             serde_json::json!([b, a])
         };
+        let future_exp = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
         c.execute(
             "INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at) \
-             VALUES(?,'duplicate',?,?, 'open', '2026-12-01T00:00:00+00:00', '2026-12-31T00:00:00+00:00')",
+             VALUES(?,'duplicate',?,?, 'open', '2026-12-01T00:00:00+00:00', ?)",
             rusqlite::params![
                 fid,
                 pair.to_string(),
-                format!("疑似重复（相似度 {sim:.2}）——请人工确认后合并/替代")
+                format!("疑似重复（相似度 {sim:.2}）——请人工确认后合并/替代"),
+                future_exp
             ],
         )
         .unwrap();
