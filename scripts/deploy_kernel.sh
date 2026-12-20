@@ -27,6 +27,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 CALL_PWD="$(pwd)"
+KERNEL_PORT="${ST_KERNEL_PORT:-8431}"
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
   case "$CARGO_TARGET_DIR" in
     /*) _TARGET_DIR="$CARGO_TARGET_DIR" ;;
@@ -127,7 +128,7 @@ detect_current_version() {
   if [ -n "${ST_DEPLOY_CUR_RUNTIME:-}" ]; then
     cur_rt="$ST_DEPLOY_CUR_RUNTIME"
   elif [ -z "${ST_DEPLOY_HEALTH:-}" ]; then
-    cur_rt=$(curl -s -m 2 http://127.0.0.1:8431/api/runtime || true)
+    cur_rt=$(curl -s -m 2 "http://127.0.0.1:${KERNEL_PORT}/api/runtime" || true)
   fi
   if [ -n "$cur_rt" ]; then
     parsed=$(python3 - "$cur_rt" <<'PY' 2>/dev/null || true
@@ -369,14 +370,14 @@ health() {
   fi
 
   for i in $(seq 1 45); do
-    if [ -n "$fixed_health" ]; then out="$fixed_health"; else out=$(curl -s -m 2 http://127.0.0.1:8431/api/auth/status || true); fi
+    if [ -n "$fixed_health" ]; then out="$fixed_health"; else out=$(curl -s -m 2 "http://127.0.0.1:${KERNEL_PORT}/api/auth/status" || true); fi
     if [ "$out" = '{"initialized":true}' ]; then
       if [ -n "$fixed_rt" ]; then
         rt="$fixed_rt"
       elif [ "$single_shot" -eq 1 ]; then
         rt=""
       else
-        rt=$(curl -s -m 2 http://127.0.0.1:8431/api/runtime || true)
+        rt=$(curl -s -m 2 "http://127.0.0.1:${KERNEL_PORT}/api/runtime" || true)
       fi
       ok_rt=$(python3 - "$rt" "$mode" "$expect_ver" "$expect_bid" "$forbid_bid" <<'PY' 2>/dev/null || echo "bad_json"
 import json, re, sys
