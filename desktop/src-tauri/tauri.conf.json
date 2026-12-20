@@ -54,5 +54,11 @@
       "../../scripts/backup_shutong.py": "scripts/backup_shutong.py"
     },
     "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
   }
 }

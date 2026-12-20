@@ -48,6 +48,15 @@ fn tr<'a>(en: &'a str, zh: &'a str) -> &'a str {
 }
 
 #[cfg(desktop)]
+fn resolve_updater_pubkey(env_pubkey: Option<&str>, config_pubkey: Option<&str>) -> Option<String> {
+  env_pubkey
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or_else(|| config_pubkey.map(str::trim).filter(|s| !s.is_empty()))
+    .map(str::to_string)
+}
+
+#[cfg(desktop)]
 fn updater_for(handle: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
   let endpoint = std::env::var("ST_UPDATE_ENDPOINT").ok()
     .map(|u| u.trim().to_string())
@@ -56,10 +65,28 @@ fn updater_for(handle: &tauri::AppHandle) -> Result<tauri_plugin_updater::Update
       "This open-source build does not preset an update feed; set ST_UPDATE_ENDPOINT to your latest.json to enable auto-updates",
       "当前开源构建未预设更新源；如需启用自动更新，请设置 ST_UPDATE_ENDPOINT 指向自建 latest.json",
     ).to_string())?;
+  let env_pubkey = std::env::var("ST_UPDATE_PUBKEY").ok();
+  let config_pubkey = handle
+    .config()
+    .plugins
+    .0
+    .get("updater")
+    .and_then(|v| v.get("pubkey"))
+    .and_then(|v| v.as_str());
+  let effective_pubkey = resolve_updater_pubkey(env_pubkey.as_deref(), config_pubkey)
+    .ok_or_else(|| tr(
+      "Updater public key is not configured; set ST_UPDATE_PUBKEY (or build with plugins.updater.pubkey) to verify self-hosted updates",
+      "未配置更新验签公钥；请设置 ST_UPDATE_PUBKEY（或在构建时配置 plugins.updater.pubkey）以校验自建更新源",
+    ).to_string())?;
   let builder = handle.updater_builder();
   // 本地/内网更新源直连，绕过系统代理；公网 HTTPS 更新源遵循系统代理。
   let builder = if endpoint.starts_with("http://192.168.") || endpoint.starts_with("http://127.0.0.1") {
     builder.no_proxy()
+  } else {
+    builder
+  };
+  let builder = if env_pubkey.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+    builder.pubkey(effective_pubkey)
   } else {
     builder
   };
@@ -1948,5 +1975,42 @@ mod mobile_config_tests {
         assert_eq!(mask_secret_hint(""), "");
         assert_eq!(mask_secret_hint("abcd"), "••••");
         assert_eq!(mask_secret_hint("st_secret_9876"), "••••9876");
+    }
+}
+
+#[cfg(all(desktop, test))]
+mod updater_config_tests {
+    use super::*;
+
+    #[test]
+    fn tauri_conf_updater_plugin_deserializes() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let updater_val = conf
+            .pointer("/plugins/updater")
+            .cloned()
+            .expect("plugins.updater must be present to prevent updater plugin startup panic");
+        let cfg: tauri_plugin_updater::Config =
+            serde_json::from_value(updater_val).expect("plugins.updater must deserialize cleanly");
+        assert!(cfg.endpoints.is_empty());
+        assert!(cfg.pubkey.is_empty());
+    }
+
+    #[test]
+    fn resolve_updater_pubkey_helper() {
+        assert_eq!(
+            resolve_updater_pubkey(Some("  env_key  "), Some("cfg_key")).as_deref(),
+            Some("env_key")
+        );
+        assert_eq!(
+            resolve_updater_pubkey(Some("   "), Some("  cfg_key  ")).as_deref(),
+            Some("cfg_key")
+        );
+        assert_eq!(
+            resolve_updater_pubkey(None, Some("cfg_key")).as_deref(),
+            Some("cfg_key")
+        );
+        assert_eq!(resolve_updater_pubkey(None, None), None);
+        assert_eq!(resolve_updater_pubkey(Some(""), Some("  ")), None);
     }
 }
