@@ -81,12 +81,14 @@ jobs:
           if cargo_ver != tauri_ver:
               sys.exit(f"Cargo.toml ({cargo_ver}) != tauri.conf.json ({tauri_ver})")
 
-          tauri_cargo = tomllib.loads(
-              Path("desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
-          )
-          tauri_cargo_ver = tauri_cargo["package"]["version"]
-          if cargo_ver != tauri_cargo_ver:
-              sys.exit(f"Cargo.toml ({cargo_ver}) != desktop/src-tauri/Cargo.toml ({tauri_cargo_ver})")
+          for manifest in (
+              "desktop/src-tauri/Cargo.toml",
+              "crates/shutong-home/Cargo.toml",
+              "crates/shutong-upgrade/Cargo.toml",
+          ):
+              pkg_ver = tomllib.loads(Path(manifest).read_text(encoding="utf-8"))["package"]["version"]
+              if cargo_ver != pkg_ver:
+                  sys.exit(f"Cargo.toml ({cargo_ver}) != {manifest} ({pkg_ver})")
 
           lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
           expected_pkgs = {
@@ -96,6 +98,7 @@ jobs:
               "shutong-kernel",
               "shutong-mcp",
               "shutong-session",
+              "shutong-upgrade",
           }
           found = {}
           for pkg in lock.get("package", []):
@@ -110,7 +113,31 @@ jobs:
           if mismatched:
               sys.exit(f"Cargo.lock version mismatch (expected {cargo_ver}): {mismatched}")
 
-          print(f"Version alignment OK: {cargo_ver} ({len(found)} workspace packages)")
+          tauri_lock = tomllib.loads(Path("desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8"))
+          expected_tauri_pkgs = {
+              "app",
+              "shutong-home",
+              "shutong-upgrade",
+          }
+          tauri_found = {}
+          for pkg in tauri_lock.get("package", []):
+              name = pkg.get("name")
+              if name in expected_tauri_pkgs:
+                  tauri_found[name] = pkg.get("version")
+
+          tauri_missing = sorted(expected_tauri_pkgs - set(tauri_found))
+          if tauri_missing:
+              sys.exit(f"Missing packages in desktop/src-tauri/Cargo.lock: {tauri_missing}")
+          tauri_mismatched = {k: v for k, v in sorted(tauri_found.items()) if v != cargo_ver}
+          if tauri_mismatched:
+              sys.exit(
+                  f"desktop/src-tauri/Cargo.lock version mismatch (expected {cargo_ver}): {tauri_mismatched}"
+              )
+
+          print(
+              f"Version alignment OK: {cargo_ver} "
+              f"({len(found)} workspace packages, {len(tauri_found)} tauri lock packages)"
+          )
           PY
 
   docs-build:
@@ -202,6 +229,7 @@ jobs:
             -p shutong-home \
             -p shutong-client \
             -p shutong-session \
+            -p shutong-upgrade \
             --all-targets
 
       - name: Build and smoke-test lightweight release binaries without UI dist
