@@ -10,10 +10,11 @@ pub mod state_machine;
 
 pub use lock::{acquire_lock, inspect_lock, is_pid_alive, LockStatus, UpgradeLockGuard, UpgradeLockInfo};
 pub use manifest::{
-    compare_semver, evaluate_channel_transition, sha256_bytes, sha256_file, AuditEntry,
-    BundleManifest, Channel, ChannelConfig, ChannelFeed, DataSnapshotMeta, EndpointMeta,
-    FeedArtifact, FileDigest, RestorePoint, RestorePointState, RestorePointSummary, SnapshotMode,
-    TargetMeta, TransitionDecision, TransitionKind,
+    compare_semver, evaluate_channel_transition, parse_github_releases_feed, sha256_bytes,
+    sha256_file, AuditEntry, BundleManifest, Channel, ChannelConfig, ChannelFeed,
+    DataSnapshotMeta, EndpointMeta, FeedArtifact, FileDigest, ParsedGitHubFeed, RestorePoint,
+    RestorePointState, RestorePointSummary, SnapshotMode, TargetMeta, TransitionDecision,
+    TransitionKind, DEFAULT_GITHUB_RELEASES_API_URL,
 };
 pub use snapshot::{
     check_disk_gate, copy_or_clone_file, create_restore_point, delete_restore_point,

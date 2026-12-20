@@ -5,10 +5,11 @@ use crate::{die, pretty, Args};
 use serde_json::{json, Value};
 use shutong_upgrade::{
     apply_exit_code, apply_upgrade, check_disk_gate, detect_cow_supported, disk_free_bytes,
-    evaluate_channel_transition, inspect_lock, list_restore_points, manual_rollback, preflight,
-    prune_restore_points, read_sqlite_user_version, ApplyOutcome, ApplyRequest, BundleManifest,
-    Channel, ChannelConfig, ChannelFeed, LockStatus, MacOsLaunchdController, RollbackMode,
-    RollbackRequest, ServiceController, UpgradePaths, BIN_NAMES, DEFAULT_RETENTION_KEEP,
+    evaluate_channel_transition, inspect_lock, list_restore_points, manual_rollback,
+    parse_github_releases_feed, preflight, prune_restore_points, read_sqlite_user_version,
+    ApplyOutcome, ApplyRequest, BundleManifest, Channel, ChannelConfig, ChannelFeed, LockStatus,
+    MacOsLaunchdController, RollbackMode, RollbackRequest, ServiceController, UpgradePaths,
+    BIN_NAMES, DEFAULT_GITHUB_RELEASES_API_URL, DEFAULT_RETENTION_KEEP,
 };
 use std::fs;
 use std::io::Read;
@@ -152,6 +153,31 @@ fn load_feed(feed_source: &str) -> Result<ChannelFeed, String> {
         .map_err(|e| format!("Failed to parse channel feed JSON: {e}"))
 }
 
+fn load_github_releases_feed(channel: Channel, current_schema: i32) -> Result<Option<shutong_upgrade::ParsedGitHubFeed>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let resp = client
+        .get(DEFAULT_GITHUB_RELEASES_API_URL)
+        .header("User-Agent", format!("shutong-cli/{}", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| format!("Failed to fetch GitHub Releases feed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases API returned HTTP {}", resp.status()));
+    }
+    let mut buf = Vec::new();
+    resp.take(MAX_FEED_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read GitHub Releases response: {e}"))?;
+    if buf.len() as u64 > MAX_FEED_BYTES {
+        return Err(format!("GitHub Releases response exceeds {} byte limit", MAX_FEED_BYTES));
+    }
+    parse_github_releases_feed(&buf, channel, current_schema)
+}
+
 fn probe_runtime_json(ctrl: &MacOsLaunchdController) -> Option<Value> {
     ctrl.probe_runtime()
         .and_then(|p| serde_json::to_value(p).ok())
@@ -226,22 +252,6 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                     Err(e) => die(&e),
                 }
             }
-            let feed_url = a.opt("feed").map(str::to_string).or_else(|| cfg.custom_feed_url.clone());
-            let Some(feed_src) = feed_url.filter(|s| !s.trim().is_empty()) else {
-                let payload = json!({
-                    "ok": true,
-                    "channel": cfg.channel,
-                    "configured": false,
-                    "message": "No update feed configured; pass --feed <url-or-file> or configure a custom feed URL."
-                });
-                if as_json {
-                    println!("{}", pretty(&payload));
-                } else {
-                    println!("{}", payload["message"].as_str().unwrap_or_default());
-                }
-                return;
-            };
-            let feed = load_feed(&feed_src).unwrap_or_else(|e| die(&e));
             let runtime = probe_runtime_json(&ctrl);
             let cur_ver = runtime
                 .as_ref()
@@ -257,6 +267,59 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                 .map(str::to_string)
                 .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
             let cur_schema = read_sqlite_user_version(&paths.kernel_db).unwrap_or(0);
+
+            let feed_url = a.opt("feed").map(str::to_string).or_else(|| cfg.custom_feed_url.clone());
+            let Some(feed_src) = feed_url.filter(|s| !s.trim().is_empty()) else {
+                let parsed = load_github_releases_feed(cfg.channel, cur_schema).unwrap_or_else(|e| die(&e));
+                let Some(parsed) = parsed else {
+                    let payload = json!({
+                        "ok": true,
+                        "configured": true,
+                        "source": "github_releases",
+                        "current_channel": cfg.channel,
+                        "current_version": cur_ver,
+                        "current_schema": cur_schema,
+                        "feed": Value::Null,
+                        "decision": Value::Null,
+                        "message": "No stable release published yet on GitHub Releases; switch to Beta channel to check pre-releases.",
+                    });
+                    if as_json {
+                        println!("{}", pretty(&payload));
+                    } else {
+                        println!("{}", payload["message"].as_str().unwrap_or_default());
+                    }
+                    return;
+                };
+                let decision = evaluate_channel_transition(
+                    cfg.channel,
+                    &cur_ver,
+                    cur_bid.as_deref(),
+                    cur_schema,
+                    &parsed.feed,
+                );
+                let payload = json!({
+                    "ok": true,
+                    "configured": true,
+                    "source": "github_releases",
+                    "release_url": parsed.release_url,
+                    "current_channel": cfg.channel,
+                    "current_version": cur_ver,
+                    "current_schema": cur_schema,
+                    "feed": parsed.feed,
+                    "decision": decision,
+                });
+                if as_json {
+                    println!("{}", pretty(&payload));
+                } else {
+                    println!("Source: github_releases | Channel: {} | Target: {} ({})", cfg.channel.as_str(), parsed.feed.version, parsed.feed.channel.as_str());
+                    println!("Decision: {:?} — {}", decision.kind, decision.reason);
+                    if let Some(url) = parsed.release_url.as_deref() {
+                        println!("Release: {url}");
+                    }
+                }
+                return;
+            };
+            let feed = load_feed(&feed_src).unwrap_or_else(|e| die(&e));
             let decision = evaluate_channel_transition(
                 cfg.channel,
                 &cur_ver,
@@ -267,6 +330,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             let payload = json!({
                 "ok": true,
                 "configured": true,
+                "source": "custom",
                 "current_channel": cfg.channel,
                 "current_version": cur_ver,
                 "current_schema": cur_schema,

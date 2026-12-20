@@ -7,6 +7,7 @@ commands.allow = [
   "upgrade_get_status",
   "upgrade_list_restore_points",
   "upgrade_check",
+  "upgrade_open_release_url",
   "upgrade_preflight",
   "backup_get_status",
   "backup_verify_latest",

@@ -7,14 +7,16 @@ import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
 import { CheckCircle2, AlertTriangle, XCircle, Copy, RefreshCw, ShieldCheck, Trash2, RotateCcw } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n, type MessageKey } from '../../i18n'
 import {
   checkChannelUpdates,
   fetchUpgradeStatus,
   formatBytes,
   hasDesktopUpgradeBridge,
+  listenBackupProgress,
   listenUpgradeProgress,
+  openReleaseUrl,
   removeRestorePoint,
   runBackupNow,
   runManualRollback,
@@ -24,6 +26,7 @@ import {
   shortBuildId,
   verifyLatestBackup,
   type ApplyOutcomePayload,
+  type BackupTaskSnapshot,
   type ChannelCheckResult,
   type PreflightReport,
   type RestorePointSummary,
@@ -61,6 +64,20 @@ const RESULT_LABEL_KEYS: Record<string, MessageKey> = {
   unknown: 'upgrade.resultUnknown',
 }
 
+const BACKUP_STAGE_KEYS: Record<string, MessageKey> = {
+  starting: 'upgrade.backupStageStarting',
+  daily: 'upgrade.backupStageDaily',
+  kernel: 'upgrade.backupStageKernel',
+  finishing: 'upgrade.backupStageFinishing',
+}
+
+function mergeBackupTask(prev: BackupTaskSnapshot | null, next: BackupTaskSnapshot): BackupTaskSnapshot {
+  if (!prev) return next
+  if (next.run_id < prev.run_id) return prev
+  if (next.run_id === prev.run_id && !prev.running && next.running) return prev
+  return next
+}
+
 export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const { t } = useI18n()
   const isDesktop = hasDesktopUpgradeBridge()
@@ -93,6 +110,10 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const [rollbackMode, setRollbackMode] = useState<'bin_only' | 'bin_and_data'>('bin_only')
   const [confirmRollback, setConfirmRollback] = useState(false)
 
+  const [backupTask, setBackupTask] = useState<BackupTaskSnapshot | null>(null)
+  const [backupNowUnix, setBackupNowUnix] = useState(() => Math.floor(Date.now() / 1000))
+  const backupTaskRef = useRef<BackupTaskSnapshot | null>(null)
+
   const formatOutcomeError = (out: ApplyOutcomePayload, fallback: string) => {
     if (out.outcome === 'preflight_blocked' && out.report) {
       const errs = out.report.checks.filter(c => c.severity === 'error').map(c => c.message)
@@ -113,6 +134,11 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         setChannel(data.channel_config.channel)
         setFeedUrl(data.channel_config.custom_feed_url || '')
       }
+      if (data.backup_task) {
+        const merged = mergeBackupTask(backupTaskRef.current, data.backup_task)
+        backupTaskRef.current = merged
+        setBackupTask(merged)
+      }
     } catch (e) {
       if (!opts?.preserveFeedback) {
         setError(e instanceof Error ? e.message : String(e))
@@ -121,6 +147,29 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
       setLoading(false)
     }
   }, [])
+
+  const applyBackupTaskUpdate = useCallback((
+    next: BackupTaskSnapshot,
+    opts?: { suppressFinishFeedback?: boolean },
+  ) => {
+    const prev = backupTaskRef.current
+    const merged = mergeBackupTask(prev, next)
+    if (merged === prev) return
+    const wasRunning = Boolean(prev?.running)
+    backupTaskRef.current = merged
+    setBackupTask(merged)
+    setBackupNowUnix(Math.floor(Date.now() / 1000))
+    if (!opts?.suppressFinishFeedback && wasRunning && !merged.running) {
+      if (merged.skipped) {
+        setNotice(t('upgrade.backupRunSkipped'))
+      } else if (merged.ok) {
+        setNotice(t('upgrade.backupRunOk'))
+      } else {
+        setError(merged.error || merged.latest_line || t('upgrade.backupRunFail'))
+      }
+      void reload({ preserveFeedback: true })
+    }
+  }, [reload, t])
 
   useEffect(() => {
     let cancelled = false
@@ -132,6 +181,11 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         if (data.channel_config) {
           setChannel(data.channel_config.channel)
           setFeedUrl(data.channel_config.custom_feed_url || '')
+        }
+        if (data.backup_task) {
+          const merged = mergeBackupTask(backupTaskRef.current, data.backup_task)
+          backupTaskRef.current = merged
+          setBackupTask(merged)
         }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e))
@@ -166,6 +220,46 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
       unlisten?.()
     }
   }, [isDesktop])
+
+  useEffect(() => {
+    if (!isDesktop) return
+    let cancelled = false
+    let unlisten: (() => void) | undefined
+    void listenBackupProgress(ev => {
+      if (cancelled) return
+      applyBackupTaskUpdate(ev)
+    }).then(fn => {
+      if (cancelled) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [isDesktop, applyBackupTaskUpdate])
+
+  useEffect(() => {
+    if (!isDesktop || !backupTask?.running) return
+    const tick = window.setInterval(() => {
+      setBackupNowUnix(Math.floor(Date.now() / 1000))
+    }, 1000)
+    const poll = window.setInterval(() => {
+      void fetchUpgradeStatus()
+        .then(data => {
+          if (data.backup_task) {
+            applyBackupTaskUpdate(data.backup_task)
+          }
+        })
+        .catch(() => {})
+    }, 3000)
+    return () => {
+      window.clearInterval(tick)
+      window.clearInterval(poll)
+    }
+  }, [isDesktop, backupTask?.running, applyBackupTaskUpdate])
 
   const handleCopyBuildId = async () => {
     const bid = status?.build_id || status?.manifest_sync.manifest_build_id
@@ -337,19 +431,18 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   }
 
   const handleBackupRun = async () => {
-    setBusy(true)
     setError('')
     setNotice('')
     try {
       const res = await runBackupNow('all')
-      if (res.skipped) setNotice(t('upgrade.backupRunSkipped'))
-      else if (res.ok) setNotice(t('upgrade.backupRunOk'))
-      else setError(res.stderr || res.stdout || t('upgrade.backupRunFail'))
-      await reload({ preserveFeedback: true })
+      if (res.task) {
+        applyBackupTaskUpdate(res.task, { suppressFinishFeedback: true })
+      }
+      if (res.already_running) {
+        setNotice(t('upgrade.backupAlreadyRunning'))
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
     }
   }
 
@@ -488,9 +581,28 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
         <div className="space-y-3 px-4 py-3">
           {checkResult && (
             <InlineAlert variant={checkResult.decision && !checkResult.decision.allowed ? 'error' : 'info'}>
-              {!checkResult.configured
-                ? t('upgrade.feedNotConfigured')
-                : checkResult.decision?.reason || checkResult.message || ''}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {!checkResult.configured
+                    ? t('upgrade.feedNotConfigured')
+                    : checkResult.source === 'github_releases' && !checkResult.feed
+                      ? t('upgrade.noStableRelease')
+                      : checkResult.decision?.reason || checkResult.message || ''}
+                </span>
+                {checkResult.release_url && checkResult.release_url.startsWith('https://') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void openReleaseUrl(checkResult.release_url!).catch(e => {
+                        setError(e instanceof Error ? e.message : String(e))
+                      })
+                    }}
+                    className="shrink-0 cursor-pointer font-medium underline underline-offset-2"
+                  >
+                    {t('upgrade.openReleasePage')}
+                  </button>
+                )}
+              </div>
             </InlineAlert>
           )}
           <div className="flex flex-wrap items-center gap-2">
@@ -671,10 +783,10 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               })}
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => void handleBackupRun()}>
+              <Button size="xs" variant="outline" disabled={!isDesktop || busy || Boolean(backupTask?.running)} onClick={() => void handleBackupRun()}>
                 {t('upgrade.backupNow')}
               </Button>
-              <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => void handleBackupVerify()}>
+              <Button size="xs" variant="outline" disabled={!isDesktop || busy || Boolean(backupTask?.running)} onClick={() => void handleBackupVerify()}>
                 <ShieldCheck className="size-3" />
                 <span>{t('upgrade.verifyLatest')}</span>
               </Button>
@@ -683,6 +795,32 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
               </Button>
             </div>
           </div>
+          {backupTask?.running && (
+            <div className="space-y-2 rounded-[6px] border border-border bg-card2/30 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink2">
+                <span>
+                  {t(BACKUP_STAGE_KEYS[backupTask.stage] || 'upgrade.backupStageStarting')}
+                  {' · '}
+                  <span className="text-subtle">{t('upgrade.backupRunningHint')}</span>
+                </span>
+                <span className="font-mono tabular-nums">
+                  {backupTask.percent}%
+                  {backupTask.started_at_unix
+                    ? ` · ${Math.max(0, backupNowUnix - backupTask.started_at_unix)}s`
+                    : ''}
+                </span>
+              </div>
+              <Progress value={backupTask.percent} />
+              {backupTask.latest_line && (
+                <div className="truncate font-mono text-[11px] text-subtle">
+                  {backupTask.latest_line}
+                </div>
+              )}
+            </div>
+          )}
+          {!backupTask?.running && backupTask?.stage === 'failed' && backupTask.error && (
+            <InlineAlert variant="error">{backupTask.error}</InlineAlert>
+          )}
         </div>
       </SectionBlock>
 

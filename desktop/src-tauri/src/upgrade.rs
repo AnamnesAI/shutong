@@ -5,13 +5,14 @@
 use serde_json::{json, Value};
 use shutong_upgrade::{
     apply_upgrade, check_disk_gate, delete_restore_point, detect_cow_supported, disk_free_bytes,
-    evaluate_channel_transition, inspect_lock, list_restore_points, manual_rollback, preflight,
-    probe_local_http_runtime, read_sqlite_user_version, ApplyOutcome, ApplyRequest,
-    BundleManifest, Channel, ChannelConfig, ChannelFeed, LockStatus, MacOsLaunchdController,
-    RollbackMode, RollbackRequest, RuntimeProbe, ServiceController, UpgradePaths, BIN_NAMES,
+    evaluate_channel_transition, inspect_lock, list_restore_points, manual_rollback,
+    parse_github_releases_feed, preflight, probe_local_http_runtime, read_sqlite_user_version,
+    ApplyOutcome, ApplyRequest, BundleManifest, Channel, ChannelConfig, ChannelFeed, LockStatus,
+    MacOsLaunchdController, RollbackMode, RollbackRequest, RuntimeProbe, ServiceController,
+    UpgradePaths, BIN_NAMES, DEFAULT_GITHUB_RELEASES_API_URL,
 };
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,110 @@ use tauri::{Emitter, Manager};
 
 const MAX_FEED_BYTES: u64 = 1024 * 1024;
 const BACKUP_SKIPPED_EXIT_CODE: i32 = 75;
+const MAX_BACKUP_STDERR_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BackupRunSnapshot {
+    pub run_id: u64,
+    pub running: bool,
+    pub kind: Option<String>,
+    pub started_at_unix: Option<i64>,
+    pub finished_at_unix: Option<i64>,
+    pub stage: String,
+    pub percent: u8,
+    pub latest_line: String,
+    pub ok: Option<bool>,
+    pub skipped: bool,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+impl Default for BackupRunSnapshot {
+    fn default() -> Self {
+        Self {
+            run_id: 0,
+            running: false,
+            kind: None,
+            started_at_unix: None,
+            finished_at_unix: None,
+            stage: "idle".to_string(),
+            percent: 0,
+            latest_line: String::new(),
+            ok: None,
+            skipped: false,
+            exit_code: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct BackupTaskState(pub Arc<Mutex<BackupRunSnapshot>>);
+
+impl BackupTaskState {
+    pub fn snapshot(&self) -> BackupRunSnapshot {
+        self.0
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn update_backup_snapshot_from_line(snap: &mut BackupRunSnapshot, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    snap.latest_line = trimmed.to_string();
+    if trimmed.contains("skipped_upgrade_lock") {
+        snap.stage = "skipped".to_string();
+        snap.skipped = true;
+    } else if trimmed.contains("kernel 归档做好") {
+        snap.stage = "finishing".to_string();
+        snap.percent = snap.percent.max(95);
+    } else if trimmed.contains("daily 归档做好") {
+        snap.stage = "kernel".to_string();
+        snap.percent = snap.percent.max(50);
+    } else if trimmed.contains("语料") {
+        snap.stage = "daily".to_string();
+        snap.percent = snap.percent.max(30);
+    } else if trimmed.contains("run 开始") {
+        snap.stage = "daily".to_string();
+        snap.percent = snap.percent.max(15);
+    }
+}
+
+fn is_backup_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains('⛔') || trimmed.contains("备份失败")
+}
+
+fn validate_release_page_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid release URL: {e}"))?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
+        return Err("Release URL must be an https://github.com URL.".to_string());
+    }
+    let path = parsed.path();
+    let allowed_prefix = path == "/AnamnesAI/shutong/releases"
+        || path.starts_with("/AnamnesAI/shutong/releases/");
+    if !allowed_prefix || path.split('/').any(|seg| seg == "..") {
+        return Err("Release URL must point to AnamnesAI/shutong releases.".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+fn append_capped_stderr(buf: &mut String, chunk: &str) {
+    buf.push_str(chunk);
+    if buf.len() > MAX_BACKUP_STDERR_BYTES {
+        let mut drop_at = buf.len() - MAX_BACKUP_STDERR_BYTES;
+        while drop_at < buf.len() && !buf.is_char_boundary(drop_at) {
+            drop_at += 1;
+        }
+        buf.drain(..drop_at);
+    }
+}
 
 fn file_size_or_zero(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
@@ -426,8 +531,12 @@ fn current_build_id(paths: &UpgradePaths, ctrl: &MacOsLaunchdController) -> Opti
 }
 
 #[tauri::command]
-pub async fn upgrade_get_status(handle: tauri::AppHandle) -> Result<Value, String> {
+pub async fn upgrade_get_status(
+    handle: tauri::AppHandle,
+    backup_state: tauri::State<'_, BackupTaskState>,
+) -> Result<Value, String> {
     let app_version = handle.config().version.clone().unwrap_or_default();
+    let backup_task = backup_state.snapshot();
     tauri::async_runtime::spawn_blocking(move || {
         let paths = UpgradePaths::from_env();
         let ctrl = MacOsLaunchdController::from_env();
@@ -510,6 +619,7 @@ pub async fn upgrade_get_status(handle: tauri::AppHandle) -> Result<Value, Strin
             "lock": lock,
             "restore_points": restore_points,
             "backup_summary": parse_backup_summary_from_dir(&paths.backups_dir),
+            "backup_task": backup_task,
         }))
     })
     .await
@@ -548,12 +658,68 @@ pub async fn upgrade_check(channel: Option<String>) -> Result<Value, String> {
         if let Some(ch) = channel {
             cfg.channel = Channel::parse(&ch)?;
         }
+        let runtime = ctrl.probe_runtime();
+        let cur_ver = runtime
+            .as_ref()
+            .and_then(|r| r.version.clone())
+            .or_else(|| BundleManifest::read(&paths.bin_dir).map(|m| m.version))
+            .unwrap_or_else(|| "0.0.0".to_string());
+        let cur_bid = runtime
+            .as_ref()
+            .and_then(|r| r.build_id.clone())
+            .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
+        let cur_schema = read_sqlite_user_version(&paths.kernel_db).unwrap_or(0);
+
         let Some(raw_feed_url) = cfg.custom_feed_url.filter(|s| !s.trim().is_empty()) else {
+            let resp = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(15))
+                .redirects(0)
+                .build()
+                .get(DEFAULT_GITHUB_RELEASES_API_URL)
+                .set("User-Agent", &format!("shutong-desktop/{}", env!("CARGO_PKG_VERSION")))
+                .set("Accept", "application/vnd.github+json")
+                .call()
+                .map_err(|e| format!("Failed to fetch GitHub Releases feed: {e}"))?;
+            let mut body = Vec::new();
+            resp.into_reader()
+                .take(MAX_FEED_BYTES + 1)
+                .read_to_end(&mut body)
+                .map_err(|e| format!("Failed to read GitHub Releases response: {e}"))?;
+            if body.len() as u64 > MAX_FEED_BYTES {
+                return Err(format!("GitHub Releases response exceeds {} byte limit", MAX_FEED_BYTES));
+            }
+            let Some(parsed) = parse_github_releases_feed(&body, cfg.channel, cur_schema)? else {
+                return Ok(json!({
+                    "ok": true,
+                    "configured": true,
+                    "source": "github_releases",
+                    "feed_url": DEFAULT_GITHUB_RELEASES_API_URL,
+                    "current_channel": cfg.channel,
+                    "current_version": cur_ver,
+                    "current_schema": cur_schema,
+                    "feed": Value::Null,
+                    "decision": Value::Null,
+                    "message": "No stable release published yet on GitHub Releases; switch to Beta channel to check pre-releases.",
+                }));
+            };
+            let decision = evaluate_channel_transition(
+                cfg.channel,
+                &cur_ver,
+                cur_bid.as_deref(),
+                cur_schema,
+                &parsed.feed,
+            );
             return Ok(json!({
                 "ok": true,
-                "configured": false,
-                "channel": cfg.channel,
-                "message": "No update feed configured for this open-source build.",
+                "configured": true,
+                "source": "github_releases",
+                "feed_url": DEFAULT_GITHUB_RELEASES_API_URL,
+                "release_url": parsed.release_url,
+                "current_channel": cfg.channel,
+                "current_version": cur_ver,
+                "current_schema": cur_schema,
+                "feed": parsed.feed,
+                "decision": decision,
             }));
         };
         let feed_url = validate_https_feed_url(&raw_feed_url)?;
@@ -574,17 +740,6 @@ pub async fn upgrade_check(channel: Option<String>) -> Result<Value, String> {
         }
         let feed: ChannelFeed = serde_json::from_slice(&body)
             .map_err(|e| format!("Failed to parse channel feed JSON: {e}"))?;
-        let runtime = ctrl.probe_runtime();
-        let cur_ver = runtime
-            .as_ref()
-            .and_then(|r| r.version.clone())
-            .or_else(|| BundleManifest::read(&paths.bin_dir).map(|m| m.version))
-            .unwrap_or_else(|| "0.0.0".to_string());
-        let cur_bid = runtime
-            .as_ref()
-            .and_then(|r| r.build_id.clone())
-            .or_else(|| BundleManifest::read(&paths.bin_dir).and_then(|m| m.build_id));
-        let cur_schema = read_sqlite_user_version(&paths.kernel_db).unwrap_or(0);
         let decision = evaluate_channel_transition(
             cfg.channel,
             &cur_ver,
@@ -595,6 +750,7 @@ pub async fn upgrade_check(channel: Option<String>) -> Result<Value, String> {
         Ok(json!({
             "ok": true,
             "configured": true,
+            "source": "custom",
             "current_channel": cfg.channel,
             "current_version": cur_ver,
             "current_schema": cur_schema,
@@ -703,50 +859,200 @@ pub async fn upgrade_delete_restore_point(id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn backup_get_status() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn upgrade_open_release_url(url: String) -> Result<(), String> {
+    let validated = validate_release_page_url(&url)?;
+    tauri_plugin_opener::open_url(&validated, None::<&str>)
+        .map_err(|e| format!("Failed to open release page: {e}"))
+}
+
+#[tauri::command]
+pub async fn backup_get_status(
+    backup_state: tauri::State<'_, BackupTaskState>,
+) -> Result<Value, String> {
+    let backup_task = backup_state.snapshot();
+    tauri::async_runtime::spawn_blocking(move || {
         let paths = UpgradePaths::from_env();
-        Ok(parse_backup_summary_from_dir(&paths.backups_dir))
+        let mut summary = parse_backup_summary_from_dir(&paths.backups_dir);
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert(
+                "backup_task".to_string(),
+                serde_json::to_value(&backup_task).unwrap_or(Value::Null),
+            );
+        }
+        Ok(summary)
     })
     .await
     .map_err(|e| format!("backup_get_status task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn backup_run_now(handle: tauri::AppHandle, kind: Option<String>) -> Result<Value, String> {
+pub async fn backup_run_now(
+    handle: tauri::AppHandle,
+    backup_state: tauri::State<'_, BackupTaskState>,
+    kind: Option<String>,
+) -> Result<Value, String> {
     let target = kind.unwrap_or_else(|| "all".to_string());
     if !matches!(target.as_str(), "daily" | "kernel" | "all") {
         return Err(format!("Unsupported backup kind '{target}' (expected daily|kernel|all)"));
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(script) = backup_script_path(&handle) else {
-            return Err("scripts/backup_shutong.py not found in app resources or workspace".to_string());
+    let Some(script) = backup_script_path(&handle) else {
+        return Err("scripts/backup_shutong.py not found in app resources or workspace".to_string());
+    };
+    let initial = {
+        let mut guard = backup_state
+            .0
+            .lock()
+            .map_err(|_| "BackupTaskState lock poisoned".to_string())?;
+        if guard.running {
+            return Ok(json!({
+                "ok": true,
+                "started": false,
+                "already_running": true,
+                "task": guard.clone(),
+            }));
+        }
+        let next_run_id = guard.run_id.saturating_add(1);
+        *guard = BackupRunSnapshot {
+            run_id: next_run_id,
+            running: true,
+            kind: Some(target.clone()),
+            started_at_unix: Some(shutong_upgrade::now_unix()),
+            finished_at_unix: None,
+            stage: "starting".to_string(),
+            percent: 10,
+            latest_line: String::new(),
+            ok: None,
+            skipped: false,
+            exit_code: None,
+            error: None,
         };
+        guard.clone()
+    };
+    let _ = handle.emit("backup://progress", &initial);
+
+    let state_arc = backup_state.0.clone();
+    let app_handle = handle.clone();
+    std::thread::spawn(move || {
         let paths = UpgradePaths::from_env();
         let mut cmd = Command::new("python3");
-        cmd.arg(&script)
+        cmd.arg("-u")
+            .arg(&script)
             .arg("run")
             .arg("--force")
+            .env("PYTHONUNBUFFERED", "1")
             .env("ST_HOME", &paths.st_home)
-            .env("ST_BACKUPS_DIR", &paths.backups_dir);
+            .env("ST_BACKUPS_DIR", &paths.backups_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if target != "all" {
             cmd.arg("--only").arg(&target);
         }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed to run backup_shutong.py: {e}"))?;
-        let code = out.status.code();
-        let skipped = code == Some(BACKUP_SKIPPED_EXIT_CODE);
-        Ok(json!({
-            "ok": out.status.success(),
-            "skipped": skipped,
-            "exit_code": code,
-            "stdout": String::from_utf8_lossy(&out.stdout).trim(),
-            "stderr": String::from_utf8_lossy(&out.stderr).trim(),
-        }))
-    })
-    .await
-    .map_err(|e| format!("backup_run_now task failed: {e}"))?
+
+        let finish = |ok: bool, skipped: bool, exit_code: Option<i32>, error: Option<String>| {
+            let final_snap = {
+                let Ok(mut g) = state_arc.lock() else {
+                    return;
+                };
+                g.running = false;
+                g.finished_at_unix = Some(shutong_upgrade::now_unix());
+                g.exit_code = exit_code;
+                g.skipped = skipped;
+                g.ok = Some(ok);
+                g.percent = 100;
+                g.stage = if skipped {
+                    "skipped".to_string()
+                } else if ok {
+                    "done".to_string()
+                } else {
+                    "failed".to_string()
+                };
+                g.error = error;
+                g.clone()
+            };
+            let _ = app_handle.emit("backup://progress", &final_snap);
+        };
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                finish(false, false, None, Some(format!("Failed to start backup_shutong.py: {e}")));
+                return;
+            }
+        };
+
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut captured = String::new();
+                let mut reader = BufReader::new(err_pipe);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    append_capped_stderr(&mut captured, &line);
+                    line.clear();
+                }
+                captured
+            })
+        });
+
+        let mut last_error_line: Option<String> = None;
+        if let Some(out_pipe) = child.stdout.take() {
+            let reader = BufReader::new(out_pipe);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                if is_backup_error_line(&line) {
+                    last_error_line = Some(line.trim().to_string());
+                }
+                let updated = {
+                    let Ok(mut g) = state_arc.lock() else {
+                        continue;
+                    };
+                    update_backup_snapshot_from_line(&mut g, &line);
+                    g.clone()
+                };
+                let _ = app_handle.emit("backup://progress", &updated);
+            }
+        }
+
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        match child.wait() {
+            Ok(status) => {
+                let code = status.code();
+                let skipped = code == Some(BACKUP_SKIPPED_EXIT_CODE);
+                let ok = status.success();
+                let err = if !ok && !skipped {
+                    if !stderr_text.is_empty() {
+                        Some(stderr_text)
+                    } else if let Some(line) = last_error_line {
+                        Some(line)
+                    } else {
+                        Some(format!("backup_shutong.py exited with code {:?}", code))
+                    }
+                } else {
+                    None
+                };
+                finish(ok, skipped, code, err);
+            }
+            Err(e) => {
+                finish(false, false, None, Some(format!("Failed waiting for backup_shutong.py: {e}")));
+            }
+        }
+    });
+
+    Ok(json!({
+        "ok": true,
+        "started": true,
+        "already_running": false,
+        "task": initial,
+    }))
 }
 
 #[tauri::command]
@@ -912,6 +1218,7 @@ mod tests {
             "upgrade_get_status",
             "upgrade_set_channel",
             "upgrade_check",
+            "upgrade_open_release_url",
             "upgrade_preflight",
             "upgrade_apply",
             "upgrade_list_restore_points",
@@ -959,5 +1266,64 @@ mod tests {
             override_kernel
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_task_snapshot_tracks_progress_and_skips() {
+        let state = BackupTaskState::default();
+        assert_eq!(state.snapshot().stage, "idle");
+        assert!(!state.snapshot().running);
+
+        let mut snap = BackupRunSnapshot {
+            running: true,
+            kind: Some("all".to_string()),
+            stage: "starting".to_string(),
+            percent: 10,
+            ..BackupRunSnapshot::default()
+        };
+        update_backup_snapshot_from_line(&mut snap, "2026-12-21 02:16:27  run 开始 ｜ 计划 daily + kernel");
+        assert_eq!(snap.stage, "daily");
+        assert_eq!(snap.percent, 15);
+        update_backup_snapshot_from_line(&mut snap, "2026-12-21 02:16:42    语料 6808 个文件入档");
+        assert_eq!(snap.percent, 30);
+        update_backup_snapshot_from_line(&mut snap, "2026-12-21 02:16:44    daily 归档做好并回读校验通过：daily.tar.xz");
+        assert_eq!(snap.stage, "kernel");
+        assert_eq!(snap.percent, 50);
+        update_backup_snapshot_from_line(&mut snap, "2026-12-21 02:19:50    kernel 归档做好并回读校验通过：kernel.tar.xz");
+        assert_eq!(snap.stage, "finishing");
+        assert_eq!(snap.percent, 95);
+        update_backup_snapshot_from_line(&mut snap, "2026-12-21 02:19:51  run：skipped_upgrade_lock");
+        assert_eq!(snap.stage, "skipped");
+        assert!(snap.skipped);
+
+        assert!(is_backup_error_line("2026-12-21 02:20:00  ⛔ kernel 备份失败：OSError ｜ disk full"));
+        assert!(is_backup_error_line("daily 备份失败：bad checksum"));
+        assert!(!is_backup_error_line("2026-12-21 02:16:44    daily 归档做好并回读校验通过"));
+    }
+
+    #[test]
+    fn validate_release_page_url_enforces_official_releases_prefix() {
+        assert!(validate_release_page_url(
+            "https://github.com/AnamnesAI/shutong/releases/tag/v0.6.238-beta.6"
+        )
+        .is_ok());
+        assert!(validate_release_page_url("https://github.com/AnamnesAI/shutong/releases").is_ok());
+        assert!(validate_release_page_url(
+            "http://github.com/AnamnesAI/shutong/releases/tag/v0.6.238-beta.6"
+        )
+        .is_err());
+        assert!(validate_release_page_url(
+            "https://evil.example.com/AnamnesAI/shutong/releases/tag/v1.0.0"
+        )
+        .is_err());
+        assert!(validate_release_page_url(
+            "https://github.com/other/repo/releases/tag/v1.0.0"
+        )
+        .is_err());
+        assert!(validate_release_page_url(
+            "https://github.com/AnamnesAI/shutong/releases/../settings"
+        )
+        .is_err());
+        assert!(validate_release_page_url("javascript:alert(1)").is_err());
     }
 }

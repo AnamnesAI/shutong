@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Layers, Power, Download, Sun, Moon, BookOpen, Search, PanelLeftClose, PanelLeftOpen, ChevronRight, Monitor, Link2, ArrowLeft, Menu, X, MoreHorizontal, Languages } from 'lucide-react'
+import { Layers, Power, RefreshCw, Sun, Moon, BookOpen, Search, PanelLeftClose, PanelLeftOpen, ChevronRight, Monitor, Link2, ArrowLeft, Menu, X, MoreHorizontal, Languages } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { InlineAlert } from '@/components/ui/alert'
@@ -28,8 +28,6 @@ import { Heatmap, type ActDay } from './heatmap'
 import { BriefingPage, QueuePage, SearchPage, SessionsPage, SettingsPage, SkillsPage, WikiPage, LogsPage } from './workspace'
 import { Sel } from './sel'
 import { intlLocale, useI18n, type MessageKey } from './i18n'
-
-type DesktopUpdateInfo = { current_version: string; available_version: string | null; notes?: string | null }
 
 const MOBILE_SETUP_URL = 'https://shutong-mobile.local/setup'
 function isMobileShell(): boolean {
@@ -71,38 +69,25 @@ function LangToggleButton({ compact = false, mobileOnly = false }: { compact?: b
   )
 }
 
-function DesktopUpdate() {
+function VersionShortcut({ active, onOpen }: { active: boolean; onOpen: () => void }) {
   const { t } = useI18n()
-  const inv = (window as any).__TAURI__?.core?.invoke
-  const [info, setInfo] = useState<DesktopUpdateInfo | null>(null)
-  const [state, setState] = useState<'idle'|'checking'|'installing'>('idle')
-  const [message, setMessage] = useState('')
-  if (!inv) return null
-  const check = async () => {
-    setState('checking'); setMessage('')
-    try {
-      const next = await inv('check_desktop_update') as DesktopUpdateInfo
-      setInfo(next)
-      setMessage(next.available_version ? t('app.updateFound', { version: next.available_version }) : t('app.updateLatest'))
-    } catch (e) { setMessage(String(e)) }
-    finally { setState('idle') }
-  }
-  const install = async () => {
-    setState('installing'); setMessage(t('app.updateInstalling'))
-    try { await inv('install_desktop_update') }
-    catch (e) { setMessage(String(e)); setState('idle') }
-  }
-  const hasUpdate = !!info?.available_version
-  const tip = message || (hasUpdate ? t('app.updateTipAvailable', { version: info!.available_version! }) : t('app.updateTipCheck'))
-  return <Tooltip>
-    <TooltipTrigger asChild>
-      <Button variant="ghost" size="icon" className={`relative size-7 text-ink2${hasUpdate ? ' text-primary' : ''}`}
-        disabled={state !== 'idle'} onClick={hasUpdate ? install : check}>
-        <Download size={14} className={state !== 'idle' ? 'animate-spin' : ''} />
-      </Button>
-    </TooltipTrigger>
-    <TooltipContent side="top">{tip}{info?.notes ? `\n${info.notes}` : ''}</TooltipContent>
-  </Tooltip>
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className={`relative size-7 ${active ? 'text-primary' : 'text-ink2'}`}
+          onClick={onOpen}
+          aria-label={t('settings.nav.version')}
+        >
+          <RefreshCw size={14} />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="top">{t('settings.nav.version')}</TooltipContent>
+    </Tooltip>
+  )
 }
 
 // 随处访问 401 密钥门：api.ts 遇 401+ShutongKey 挑战时广播 REMOTE_KEY_REQUIRED，这里弹浮层收密钥。
@@ -722,6 +707,7 @@ const CANON: Record<string, string> = {
   adj: 'review', flags: 'review', pend: 'review',
   queue: 'agent', auto: 'agent',
   backup: 'settings',
+  version: 'settings',
   crystals: 'wiki', artifacts: 'wiki',
   activity: 'timeline',
 }
@@ -779,8 +765,9 @@ function GraphHub({ initialView = 'graph', focusId = '' }: { initialView?: 'grap
 }
 
 // 设置两 tab：通用 / 备份与迁移（原 backup 独立页收拢；旧路由直达备份 tab）
-function SettingsHub({ tab = 'general' }: { tab?: 'general' | 'backup' }) {
-  return <SettingsPage initialSection={tab === 'backup' ? 'backup' : 'intel'} />
+function SettingsHub({ tab = 'general', sectionKey = 0 }: { tab?: 'general' | 'backup' | 'version'; sectionKey?: number }) {
+  const initialSection = tab === 'backup' ? 'backup' : tab === 'version' ? 'version' : 'intel'
+  return <SettingsPage initialSection={initialSection} sectionKey={sectionKey} />
 }
 
 
@@ -905,6 +892,7 @@ export default function App() {
   const { dark, toggle } = useTheme()
   const [space, setSpace] = useSpace()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [versionJumpKey, setVersionJumpKey] = useState(0)
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('shutong_side_collapsed') === '1')
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
     const flowHit = COLLAPSIBLE_GROUPS[0].items.some(([k]) => k === canon)
@@ -986,6 +974,7 @@ export default function App() {
     : route === 'remote' ? <RemoteAccessPage />
     : route === 'logs' ? <LogsPage />
     : route === 'backup' ? <SettingsHub tab="backup" />
+    : route === 'version' ? <SettingsHub tab="version" sectionKey={versionJumpKey} />
     : route === 'settings' ? <SettingsHub tab="general" />
     : <Dash />
   const showNavLabels = !collapsed || mobileNavOpen
@@ -1134,7 +1123,14 @@ export default function App() {
               <TooltipContent side="top">{dark ? t('app.themeLight') : t('app.themeDark')}</TooltipContent>
             </Tooltip>
             <LangToggleButton />
-            <DesktopUpdate />
+            <VersionShortcut
+              active={route === 'version'}
+              onOpen={() => {
+                setMobileNavOpen(false)
+                setVersionJumpKey(k => k + 1)
+                location.hash = '#version'
+              }}
+            />
             <LoginAutostart />
             <Tooltip>
               <TooltipTrigger asChild>

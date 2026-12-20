@@ -320,13 +320,13 @@ const SETTINGS_NAV: { id: SettingsSection; labelKey: MessageKey; icon: React.Com
   { id: 'version', labelKey: 'settings.nav.version', icon: RefreshCw },
 ]
 
-export function SettingsPage({ initialSection = 'intel' }: { initialSection?: SettingsSection }) {
+export function SettingsPage({ initialSection = 'intel', sectionKey = 0 }: { initialSection?: SettingsSection; sectionKey?: number }) {
   const { t, locale, setLocale } = useI18n()
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [cfg,setCfg]=useState<Config|null>(null),[intel,setIntel]=useState<Intelligence>({}),[slots,setSlots]=useState<Record<string,Slot>>({}),[stats,setStats]=useState<Row>({}),[msg,setMsg]=useState(''),[saveBad,setSaveBad]=useState(false)
   const [saved,setSaved]=useState<{intel:Intelligence;slots:Record<string,Slot>;cfg:Config}|null>(null)
   const [busy,setBusy]=useState(false)
-  useEffect(() => { setSection(initialSection) }, [initialSection])
+  useEffect(() => { setSection(initialSection) }, [initialSection, sectionKey])
   useEffect(()=>{Promise.all([apiGet<Config>('/api/config'),apiGet<Record<string,Slot>>('/api/model_slots'),apiGet<Intelligence>('/api/intelligence'),apiGet<Row>('/api/stats')]).then(([c,s,i,st])=>{const models=completeSlots(s);setCfg(c);setSlots(models);setIntel(i);setStats(st);setSaved({cfg:c,slots:models,intel:i});setMsg('');setSaveBad(false)}).catch(e=>{setSaveBad(true);setMsg(String(e))})},[])
   const patchCfg=(key:keyof Config,v:unknown)=>{setCfg(c=>c?{...c,[key]:v}:c)}
   const current = { intel, slots, cfg }
