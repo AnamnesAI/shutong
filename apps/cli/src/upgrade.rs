@@ -592,23 +592,11 @@ mod tests {
 
     #[test]
     fn launchd_controller_respects_st_kernel_port_when_no_explicit_base() {
-        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                for (k, v) in self.0.drain(..) {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-        let saved = EnvGuard(
-            ["ST_CLI_BASE", "ST_MCP_BASE", "ST_KERNEL_PORT"]
-                .into_iter()
-                .map(|k| (k, std::env::var_os(k)))
-                .collect(),
-        );
+        let _guard = crate::test_env::EnvGuard::lock(&[
+            "ST_CLI_BASE",
+            "ST_MCP_BASE",
+            "ST_KERNEL_PORT",
+        ]);
         std::env::remove_var("ST_CLI_BASE");
         std::env::remove_var("ST_MCP_BASE");
         std::env::set_var("ST_KERNEL_PORT", "19431");
@@ -621,6 +609,5 @@ mod tests {
         let override_ctrl =
             MacOsLaunchdController::from_env_with_base(Some("http://127.0.0.1:19999"));
         assert_eq!(override_ctrl.runtime_addr, "127.0.0.1:19999");
-        drop(saved);
     }
 }

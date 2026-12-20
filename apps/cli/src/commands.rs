@@ -110,10 +110,11 @@ mod t13_l29_host_path_tests {
     /// 缺省宿主路径 env/cwd 推导——ST_HOME 优先，无则
     /// cwd 候选（data/ 与 ../data/），宿主=仓根上一级 AGENTS.md；不再烘焙
     /// {home}/Workspace 机器布局（他机目录名不同即静默零写入）。
-    /// 两分支合入单测试：set/remove ST_HOME 不跨测试并行互撕（本 bin 测试集
-    /// 唯一触 ST_HOME 的测试）。
+    /// 两分支合入单测试，并经 crate 级 `test_env::EnvGuard` 互斥且在 Drop 时恢复
+    /// `ST_HOME`（含 panic 展开），避免与其他读写 env 的单测并行互撕。
     #[test]
     fn host_paths_derive_from_env_then_cwd() {
+        let _guard = crate::test_env::EnvGuard::lock(&["ST_HOME"]);
         // ① ST_HOME 优先（沙箱/App 形态）：宿主从 ST_HOME 上一级推导
         let tmp = std::env::temp_dir().join(format!("st_l29_test_{}", std::process::id()));
         std::fs::create_dir_all(tmp.join("data")).unwrap();
