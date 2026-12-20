@@ -157,9 +157,9 @@ pub fn try_checkpoint_sqlite_wal(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluate whether a database requires cold-snapshot restoration on automatic rollback.
+/// Evaluate whether a database requires cold-snapshot restoration on rollback.
 /// Fails safe (returns `requires_data_restore = true`) on non-empty WAL/journal, missing DB
-/// that existed in snapshot, corrupt/unreadable header, or advanced `user_version`.
+/// that existed in snapshot, corrupt/unreadable header, or any `user_version` divergence.
 pub fn inspect_db_rollback_state(
     db_path: &Path,
     baseline_schema: i32,
@@ -198,11 +198,11 @@ pub fn inspect_db_rollback_state(
             )),
         };
     };
-    if cur_ver > baseline_schema {
+    if cur_ver != baseline_schema {
         return DbRollbackCheck {
             requires_data_restore: true,
             reason: Some(format!(
-                "Database schema advanced on {} (v{baseline_schema} -> v{cur_ver})",
+                "Database schema diverged on {} (current v{cur_ver} differs from restore point v{baseline_schema})",
                 db_path.display()
             )),
         };
@@ -1071,6 +1071,7 @@ mod tests {
 
         assert!(!inspect_db_rollback_state(&db, 12, true).requires_data_restore);
         assert!(inspect_db_rollback_state(&db, 11, true).requires_data_restore);
+        assert!(inspect_db_rollback_state(&db, 13, true).requires_data_restore);
 
         // Non-empty WAL triggers data restore even if main DB header still says v12.
         let wal = db_sidecar_path(&db, "-wal");

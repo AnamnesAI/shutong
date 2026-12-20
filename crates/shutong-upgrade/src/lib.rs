@@ -79,6 +79,7 @@ pub struct UpgradePaths {
     pub upgrades_dir: PathBuf,
     pub lock_dir: PathBuf,
     pub backups_dir: PathBuf,
+    pub ambiguity: Option<String>,
 }
 
 impl UpgradePaths {
@@ -104,6 +105,7 @@ impl UpgradePaths {
             upgrades_dir,
             lock_dir,
             backups_dir,
+            ambiguity: None,
         }
     }
 
@@ -129,6 +131,10 @@ impl UpgradePaths {
             backups_dir,
         );
         paths.memory_db = resolved.memory_db;
+        paths.ambiguity = resolved
+            .ambiguity
+            .as_ref()
+            .map(shutong_home::format_ambiguity_error);
         if let Some(lock_override) = std::env::var_os("ST_UPGRADE_LOCK_DIR")
             .or_else(|| std::env::var_os("ST_DEPLOY_LOCK_DIR"))
             .filter(|v| !v.is_empty())

@@ -14,6 +14,23 @@ use shutong_upgrade::{
 use std::fs;
 use std::path::Path;
 
+fn sanitize_feed_url(raw: &str) -> String {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let clean_authority = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    format!("{scheme}://{clean_authority}{path}")
+}
+
 fn file_size_or_zero(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
@@ -160,7 +177,10 @@ pub(crate) fn build_upgrade_status(paths: &UpgradePaths, kernel_version: &str, b
     let cow_supported = detect_cow_supported(&paths.upgrades_dir);
     let disk_gate = check_disk_gate(free_bytes, kdb_bytes, mdb_bytes, cow_supported);
 
-    let channel_cfg = ChannelConfig::read(&paths.channel_config_path());
+    let mut channel_cfg = ChannelConfig::read(&paths.channel_config_path());
+    channel_cfg.custom_feed_url = channel_cfg
+        .custom_feed_url
+        .map(|u| sanitize_feed_url(&u));
     let lock_status = inspect_lock(&paths.lock_path(), shutong_upgrade::now_unix());
     let lock_json = match lock_status {
         LockStatus::Free => json!({"status": "free"}),
@@ -198,12 +218,18 @@ pub(crate) fn build_upgrade_status(paths: &UpgradePaths, kernel_version: &str, b
     })
 }
 
-/// `GET /api/v2/upgrade/status` (root/local only; identity keys are rejected).
+/// `GET /api/v2/upgrade/status` (root/local only; identity keys and sync bearer tokens are rejected).
 pub(crate) async fn upgrade_status_api(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    if crate::auth::identity_principal_of(&headers, &uri).is_some() {
+    let cred = crate::auth::resolve_credential(&headers, &uri);
+    if crate::auth::identity_principal_of(&headers, &uri).is_some()
+        || matches!(
+            cred,
+            crate::auth::CredKind::Identity | crate::auth::CredKind::BearerToken
+        )
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -311,7 +337,81 @@ mod tests {
             !st_home.join("backups").exists(),
             "GET /api/v2/upgrade/status must not create directories or probe files"
         );
+
+        // Identity key must be rejected with 403.
+        fs::write(
+            st_home.join("remote_access.json"),
+            r#"{"enabled":true,"key":"owner-test-key","users":{"viewer1":{"enabled":true,"key":"id-key-1","role":"viewer","spaces":["work"]}}}"#,
+        )
+        .unwrap();
+        let mut id_headers = HeaderMap::new();
+        id_headers.insert(
+            "x-shutong-key",
+            axum::http::HeaderValue::from_static("id-key-1"),
+        );
+        let id_resp = upgrade_status_api(id_headers, "/api/v2/upgrade/status".parse().unwrap()).await;
+        assert_eq!(id_resp.status(), StatusCode::FORBIDDEN);
+
+        // Sync member BearerToken must be rejected with 403.
+        fs::write(
+            st_home.join("tokens.json"),
+            r#"{"sync-tok-1":{"user":"sync-member","space":"work"}}"#,
+        )
+        .unwrap();
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer sync-tok-1"),
+        );
+        let bearer_resp =
+            upgrade_status_api(bearer_headers, "/api/v2/upgrade/status".parse().unwrap()).await;
+        assert_eq!(bearer_resp.status(), StatusCode::FORBIDDEN);
+
         drop(saved);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_feed_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            sanitize_feed_url(
+                "https://user:secret@example.com:8443/feed/stable.json?token=abc#top"
+            ),
+            "https://example.com:8443/feed/stable.json"
+        );
+        assert_eq!(
+            sanitize_feed_url("https://token@example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            sanitize_feed_url("https://example.com/releases/stable.json"),
+            "https://example.com/releases/stable.json"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "st-kernel-upgrade-feed-sanitize-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = UpgradePaths::new(root.join("st_home"), root.join("bin"), root.join("backups"));
+        fs::create_dir_all(&paths.st_home).unwrap();
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.backups_dir).unwrap();
+        fs::write(
+            paths.channel_config_path(),
+            r#"{"channel":"stable","custom_feed_url":"https://user:secret@example.com:8443/feed.json?sig=xyz#frag"}"#,
+        )
+        .unwrap();
+
+        let payload = build_upgrade_status(
+            &paths,
+            "0.6.238",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        assert_eq!(
+            payload["channel_config"]["custom_feed_url"],
+            "https://example.com:8443/feed.json"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

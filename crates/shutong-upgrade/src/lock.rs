@@ -261,7 +261,18 @@ pub fn acquire_lock(
     #[cfg(unix)]
     let link_res = fs::hard_link(&tmp, &path);
     #[cfg(not(unix))]
-    let link_res = fs::rename(&tmp, &path);
+    let link_res = match fs::hard_link(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| {
+                f.write_all(&bytes)?;
+                f.sync_all()
+            }),
+        Err(e) => Err(e),
+    };
     let _ = fs::remove_file(&tmp);
 
     link_res.map_err(|e| format!("Failed to commit lock file {}: {e}", path.display()))?;

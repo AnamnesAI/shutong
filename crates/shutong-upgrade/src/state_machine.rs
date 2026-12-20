@@ -7,8 +7,8 @@ use crate::manifest::{
 };
 use crate::snapshot::{
     check_disk_gate, create_restore_point, detect_cow_supported, disk_free_bytes, file_size_or_zero,
-    has_non_empty_sqlite_sidecar, inspect_db_rollback_state, prune_restore_points,
-    read_sqlite_user_version, restore_bins, restore_data, stage_and_swap_bins, verify_restore_point,
+    inspect_db_rollback_state, prune_restore_points, read_sqlite_user_version, restore_bins,
+    restore_data, stage_and_swap_bins, try_checkpoint_sqlite_wal, verify_restore_point,
 };
 use crate::{
     format_restore_point_id, is_safe_id, is_valid_build_id, now_rfc3339, now_ts_slug, now_unix,
@@ -85,7 +85,12 @@ fn http_get_local(addr: SocketAddr, path: &str, token: Option<&str>) -> Option<(
     Some((code, body.trim().to_string()))
 }
 
-fn read_local_cli_token(st_home: &Path) -> Option<String> {
+fn read_local_cli_token_with(
+    st_home: &Path,
+    home: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    temp_root: &Path,
+) -> Option<String> {
     for name in ["cli_token", ".cli_token.mirror", ".cli_token"] {
         let p = st_home.join(name);
         if let Ok(text) = fs::read_to_string(p) {
@@ -95,7 +100,42 @@ fn read_local_cli_token(st_home: &Path) -> Option<String> {
             }
         }
     }
+    let classification = shutong_home::classify_st_home_default_with(
+        st_home.to_str(),
+        cwd,
+        temp_root,
+        |p| fs::canonicalize(p),
+    );
+    if let Some(mirror) =
+        shutong_home::cli_token_mirror_path(st_home.to_str(), classification, home)
+    {
+        if let Ok(text) = fs::read_to_string(mirror) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(st_home.join("auth.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(tok) = val
+                .get("cli_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("kc:"))
+            {
+                return Some(tok.to_string());
+            }
+        }
+    }
     None
+}
+
+fn read_local_cli_token(st_home: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let temp_root = std::env::temp_dir();
+    read_local_cli_token_with(st_home, home.as_deref(), &cwd, &temp_root)
 }
 
 /// Shared hardened HTTP/1.0 runtime + DB availability probe used by CLI and Tauri controllers.
@@ -103,6 +143,7 @@ pub fn probe_local_http_runtime(
     runtime_addr: &str,
     st_home: &Path,
     kernel_db: &Path,
+    memory_db: &Path,
 ) -> Option<RuntimeProbe> {
     let addr: SocketAddr = runtime_addr.parse().ok()?;
     let (code, body) = http_get_local(addr, "/api/runtime", None)?;
@@ -138,27 +179,43 @@ pub fn probe_local_http_runtime(
 
     if db_error.is_none() && addr.ip().is_loopback() {
         if let Some(token) = read_local_cli_token(st_home) {
-            if let Some((st, stats_body)) = http_get_local(addr, "/api/stats", Some(&token)) {
-                if st >= 500 {
-                    db_error = Some(format!("Database probe /api/stats returned HTTP {st}"));
-                } else if st == 200 {
-                    if let Ok(stats_json) = serde_json::from_str::<serde_json::Value>(&stats_body) {
-                        if let Some(err) = stats_json.get("error").and_then(|v| v.as_str()) {
-                            if !err.trim().is_empty() {
-                                db_error = Some(err.to_string());
+            match http_get_local(addr, "/api/stats", Some(&token)) {
+                Some((200, stats_body)) => {
+                    match serde_json::from_str::<serde_json::Value>(&stats_body)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                    {
+                        None => {
+                            db_error =
+                                Some("Invalid JSON returned by /api/stats".to_string());
+                        }
+                        Some(obj) => {
+                            if let Some(err) = obj.get("error").and_then(|v| v.as_str()) {
+                                if !err.trim().is_empty() {
+                                    db_error = Some(err.to_string());
+                                }
                             }
                         }
                     }
+                }
+                Some((st, _)) => {
+                    db_error = Some(format!("Database probe /api/stats returned HTTP {st}"));
+                }
+                None => {
+                    db_error =
+                        Some("Database probe /api/stats failed or timed out".to_string());
                 }
             }
         }
     }
 
-    if db_error.is_none() && kernel_db.is_file() && read_sqlite_user_version(kernel_db).is_none() {
-        db_error = Some(format!(
-            "Database header unreadable or corrupt: {}",
-            kernel_db.display()
-        ));
+    for db in [kernel_db, memory_db] {
+        if db_error.is_none() && db.is_file() && read_sqlite_user_version(db).is_none() {
+            db_error = Some(format!(
+                "Database header unreadable or corrupt: {}",
+                db.display()
+            ));
+        }
     }
 
     Some(RuntimeProbe {
@@ -216,6 +273,7 @@ pub struct MacOsLaunchdController {
     pub runtime_addr: String,
     pub st_home: PathBuf,
     pub kernel_db: PathBuf,
+    pub memory_db: PathBuf,
 }
 
 impl MacOsLaunchdController {
@@ -257,6 +315,7 @@ impl MacOsLaunchdController {
             runtime_addr,
             st_home: paths.st_home,
             kernel_db: paths.kernel_db,
+            memory_db: paths.memory_db,
         }
     }
 
@@ -394,7 +453,12 @@ impl ServiceController for MacOsLaunchdController {
     }
 
     fn probe_runtime(&self) -> Option<RuntimeProbe> {
-        let mut probe = probe_local_http_runtime(&self.runtime_addr, &self.st_home, &self.kernel_db)?;
+        let mut probe = probe_local_http_runtime(
+            &self.runtime_addr,
+            &self.st_home,
+            &self.kernel_db,
+            &self.memory_db,
+        )?;
         probe.executable_path = self.running_executable_path();
         Some(probe)
     }
@@ -845,7 +909,16 @@ pub fn preflight(
     let kdb_schema_opt = read_sqlite_user_version(&paths.kernel_db);
     let current_schema = kdb_schema_opt.unwrap_or(0);
 
-    // 0. Service manager readiness
+    // 0. Data-path ambiguity guard (never proceed when multiple candidate DBs exist).
+    if let Some(ref amb) = paths.ambiguity {
+        checks.push(CheckItem {
+            key: "data_paths".to_string(),
+            severity: CheckSeverity::Error,
+            message: amb.clone(),
+        });
+    }
+
+    // 0b. Service manager readiness
     match controller.service_preflight_check() {
         Ok(()) => checks.push(CheckItem {
             key: "service_manager".to_string(),
@@ -1643,42 +1716,14 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
 
     let target_schema = rp.from.kernel_schema_version;
 
-    // Schema gate (spec section 7): check BOTH kernel.db and memory.db, WAL/journal, and corrupt headers.
-    if req.mode == RollbackMode::BinOnly {
-        for (label, db_path, baseline) in [
-            ("kernel.db", &paths.kernel_db, rp.from.kernel_schema_version),
-            ("memory.db", &paths.memory_db, rp.from.memory_schema_version),
-        ] {
-            if let Some(sidecar) = has_non_empty_sqlite_sidecar(db_path) {
-                return ApplyOutcome::AbortedNoChange {
-                    reason: format!(
-                        "Cannot roll back binaries only: {label} has uncheckpointed sidecar {}; use bin_and_data mode",
-                        sidecar.display()
-                    ),
-                    restore_point_id: Some(rp.id.clone()),
-                };
-            }
-            if db_path.is_file() {
-                let Some(cur_schema) = read_sqlite_user_version(db_path) else {
-                    return ApplyOutcome::AbortedNoChange {
-                        reason: format!(
-                            "Cannot roll back binaries only: {label} header is unreadable or corrupt; use bin_and_data mode"
-                        ),
-                        restore_point_id: Some(rp.id.clone()),
-                    };
-                };
-                if baseline < cur_schema {
-                    return ApplyOutcome::AbortedNoChange {
-                        reason: format!(
-                            "Cannot roll back binaries only: restore point {label} schema (v{baseline}) is older than current database (v{cur_schema}); use bin_and_data mode"
-                        ),
-                        restore_point_id: Some(rp.id.clone()),
-                    };
-                }
-            }
-        }
-    }
-    if req.mode == RollbackMode::BinOnly && rp.from.build_id.is_none() && !req.force {
+    if rp
+        .from
+        .build_id
+        .as_deref()
+        .filter(|b| is_valid_build_id(b))
+        .is_none()
+        && !req.force
+    {
         return ApplyOutcome::AbortedNoChange {
             reason: "Restore point lacks verified build_id; pass --force only after manual review"
                 .to_string(),
@@ -1722,6 +1767,54 @@ pub fn manual_rollback<F: FnMut(UpgradeProgress)>(
             reason: format!("Service failed to stop: {e}"),
             restore_point_id: Some(rp.id.clone()),
         };
+    }
+
+    // Schema & WAL gate (spec section 7): run under lock AFTER stopping service and checkpointing
+    // both kernel.db and memory.db so a live WAL-mode kernel does not cause false refusals or TOCTOU.
+    if req.mode == RollbackMode::BinOnly {
+        let kdb_existed = rp.data.files.contains_key("kernel.db");
+        let mdb_existed = rp.data.files.contains_key("memory.db");
+        for (label, db_path, baseline, existed_in_snapshot) in [
+            (
+                "kernel.db",
+                &paths.kernel_db,
+                rp.from.kernel_schema_version,
+                kdb_existed,
+            ),
+            (
+                "memory.db",
+                &paths.memory_db,
+                rp.from.memory_schema_version,
+                mdb_existed,
+            ),
+        ] {
+            if db_path.is_file() {
+                if let Err(e) = try_checkpoint_sqlite_wal(db_path) {
+                    let _ = controller.start_service();
+                    lock_guard.release();
+                    return ApplyOutcome::AbortedNoChange {
+                        reason: format!(
+                            "Cannot roll back binaries only: failed to checkpoint {label} ({e}); use bin_and_data mode"
+                        ),
+                        restore_point_id: Some(rp.id.clone()),
+                    };
+                }
+            }
+            let check = inspect_db_rollback_state(db_path, baseline, existed_in_snapshot);
+            if check.requires_data_restore {
+                let _ = controller.start_service();
+                lock_guard.release();
+                let detail = check
+                    .reason
+                    .unwrap_or_else(|| format!("{label} requires data restoration"));
+                return ApplyOutcome::AbortedNoChange {
+                    reason: format!(
+                        "Cannot roll back binaries only: {detail}; use bin_and_data mode"
+                    ),
+                    restore_point_id: Some(rp.id.clone()),
+                };
+            }
+        }
     }
 
     // Automatic pre-rollback safety snapshot before any bin_and_data restore.
@@ -2543,5 +2636,374 @@ mod tests {
         assert!(parse_http_status_and_body("GARBAGE\r\n\r\n{}").is_none());
         assert_eq!(parse_base_url_addr("http://localhost:8490/api"), Some("127.0.0.1:8490".to_string()));
         assert_eq!(parse_base_url_addr("http://127.0.0.1:9000"), Some("127.0.0.1:9000".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_rollback_bin_only_checkpoints_wal_after_stop_and_succeeds() {
+        let sqlite3 = if Path::new("/usr/bin/sqlite3").is_file() {
+            "/usr/bin/sqlite3"
+        } else {
+            "sqlite3"
+        };
+        if Command::new(sqlite3).arg("--version").output().is_err() {
+            return;
+        }
+        let (root, paths, src_dir) = setup_sandbox("manual-rb-wal-ok");
+        // Replace kernel.db with a real WAL-mode SQLite DB at user_version=12.
+        let _ = fs::remove_file(&paths.kernel_db);
+        let init = Command::new(sqlite3)
+            .arg(&paths.kernel_db)
+            .arg("PRAGMA journal_mode=WAL; PRAGMA user_version=12; CREATE TABLE t(x INT); INSERT INTO t VALUES(1);")
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "sqlite3 init failed: {}", String::from_utf8_lossy(&init.stderr));
+
+        let ctrl_up = MockCtrl::new(vec![
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.238".into()),
+                build_id: Some(NEW_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+        ]);
+        let mut req = ApplyRequest::new(src_dir);
+        req.verify_retries = 1;
+        req.verify_retry_delay_ms = 0;
+        let up = apply_upgrade(&paths, &req, &ctrl_up, Some(20 * GIB), Some(true), |_| {});
+        let rp_id = match up {
+            ApplyOutcome::Verified { restore_point_id: Some(id), .. } => id,
+            other => panic!("expected Verified, got {other:?}"),
+        };
+
+        // Leave an uncheckpointed write in kernel.db-wal using an active reader connection.
+        let mut reader = Command::new(sqlite3)
+            .arg(&paths.kernel_db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut r_in = reader.stdin.take().unwrap();
+        r_in.write_all(b"BEGIN; SELECT count(*) FROM t;\n").unwrap();
+        r_in.flush().unwrap();
+        let mut r_out = [0u8; 8];
+        let _ = reader.stdout.as_mut().unwrap().read(&mut r_out);
+        let write_wal = Command::new(sqlite3)
+            .arg(&paths.kernel_db)
+            .arg("INSERT INTO t VALUES(2);")
+            .output()
+            .unwrap();
+        assert!(write_wal.status.success());
+        let wal_path = crate::db_sidecar_path(&paths.kernel_db, "-wal");
+        assert!(wal_path.is_file() && fs::metadata(&wal_path).unwrap().len() > 0);
+        // Simulate stopping the kernel before manual_rollback checks the DB.
+        r_in.write_all(b"COMMIT;\n.quit\n").unwrap();
+        drop(r_in);
+        let _ = reader.wait();
+        // Recreate a non-empty WAL frame if SQLite auto-checkpointed on reader exit.
+        if fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) == 0 {
+            let w2 = Command::new(sqlite3)
+                .arg(&paths.kernel_db)
+                .arg("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(3);")
+                .output()
+                .unwrap();
+            assert!(w2.status.success());
+        }
+
+        let ctrl_rb = MockCtrl::new(vec![
+            Some(RuntimeProbe {
+                version: Some("0.6.238".into()),
+                build_id: Some(NEW_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+        ]);
+        let mut rb_req = RollbackRequest::new(rp_id, RollbackMode::BinOnly);
+        rb_req.verify_retries = 1;
+        rb_req.verify_retry_delay_ms = 0;
+        let out = manual_rollback(&paths, &rb_req, &ctrl_rb, |_| {});
+        assert!(matches!(out, ApplyOutcome::Verified { .. }), "expected Verified, got {out:?}");
+        assert_eq!(ctrl_rb.stop_calls.get(), 1);
+        assert_eq!(BundleManifest::read(&paths.bin_dir).unwrap().version, "0.6.237");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_rollback_bin_only_aborts_and_restarts_service_on_schema_mismatch() {
+        let (root, paths, src_dir) = setup_sandbox("manual-rb-schema-restart");
+        let ctrl_up = MockCtrl::new(vec![
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.237".into()),
+                build_id: Some(OLD_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+            Some(RuntimeProbe {
+                version: Some("0.6.238".into()),
+                build_id: Some(NEW_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(12),
+                db_error: None,
+                executable_path: None,
+            }),
+        ]);
+        let mut req = ApplyRequest::new(src_dir);
+        req.verify_retries = 1;
+        req.verify_retry_delay_ms = 0;
+        let rp_id = match apply_upgrade(&paths, &req, &ctrl_up, Some(20 * GIB), Some(true), |_| {}) {
+            ApplyOutcome::Verified { restore_point_id: Some(id), .. } => id,
+            other => panic!("expected Verified, got {other:?}"),
+        };
+
+        // Diverged schema (both older and newer) must abort after stop and restart the service.
+        for bad_ver in [11, 13] {
+            write_sqlite_stub(&paths.kernel_db, bad_ver, b"diverged");
+            let ctrl_rb = MockCtrl::new(vec![Some(RuntimeProbe {
+                version: Some("0.6.238".into()),
+                build_id: Some(NEW_BID.into()),
+                api_version: Some(1),
+                kernel_schema_version: Some(bad_ver),
+                db_error: None,
+                executable_path: None,
+            })]);
+            let out = manual_rollback(
+                &paths,
+                &RollbackRequest::new(rp_id.clone(), RollbackMode::BinOnly),
+                &ctrl_rb,
+                |_| {},
+            );
+            assert!(matches!(out, ApplyOutcome::AbortedNoChange { .. }), "got {out:?}");
+            assert_eq!(ctrl_rb.stop_calls.get(), 1);
+            assert_eq!(ctrl_rb.start_calls.get(), 1, "service must be restarted after post-stop abort");
+            assert_eq!(BundleManifest::read(&paths.bin_dir).unwrap().version, "0.6.238");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_rollback_bin_and_data_rejects_missing_or_invalid_build_id_without_force() {
+        let (root, paths, _src_dir) = setup_sandbox("manual-rb-bad-bid");
+        for bad_bid in [None, Some("not-a-hex-build-id".to_string())] {
+            let rp_id = if bad_bid.is_none() { "rp-none-bid" } else { "rp-invalid-bid" };
+            let rp = create_restore_point(
+                &paths,
+                rp_id,
+                "upgrade",
+                Channel::Stable,
+                "0.6.237",
+                bad_bid,
+                None,
+                TargetMeta {
+                    version: "0.6.238".to_string(),
+                    build_id: Some(NEW_BID.to_string()),
+                    target_schema_version: 12,
+                },
+                Vec::new(),
+            )
+            .unwrap();
+            let ctrl = MockCtrl::new(vec![]);
+            let mut req = RollbackRequest::new(rp.id, RollbackMode::BinAndData);
+            req.confirm_data_loss = true;
+            req.force = false;
+            let out = manual_rollback(&paths, &req, &ctrl, |_| {});
+            assert!(matches!(out, ApplyOutcome::AbortedNoChange { .. }), "got {out:?}");
+            assert_eq!(ctrl.stop_calls.get(), 0, "must abort before stopping service");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn spawn_probe_server(
+        stats_response: Option<&'static str>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /api/runtime ") {
+                    let body = r#"{"api_version":1,"version":"0.6.238","kernel_schema_version":12}"#;
+                    let resp = format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first_line.starts_with("GET /api/auth/status ") {
+                    let resp = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"initialized\":true}";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first_line.starts_with("GET /api/stats ") {
+                    if let Some(raw) = stats_response {
+                        let _ = stream.write_all(raw.as_bytes());
+                    }
+                    // None simulates abrupt EOF / failed probe.
+                    break;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn probe_local_http_runtime_fails_closed_on_stats_and_memory_db_errors() {
+        let (root, paths, _src) = setup_sandbox("probe-fail-closed");
+        fs::write(paths.st_home.join("cli_token"), "test-cli-token\n").unwrap();
+
+        let bad_cases = [
+            Some("HTTP/1.0 401 Unauthorized\r\n\r\n{\"error\":\"unauthorized\"}"),
+            Some("HTTP/1.0 500 Internal Server Error\r\n\r\nerr"),
+            Some("HTTP/1.0 200 OK\r\n\r\nnot-json"),
+            Some("HTTP/1.0 200 OK\r\n\r\n{\"error\":\"db locked\"}"),
+            None,
+        ];
+        for stats_resp in bad_cases {
+            let (addr, handle) = spawn_probe_server(stats_resp);
+            let probe = probe_local_http_runtime(
+                &addr,
+                &paths.st_home,
+                &paths.kernel_db,
+                &paths.memory_db,
+            )
+            .expect("runtime endpoint returned 200");
+            assert!(
+                probe.db_error.is_some(),
+                "expected db_error for stats_resp={stats_resp:?}"
+            );
+            let _ = handle.join();
+        }
+
+        // Healthy /api/stats + valid kernel.db and memory.db -> db_error is None.
+        let (ok_addr, ok_handle) =
+            spawn_probe_server(Some("HTTP/1.0 200 OK\r\n\r\n{\"memories\":1}"));
+        let ok_probe = probe_local_http_runtime(
+            &ok_addr,
+            &paths.st_home,
+            &paths.kernel_db,
+            &paths.memory_db,
+        )
+        .unwrap();
+        assert!(ok_probe.db_error.is_none(), "unexpected error: {:?}", ok_probe.db_error);
+        let _ = ok_handle.join();
+
+        // Corrupt memory.db header -> db_error populated even if /api/stats returns 200.
+        fs::write(&paths.memory_db, b"corrupt-memory-db").unwrap();
+        let (mem_addr, mem_handle) =
+            spawn_probe_server(Some("HTTP/1.0 200 OK\r\n\r\n{\"memories\":1}"));
+        let mem_probe = probe_local_http_runtime(
+            &mem_addr,
+            &paths.st_home,
+            &paths.kernel_db,
+            &paths.memory_db,
+        )
+        .unwrap();
+        assert!(
+            mem_probe
+                .db_error
+                .as_deref()
+                .map(|s| s.contains("memory.db"))
+                .unwrap_or(false),
+            "expected memory.db header error, got {:?}",
+            mem_probe.db_error
+        );
+        let _ = mem_handle.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_local_cli_token_checks_home_mirror_and_plaintext_auth_json() {
+        let root = std::env::temp_dir().join(format!(
+            "st-token-mirror-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        fs::create_dir_all(fake_home.join(".shutong")).unwrap();
+        fs::write(fake_home.join(".shutong/cli_token"), "mirror-tok-123\n").unwrap();
+
+        // Non-isolated synthetic path resolves to $HOME/.shutong/cli_token.
+        let non_isolated = Path::new("/opt/nonexistent-shutong-app-data");
+        let tok = read_local_cli_token_with(
+            non_isolated,
+            Some(fake_home.as_os_str()),
+            Path::new("/opt"),
+            Path::new("/nonexistent-temp-root"),
+        );
+        assert_eq!(tok.as_deref(), Some("mirror-tok-123"));
+
+        // Plaintext auth.json fallback works when no token file/mirror exists; kc: is ignored.
+        let st_home = root.join("st_home");
+        fs::create_dir_all(&st_home).unwrap();
+        fs::write(st_home.join("auth.json"), r#"{"cli_token":"kc:shutong-cli"}"#).unwrap();
+        assert_eq!(
+            read_local_cli_token_with(&st_home, None, &root, &std::env::temp_dir()),
+            None
+        );
+        fs::write(st_home.join("auth.json"), r#"{"cli_token":"plain-tok-456"}"#).unwrap();
+        assert_eq!(
+            read_local_cli_token_with(&st_home, None, &root, &std::env::temp_dir()).as_deref(),
+            Some("plain-tok-456")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_blocks_when_data_paths_ambiguity_present() {
+        let (root, mut paths, src_dir) = setup_sandbox("preflight-ambiguity");
+        paths.ambiguity = Some("Multiple candidate kernel.db files found".to_string());
+        let ctrl = MockCtrl::new(vec![]);
+        let rep = preflight(
+            &paths,
+            &ApplyRequest::new(src_dir),
+            &ctrl,
+            Some(20 * GIB),
+            Some(true),
+        );
+        assert!(!rep.ok);
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.key == "data_paths" && c.severity == CheckSeverity::Error));
+        let _ = fs::remove_dir_all(&root);
     }
 }

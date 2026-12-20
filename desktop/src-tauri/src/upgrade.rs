@@ -263,6 +263,15 @@ struct TauriServiceController {
     snapshot: KernelHandleSnapshot,
 }
 
+fn resolve_managed_kernel_exe(bin_dir: &Path, fallback_exe: &Path) -> PathBuf {
+    let bin_kernel = bin_dir.join("st-kernel");
+    if bin_kernel.is_file() {
+        bin_kernel
+    } else {
+        fallback_exe.to_path_buf()
+    }
+}
+
 impl TauriServiceController {
     fn new(paths: UpgradePaths, snapshot: KernelHandleSnapshot) -> Self {
         Self {
@@ -284,6 +293,7 @@ impl TauriServiceController {
                 &self.launchd.runtime_addr,
                 &self.paths.st_home,
                 &self.paths.kernel_db,
+                &self.paths.memory_db,
             )
         }
     }
@@ -368,12 +378,7 @@ impl ServiceController for TauriServiceController {
         if self.use_launchd() {
             return self.launchd.start_service();
         }
-        let bin_kernel = self.snapshot.bin_dir.join("st-kernel");
-        let exe = if bin_kernel.is_file() {
-            bin_kernel
-        } else {
-            self.snapshot.exe_path.clone()
-        };
+        let exe = resolve_managed_kernel_exe(&self.paths.bin_dir, &self.snapshot.exe_path);
         let child = Command::new(&exe)
             .arg("serve")
             .env("ST_SHELL_CHILD", "1")
@@ -925,5 +930,34 @@ mod tests {
         assert!(!android_cap.contains("desktop-upgrade"));
         assert!(!android_cap.contains("upgrade_"));
         assert!(!android_cap.contains("backup_"));
+    }
+
+    #[test]
+    fn resolve_managed_kernel_exe_prefers_upgrade_paths_bin_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "st-tauri-bindir-override-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let override_bin = root.join("override_bin");
+        let fallback_exe = root.join("bundle/st-kernel");
+        fs::create_dir_all(&override_bin).unwrap();
+        fs::create_dir_all(fallback_exe.parent().unwrap()).unwrap();
+        fs::write(&fallback_exe, b"bundle").unwrap();
+
+        // Falls back to bundle exe when override dir lacks st-kernel.
+        assert_eq!(
+            resolve_managed_kernel_exe(&override_bin, &fallback_exe),
+            fallback_exe
+        );
+
+        // Prefers ST_BIN_DIR / UpgradePaths.bin_dir when st-kernel is present.
+        let override_kernel = override_bin.join("st-kernel");
+        fs::write(&override_kernel, b"override").unwrap();
+        assert_eq!(
+            resolve_managed_kernel_exe(&override_bin, &fallback_exe),
+            override_kernel
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

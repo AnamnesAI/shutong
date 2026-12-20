@@ -168,15 +168,17 @@ fn persistent_data_dir() -> Option<PathBuf> {
   let Some(dst) = persistent_data_dir() else { return };
   // Respect an existing ~/.shutong installation when App Support has no DBs yet,
   // keeping CLI, kernel, and desktop aligned on the same data root & .upgrade.lock.
-  let app_has_db = dst.join("kernel.db").is_file() || dst.join("memory.db").is_file();
-  let dot_shutong_has_db = std::env::var_os("HOME")
+  let dir_has_data = |d: &Path| {
+    d.join("kernel.db").is_file()
+      || d.join("memory.db").is_file()
+      || d.join("config.json").is_file()
+  };
+  let app_has_data = dir_has_data(&dst);
+  let dot_shutong_has_data = std::env::var_os("HOME")
     .filter(|h| !h.is_empty())
-    .map(|h| {
-      let d = PathBuf::from(h).join(".shutong");
-      d.join("kernel.db").is_file() || d.join("memory.db").is_file()
-    })
+    .map(|h| dir_has_data(&PathBuf::from(h).join(".shutong")))
     .unwrap_or(false);
-  if !app_has_db && dot_shutong_has_db {
+  if !app_has_data && dot_shutong_has_data {
     return;
   }
   if let Err(e) = std::fs::create_dir_all(&dst) {
@@ -381,6 +383,35 @@ fn upgrade_lock_paths_to_check() -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+#[cfg(desktop)]
+fn sync_bundle_bins_locked(
+    bundle_dir: &Path,
+    bin_dir: &Path,
+    bundle_version: &str,
+    primary_lock_dir: &Path,
+    secondary_lock_paths: &[PathBuf],
+) -> std::io::Result<Option<BinSyncOutcome>> {
+    if secondary_lock_paths.iter().any(|p| upgrade_lock_is_active(p)) {
+        return Ok(None);
+    }
+    let Ok((mut guard, _)) = shutong_upgrade::acquire_lock(
+        primary_lock_dir,
+        "startup_sync",
+        "",
+        shutong_upgrade::DEFAULT_LOCK_TTL_SECS,
+        true,
+    ) else {
+        return Ok(None);
+    };
+    if secondary_lock_paths.iter().any(|p| upgrade_lock_is_active(p)) {
+        guard.release();
+        return Ok(None);
+    }
+    let outcome = sync_bundle_bins(bundle_dir, bin_dir, bundle_version);
+    guard.release();
+    outcome.map(Some)
 }
 
 /// Consistent 3-binary lifecycle manager:
@@ -731,38 +762,51 @@ pub fn run() {
     && dev_kernel_db.is_some();
   if !repo_layout {
     prepare_persistent_data(&exe_abs);
-    if let (Some(bundle_dir), Some(bin_dir)) =
-        (exe_abs.parent().map(|p| p.to_path_buf()), persistent_data_dir().map(|d| d.join("bin"))) {
-      if upgrade_lock_paths_to_check().iter().any(|p| upgrade_lock_is_active(p)) {
-        eprintln!("[data] Active .upgrade.lock detected; skipping startup binary sync");
-      } else {
-      match sync_bundle_bins(&bundle_dir, &bin_dir, env!("CARGO_PKG_VERSION")) {
-        Ok(BinSyncOutcome::UpToDate) => {}
-        Ok(BinSyncOutcome::Installed(names)) => {
+    if let Some(bundle_dir) = exe_abs.parent().map(|p| p.to_path_buf()) {
+      let upgrade_paths = shutong_upgrade::UpgradePaths::from_env();
+      let bin_dir = upgrade_paths.bin_dir.clone();
+      let primary_lock_path = upgrade_paths.lock_path();
+      let secondary_locks: Vec<PathBuf> = upgrade_lock_paths_to_check()
+        .into_iter()
+        .filter(|p| p != &primary_lock_path)
+        .collect();
+      match sync_bundle_bins_locked(
+        &bundle_dir,
+        &bin_dir,
+        env!("CARGO_PKG_VERSION"),
+        &upgrade_paths.lock_dir,
+        &secondary_locks,
+      ) {
+        Ok(None) => {
+          eprintln!("[data] Active .upgrade.lock detected; skipping startup binary sync");
+        }
+        Ok(Some(outcome)) => match outcome {
+        BinSyncOutcome::UpToDate => {}
+        BinSyncOutcome::Installed(names) => {
           eprintln!("[data] 首次安装三件套: {} → {}", names.join(", "), bin_dir.display());
         }
-        Ok(BinSyncOutcome::Repaired(names)) if !names.is_empty() => {
+        BinSyncOutcome::Repaired(names) if !names.is_empty() => {
           eprintln!("[data] 启动自检补齐缺失 BIN: {} → {}", names.join(", "), bin_dir.display());
         }
-        Ok(BinSyncOutcome::Repaired(_)) => {}
-        Ok(BinSyncOutcome::Upgraded { from, to }) => {
+        BinSyncOutcome::Repaired(_) => {}
+        BinSyncOutcome::Upgraded { from, to } => {
           eprintln!("[data] 三件套已原子升级: {from} → {to}（{}）", bin_dir.display());
         }
-        Ok(BinSyncOutcome::Adopted) => {
+        BinSyncOutcome::Adopted => {
           eprintln!("[data] 已接管现役三件套清单（{}）", bin_dir.display());
         }
-        Ok(BinSyncOutcome::SkippedDowngrade { installed, bundled }) => {
+        BinSyncOutcome::SkippedDowngrade { installed, bundled } => {
           eprintln!("[data] 拒绝静默降级 BIN: 现役 {installed} > 包内 {bundled}");
         }
-        Ok(BinSyncOutcome::SkippedUnverifiedExisting) => {
+        BinSyncOutcome::SkippedUnverifiedExisting => {
           eprintln!("[data] 保留现役未知构建三件套（避免静默覆盖）；如需换装请运行 scripts/deploy_kernel.sh");
         }
-        Ok(BinSyncOutcome::PartialBundleFallback(names)) if !names.is_empty() => {
+        BinSyncOutcome::PartialBundleFallback(names) if !names.is_empty() => {
           eprintln!("[data] 包内三件套不全，仅补齐缺失: {} → {}", names.join(", "), bin_dir.display());
         }
-        Ok(BinSyncOutcome::PartialBundleFallback(_)) => {}
+        BinSyncOutcome::PartialBundleFallback(_) => {}
+        },
         Err(e) => eprintln!("[data] 启动同步 BIN 失败（{}）: {e}", bin_dir.display()),
-      }
       }
     }
   }
@@ -874,9 +918,7 @@ pub fn run() {
     .manage(ManagedKernelState {
       child: Arc::new(Mutex::new(child)),
       launchd_managed,
-      bin_dir: persistent_data_dir()
-        .map(|d| d.join("bin"))
-        .unwrap_or_else(|| shutong_upgrade::UpgradePaths::from_env().bin_dir),
+      bin_dir: shutong_upgrade::UpgradePaths::from_env().bin_dir,
       exe_path: exe_abs.clone(),
     })
     .on_window_event(|w, e| {
@@ -1771,6 +1813,60 @@ mod sync_bundle_bins_tests {
             !sentinel.exists(),
             "unmanifested legacy st-kernel must NEVER be executed"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sync_bundle_bins_locked_skips_when_primary_or_secondary_lock_active() {
+        let root = temp_root("sync-locked");
+        let (bundle, bin) = (root.join("bundle"), root.join("bin"));
+        let primary_lock_dir = root.join("primary_lock");
+        let secondary_lock_dir = root.join("secondary_lock");
+        make_bundle(&bundle, b"locked-v1");
+
+        // Primary lock contention skips sync without creating binaries.
+        let (mut primary_guard, _) =
+            shutong_upgrade::acquire_lock(&primary_lock_dir, "apply", "rp-1", 60, true).unwrap();
+        let skipped_primary = sync_bundle_bins_locked(
+            &bundle,
+            &bin,
+            "0.6.238",
+            &primary_lock_dir,
+            &[secondary_lock_dir.join(shutong_upgrade::UPGRADE_LOCK_FILE)],
+        )
+        .unwrap();
+        assert_eq!(skipped_primary, None);
+        assert!(!bin.join("st-kernel").exists());
+        primary_guard.release();
+
+        // Secondary lock active skips sync without creating binaries.
+        let (mut secondary_guard, _) =
+            shutong_upgrade::acquire_lock(&secondary_lock_dir, "apply", "rp-2", 60, true).unwrap();
+        let skipped_secondary = sync_bundle_bins_locked(
+            &bundle,
+            &bin,
+            "0.6.238",
+            &primary_lock_dir,
+            &[secondary_lock_dir.join(shutong_upgrade::UPGRADE_LOCK_FILE)],
+        )
+        .unwrap();
+        assert_eq!(skipped_secondary, None);
+        assert!(!bin.join("st-kernel").exists());
+        secondary_guard.release();
+
+        // Once both locks are free, sync installs and releases the primary lock afterward.
+        let installed = sync_bundle_bins_locked(
+            &bundle,
+            &bin,
+            "0.6.238",
+            &primary_lock_dir,
+            &[secondary_lock_dir.join(shutong_upgrade::UPGRADE_LOCK_FILE)],
+        )
+        .unwrap();
+        assert_eq!(installed, Some(BinSyncOutcome::Installed(BIN_NAMES.to_vec())));
+        assert!(!upgrade_lock_is_active(
+            &primary_lock_dir.join(shutong_upgrade::UPGRADE_LOCK_FILE)
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

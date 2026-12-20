@@ -77,7 +77,8 @@ fn build_local_status(paths: &UpgradePaths, runtime: Option<&Value>) -> (Value, 
     let mf_bid = manifest.as_ref().and_then(|m| m.build_id.as_deref());
     let build_mismatch = matches!((rt_bid, mf_bid), (Some(a), Some(b)) if a != b);
     let ver_mismatch = matches!((rt_ver, mf_ver), (Some(a), Some(b)) if a != b);
-    let consistent = bins_ok && !build_mismatch && !ver_mismatch;
+    let manifest_ok = bins_ok && !build_mismatch && !ver_mismatch;
+    let consistent = runtime.is_some() && manifest_ok;
 
     let kdb = &paths.kernel_db;
     let mdb = &paths.memory_db;
@@ -101,8 +102,8 @@ fn build_local_status(paths: &UpgradePaths, runtime: Option<&Value>) -> (Value, 
         "kernel_schema_version": schema,
         "memory_schema_version": mem_schema,
         "manifest_sync": {
-            "status": if manifest.is_none() { "missing" } else if consistent { "ok" } else { "mismatch" },
-            "bins_consistent": consistent,
+            "status": if manifest.is_none() { "missing" } else if manifest_ok { "ok" } else { "mismatch" },
+            "bins_consistent": manifest_ok,
             "manifest_version": mf_ver,
             "manifest_build_id": mf_bid,
             "bins": bins_map,
@@ -156,6 +157,14 @@ fn probe_runtime_json(ctrl: &MacOsLaunchdController) -> Option<Value> {
         .and_then(|p| serde_json::to_value(p).ok())
 }
 
+fn explicit_cli_base_env() -> Option<String> {
+    std::env::var("ST_CLI_BASE")
+        .or_else(|_| std::env::var("ST_MCP_BASE"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) fn upgrade_cmd(a: &Args) {
     if remote_client_mode() {
         die("`st-cli upgrade` is a host-only operation and cannot run in remote thin-client mode.");
@@ -163,7 +172,8 @@ pub(crate) fn upgrade_cmd(a: &Args) {
     let sub = a.pos(0);
     let as_json = a.flag("json");
     let paths = UpgradePaths::from_env();
-    let ctrl = MacOsLaunchdController::from_env_with_base(Some(&crate::client::base()));
+    let explicit_base = explicit_cli_base_env();
+    let ctrl = MacOsLaunchdController::from_env_with_base(explicit_base.as_deref());
 
     match sub {
         "" | "status" => {
@@ -476,5 +486,77 @@ mod tests {
             let parsed = crate::parse(&[sub.to_string()]);
             assert_eq!(parsed.pos(0), sub);
         }
+    }
+
+    #[test]
+    fn build_local_status_returns_inconsistent_when_kernel_unreachable_even_if_manifest_ok() {
+        let root = std::env::temp_dir().join(format!(
+            "st-cli-upgrade-unreachable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = UpgradePaths::new(root.join("st_home"), root.join("bin"), root.join("backups"));
+        fs::create_dir_all(&paths.st_home).unwrap();
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        for name in BIN_NAMES {
+            fs::write(paths.bin_dir.join(name), format!("bin-{name}")).unwrap();
+        }
+        let bid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        BundleManifest::from_dir(&paths.bin_dir, "0.6.238", Some(bid.to_string()))
+            .unwrap()
+            .unwrap()
+            .write(&paths.bin_dir)
+            .unwrap();
+
+        let (down_val, down_ok) = build_local_status(&paths, None);
+        assert_eq!(down_val["kernel_reachable"], false);
+        assert_eq!(down_val["manifest_sync"]["status"], "ok");
+        assert_eq!(down_val["manifest_sync"]["bins_consistent"], true);
+        assert!(!down_ok, "unreachable kernel must produce exit code 1");
+
+        let runtime = json!({
+            "version": "0.6.238",
+            "build_id": bid,
+            "api_version": 1,
+        });
+        let (up_val, up_ok) = build_local_status(&paths, Some(&runtime));
+        assert_eq!(up_val["kernel_reachable"], true);
+        assert_eq!(up_val["manifest_sync"]["status"], "ok");
+        assert!(up_ok);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launchd_controller_respects_st_kernel_port_when_no_explicit_base() {
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let saved = EnvGuard(
+            ["ST_CLI_BASE", "ST_MCP_BASE", "ST_KERNEL_PORT"]
+                .into_iter()
+                .map(|k| (k, std::env::var_os(k)))
+                .collect(),
+        );
+        std::env::remove_var("ST_CLI_BASE");
+        std::env::remove_var("ST_MCP_BASE");
+        std::env::set_var("ST_KERNEL_PORT", "19431");
+
+        let explicit = explicit_cli_base_env();
+        assert!(explicit.is_none());
+        let ctrl = MacOsLaunchdController::from_env_with_base(explicit.as_deref());
+        assert_eq!(ctrl.runtime_addr, "127.0.0.1:19431");
+
+        let override_ctrl =
+            MacOsLaunchdController::from_env_with_base(Some("http://127.0.0.1:19999"));
+        assert_eq!(override_ctrl.runtime_addr, "127.0.0.1:19999");
+        drop(saved);
     }
 }
