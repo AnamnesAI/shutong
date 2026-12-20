@@ -1948,6 +1948,45 @@ mod t5_cli_contract_tests {
 // 按请求路径双面应答（/mcp 回 JSON-RPC 包壳，/api 回端点 JSON 裸体）；串行测试
 // 惯例 --test-threads=1（release_check 同款），env 用毕即除。
 #[cfg(test)]
+pub(crate) mod test_env {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Crate-wide lock serializing `shutong-cli` tests that mutate or depend on
+    /// process-global environment variables (`ST_CLI_BASE`, `ST_MCP_BASE`,
+    /// `ST_KERNEL_PORT`, `ST_SHUTONG_TOKEN`, `ST_HOME`).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds `ENV_LOCK` for its lifetime and restores all recorded environment
+    /// variables on drop (including unwind on panic).
+    pub(crate) struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        pub(crate) fn lock(keys: &[&'static str]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // Rust runs `Drop::drop` before dropping struct fields, so `_lock`
+            // remains held until every env var has been restored.
+            for (k, v) in self.saved.drain(..).rev() {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod t3_remote_channel_tests {
     use super::*;
     use std::io::{Read, Write};
@@ -2018,14 +2057,10 @@ mod t3_remote_channel_tests {
     /// 的请求导去自己的汇（transport 死亡→die→测试进程整体 exit 2）；T3 期 3 个
     /// env 测试窗口小未引爆，G3 加至 9 个后并行必撞。锁覆盖含 env 清除的整窗。
     fn with_test_base<T>(addr: &std::net::SocketAddr, f: impl FnOnce() -> T) -> T {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::EnvGuard::lock(&["ST_CLI_BASE", "ST_SHUTONG_TOKEN"]);
         std::env::set_var("ST_CLI_BASE", format!("http://{addr}"));
         std::env::set_var("ST_SHUTONG_TOKEN", "t3-unit-test-token");
-        let out = f();
-        std::env::remove_var("ST_CLI_BASE");
-        std::env::remove_var("ST_SHUTONG_TOKEN");
-        out
+        f()
     }
 
     fn remember_body() -> Value {
