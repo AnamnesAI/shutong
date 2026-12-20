@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.6.238-beta.4"
+version = "0.6.238-beta.5"
 description = "A Tauri App"
 authors = ["Shutong Contributors"]
 license = "Apache-2.0"
