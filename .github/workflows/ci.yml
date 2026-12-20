@@ -81,6 +81,13 @@ jobs:
           if cargo_ver != tauri_ver:
               sys.exit(f"Cargo.toml ({cargo_ver}) != tauri.conf.json ({tauri_ver})")
 
+          tauri_cargo = tomllib.loads(
+              Path("desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          )
+          tauri_cargo_ver = tauri_cargo["package"]["version"]
+          if cargo_ver != tauri_cargo_ver:
+              sys.exit(f"Cargo.toml ({cargo_ver}) != desktop/src-tauri/Cargo.toml ({tauri_cargo_ver})")
+
           lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
           expected_pkgs = {
               "shutong-cli",

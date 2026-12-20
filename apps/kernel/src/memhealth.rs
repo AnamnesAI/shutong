@@ -5325,10 +5325,12 @@ mod corroborated_tests {
         seed_mem(&c, "u_single", "单源事实", "unverified", "lib-distill:docC.md", "default", 30);
         c.execute("INSERT INTO links VALUES('u2','u1','confirms','active')", [])
             .unwrap();
+        let future_exp = (chrono::Utc::now() + chrono::Duration::days(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         c.execute(
             "INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at) \
-             VALUES('fu1','unverified','[\"u1\"]','14天未验证','open','2026-11-20T00:00:00Z','2026-12-20T00:00:00Z')",
-            [],
+             VALUES('fu1','unverified','[\"u1\"]','14天未验证','open','2026-11-20T00:00:00Z',?)",
+            [&future_exp],
         )
         .unwrap();
 
@@ -6272,10 +6274,13 @@ mod exp_t8_crystal_bucket_tests {
     fn legacy_archive_ignores_crystals_born_after_bucketing() {
         let h = home("cutoff");
         let big = serde_json::json!((0..200).map(|i| format!("b{i}")).collect::<Vec<_>>()).to_string();
+        let future = chrono::Utc::now() + chrono::Duration::days(1);
+        let future_ts = future.to_rfc3339();
+        let future_day = future.format("%Y-%m-%d").to_string();
         h.mem.execute_batch(&format!(
             "INSERT INTO crystals(id,title,content,mem_ids,score,created_at,updated_at,archived) VALUES
              ('old','分桶前的大结晶','旧正文','{big}',7,'2026-12-01T00:00:00+00:00','2026-12-01',0),
-             ('new','分桶后出的结晶','新正文','{big}',7,'2026-12-20T00:00:00+00:00','2026-12-20',0);")).unwrap();
+             ('new','分桶后出的结晶','新正文','{big}',7,'{future_ts}','{future_day}',0);")).unwrap();
         let d = crystal_legacy_archive(false, false).unwrap();
         assert_eq!(d["crystals"], 2, "还没分桶时在册的全算: {d}");
         crystal_buckets_save(&h.mem, &[vec![1.0, 0.0]], &[1]).unwrap();

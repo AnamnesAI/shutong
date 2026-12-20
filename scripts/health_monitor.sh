@@ -4,8 +4,9 @@
 # 主探测：127.0.0.1:8431/api/v2/health/metrics（带机器 CLI 令牌）。
 # 令牌缺失或轮换窗口内降级探测鉴权豁免面 /api/auth/status（liveness 语义）。
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-URL="http://127.0.0.1:8431/api/v2/health/metrics"
-FALLBACK_URL="http://127.0.0.1:8431/api/auth/status"
+KERNEL_URL="${ST_KERNEL_URL:-http://127.0.0.1:${ST_KERNEL_PORT:-8431}}"
+URL="${KERNEL_URL}/api/v2/health/metrics"
+FALLBACK_URL="${KERNEL_URL}/api/auth/status"
 TOKEN_FILE="$HOME/.shutong/cli_token"
 STATE_FILE="$ROOT/data/.health-state"
 ALERT_DIR="${ST_ALERT_DIR:-$HOME/.shutong/alerts}"

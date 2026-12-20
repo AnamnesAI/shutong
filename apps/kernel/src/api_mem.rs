@@ -7365,16 +7365,22 @@ mod dup_cluster_http_tests {
                status TEXT DEFAULT 'open', created_at TEXT, expires_at TEXT DEFAULT '',
                deferred_until TEXT DEFAULT '');
              CREATE TABLE audit_log(
-               ts TEXT, user TEXT, action TEXT, target_id TEXT, details TEXT);
-             INSERT INTO memories(id,title,content,space_id) VALUES
-               ('m1','中心A','正文1','alpha'),
-               ('m2','旁支B','正文2','alpha'),
-               ('m3','旁支C','正文3','alpha'),
-               ('b1','他域D','正文4','beta');
-             INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at) VALUES
-               ('f1','duplicate','[\"m1\",\"m2\"]','疑似重复（相似度 0.91）','open','2026-12-01T00:00:00+00:00','2026-12-31T00:00:00+00:00'),
-               ('f2','duplicate','[\"m1\",\"m3\"]','疑似重复（相似度 0.90）','open','2026-12-01T01:00:00+00:00','2026-12-31T00:00:00+00:00'),
-               ('fb','duplicate','[\"m1\",\"b1\"]','疑似重复（相似度 0.91）','open','2026-12-01T02:00:00+00:00','2026-12-31T00:00:00+00:00');",
+               ts TEXT, user TEXT, action TEXT, target_id TEXT, details TEXT);",
+        )
+        .unwrap();
+        let future_exp = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+        conn.execute_batch(
+            &format!(
+                "INSERT INTO memories(id,title,content,space_id) VALUES
+                   ('m1','中心A','正文1','alpha'),
+                   ('m2','旁支B','正文2','alpha'),
+                   ('m3','旁支C','正文3','alpha'),
+                   ('b1','他域D','正文4','beta');
+                 INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at) VALUES
+                   ('f1','duplicate','[\"m1\",\"m2\"]','疑似重复（相似度 0.91）','open','2026-12-01T00:00:00+00:00','{future_exp}'),
+                   ('f2','duplicate','[\"m1\",\"m3\"]','疑似重复（相似度 0.90）','open','2026-12-01T01:00:00+00:00','{future_exp}'),
+                   ('fb','duplicate','[\"m1\",\"b1\"]','疑似重复（相似度 0.91）','open','2026-12-01T02:00:00+00:00','{future_exp}');"
+            ),
         )
         .unwrap();
         std::fs::write(
