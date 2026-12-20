@@ -722,3 +722,19 @@ st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多�
 | entities | —（详情/合并/删除无对应工具） | GET /api/entity_detail 等 | 预演-执行两段式为 CLI 通道；MCP 侧相近只读为 entity_search（GET /api/graph，实体图快照） |
 
 另有仅存在于 MCP 工具面、无 st-cli 命令对应的常用工具：memory_link（记忆关系边写入）、memory_relation_suggest（关系建议）、memories_recent（最近记忆列表）、fs_find / fs_write（记忆树文件系统面）、context_pack（上下文打包）、impact_scan（变更→影响面：从 diff 抽代码锚点反查现行记忆与规则，open=true 挂 impact 复核票）、follow_up（跟进项）、related_entities（图谱桥）、topics_list、ontology_read、artifact_create / artifact_update / artifacts_list（产物面）。
+
+### `st-cli upgrade`（本机升级与双回滚）
+
+本机运维专用命令族，用于查看版本一致性、执行零副作用预检、原子升级并自动生成冷快照还原点，以及按 Schema 门禁回退。详见 [版本更新与双回滚设计](/UPGRADE-BACKUP-RESTORE)。
+
+```bash
+st-cli upgrade status [--json]
+st-cli upgrade check [--channel stable|beta] [--feed <url-or-file>] [--json]
+st-cli upgrade preflight --from-dir <dir> [--allow-downgrade] [--json]
+st-cli upgrade apply --from-dir <dir> [--allow-downgrade] [--channel stable|beta] [--json]
+st-cli upgrade list [--json]
+st-cli upgrade rollback <id> [--mode bin-only|bin-and-data] [--yes] [--force] [--json]
+st-cli upgrade prune [--keep 3] [--dry-run] [--json]
+```
+
+退出码约定：`0` 成功，`2` 预检拦截，`10` 失败已自动回滚，`20` 需人工介入。

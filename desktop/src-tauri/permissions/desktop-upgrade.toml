@@ -1,0 +1,24 @@
+# Desktop-only upgrade, restore-point, and backup commands (local 127.0.0.1:8431 origin only;
+# see capabilities/default.json remote.urls — never add to capabilities/android.json).
+[[permission]]
+identifier = "allow-read-desktop-upgrade"
+description = "Allow the local desktop UI to read upgrade status, restore points, feeds, preflight reports, and backup status."
+commands.allow = [
+  "upgrade_get_status",
+  "upgrade_list_restore_points",
+  "upgrade_check",
+  "upgrade_preflight",
+  "backup_get_status",
+  "backup_verify_latest",
+]
+
+[[permission]]
+identifier = "allow-manage-desktop-upgrade"
+description = "Allow explicit desktop UI actions to manage update channels, upgrades, rollbacks, restore points, and local backups."
+commands.allow = [
+  "upgrade_set_channel",
+  "upgrade_apply",
+  "upgrade_rollback",
+  "upgrade_delete_restore_point",
+  "backup_run_now",
+]

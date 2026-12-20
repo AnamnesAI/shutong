@@ -202,8 +202,11 @@ echo "{marker}"
         skip_proc=True,
     ):
         env = os.environ.copy()
+        sandbox_root = os.path.dirname(self.bk_dir)
         env.update(
             {
+                "ST_HOME": os.path.join(sandbox_root, "st_home"),
+                "ST_DEPLOY_LOCK_DIR": os.path.join(sandbox_root, "upgrade_locks"),
                 "ST_DEPLOY_SRC": src or self.src_new,
                 "ST_DEPLOY_BIN": self.bin_dir,
                 "ST_DEPLOY_BK": self.bk_dir,
@@ -591,6 +594,50 @@ exit 0
         self.assertEqual(mf["version"], NEW_VER)
         self.assertEqual(mf["build_id"], NEW_BID)
         self.assertFalse(os.path.exists(self.touched))
+
+    # 15. Active .upgrade.lock blocks concurrent --apply; lock is removed on exit
+    def test_15_upgrade_lock_blocks_and_cleans_up(self):
+        lock_dir = os.path.join(self.sb, "upgrade-locks")
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_file = os.path.join(lock_dir, ".upgrade.lock")
+        now_ep = int(__import__("time").time())
+        with open(lock_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "pid": os.getpid(),
+                    "owner": "concurrent-test",
+                    "operation": "apply",
+                    "restore_point_id": "rp-1",
+                    "started_at": now_ep,
+                    "expires_at": now_ep + 300,
+                },
+                f,
+            )
+        r_blocked = self._run(
+            old_ver="0.6.236",
+            args=("--apply",),
+            env_extra={"ST_DEPLOY_LOCK_DIR": lock_dir},
+        )
+        self.assertNotEqual(r_blocked.returncode, 0)
+        self.assertIn(".upgrade.lock is held by active pid=", r_blocked.stdout)
+        self.assertTrue(os.path.exists(lock_file))
+        os.remove(lock_file)
+
+        r_ok = self._run(
+            old_ver="0.6.236",
+            args=("--apply",),
+            env_extra={
+                "ST_DEPLOY_LOCK_DIR": lock_dir,
+                "ST_DEPLOY_CUR_RUNTIME": json.dumps(
+                    {"api_version": 1, "version": "0.6.236", "build_id": OLD_BID}
+                ),
+                "ST_DEPLOY_RUNTIME": json.dumps(
+                    {"api_version": 1, "version": NEW_VER, "build_id": NEW_BID}
+                ),
+            },
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertFalse(os.path.exists(lock_file))
 
 
 if __name__ == "__main__":

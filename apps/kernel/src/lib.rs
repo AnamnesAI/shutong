@@ -1667,6 +1667,7 @@ pub(crate) async fn serve() {
         .route("/api/v2/review/unverified", get(review_unverified_api))
         .route("/api/v2/review/confirm_batch", post(review_confirm_batch_api))
         .route("/api/v2/health/metrics", get(health_metrics_api))
+        .route("/api/v2/upgrade/status", get(http::upgrade::upgrade_status_api))
         .route("/api/v2/integrations", get(integrations_api))
         .route("/api/v2/integrations/doctor", get(integrations_doctor_api))
         .route("/api/v2/threads/{file}/messages", get(thread_messages_api))

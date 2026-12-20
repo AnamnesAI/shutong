@@ -26,6 +26,7 @@ path = "src/bin/llmprobe.rs"
 shutong-home = { workspace = true }
 shutong-session = { workspace = true }
 shutong-client = { workspace = true }
+shutong-upgrade = { workspace = true }
 rusqlite = { workspace = true }
 llama-cpp-2 = "0.1"
 # Engine log routing (src/engine_log.rs) calls llama_log_set directly; llama-cpp-2

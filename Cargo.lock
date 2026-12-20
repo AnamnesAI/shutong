@@ -2381,6 +2381,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
 name = "seq-macro"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2508,6 +2514,7 @@ dependencies = [
  "shutong-client",
  "shutong-home",
  "shutong-session",
+ "shutong-upgrade",
 ]
 
 [[package]]
@@ -2545,6 +2552,7 @@ dependencies = [
  "shutong-client",
  "shutong-home",
  "shutong-session",
+ "shutong-upgrade",
  "tokenizers 0.21.4",
  "tokio",
  "tower",
@@ -2566,6 +2574,19 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "shutong-upgrade"
+version = "0.6.238-beta.4"
+dependencies = [
+ "chrono",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shutong-home",
 ]
 
 [[package]]

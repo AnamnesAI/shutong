@@ -2,8 +2,8 @@
 
 > 本文档由 `scripts/gen_api_inventory.py` 自动从 `apps/kernel/src/lib.rs` 路由表与 `crates/shutong-client/src/mcp_tools.rs` 提取生成。
 
-- **`.route(...)` 注册数**：**289**
-- **方法 × 路径总行数**：**305**（同一路径支持多个 HTTP 方法时分列）
+- **`.route(...)` 注册数**：**290**
+- **方法 × 路径总行数**：**306**（同一路径支持多个 HTTP 方法时分列）
 - **MCP 工具映射数**：**53**（详见文末 MCP 映射表与 [MCP-RUST-DESIGN.md](MCP-RUST-DESIGN.md)）
 - **默认监听地址**：`http://127.0.0.1:8431`（可通过 `ST_KERNEL_PORT` / `ST_KERNEL_BIND` 覆盖）
 - **鉴权策略**：除前端静态壳（`/ui/*`）、登录初始化入口（`/api/auth/status`、`/api/auth/init`、`/api/auth/login`）、一次性配对兑换、`/updater/*` 与本地 `/docs` 外，全部接口默认校验 `x-shutong-key` / 会话凭据。
@@ -275,7 +275,7 @@
 | `POST` | `/api/sync/blob/{id}/complete` | `sync_blob_complete_api` | 内部/预留 |
 | `GET` | `/api/sync/blob/{id}/status` | `sync_blob_status_api` | 内部/预留 |
 
-## 系统、认证、模型与基建（83）
+## 系统、认证、模型与基建（84）
 
 | 方法 | 路径 | 处理函数 | 已知消费方 |
 |---|---|---|---|
@@ -288,6 +288,7 @@
 | `GET` | `/api/v2/objects/resolve` | `object_resolve_api` | UI |
 | `GET` | `/api/v2/asof/joint` | `asof_joint_api` | 内部/预留 |
 | `GET` | `/api/v2/health/metrics` | `health_metrics_api` | UI |
+| `GET` | `/api/v2/upgrade/status` | `http::upgrade::upgrade_status_api` | UI |
 | `GET` | `/api/v2/integrations` | `integrations_api` | UI |
 | `GET` | `/api/v2/threads/{file}/messages` | `thread_messages_api` | 内部/预留 |
 | `GET` | `/api/v2/threads/{file}/derivations` | `thread_derivations_api` | 内部/预留 |

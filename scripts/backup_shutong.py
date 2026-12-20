@@ -48,9 +48,16 @@ import tempfile
 import time
 
 HOME = os.path.expanduser("~")
-SRC_HOME = os.path.join(HOME, ".shutong")
-SRC_CORPUS = os.path.join(HOME, "corpus")
-LOCAL = os.path.join(HOME, "Backups", "shutong")
+_ST_HOME_ENV = os.environ.get("ST_HOME", "").strip()
+SRC_HOME = os.path.abspath(_ST_HOME_ENV) if _ST_HOME_ENV else os.path.join(HOME, ".shutong")
+SRC_CORPUS = (
+    os.path.join(os.path.dirname(SRC_HOME), "corpus")
+    if _ST_HOME_ENV
+    else os.path.join(HOME, "corpus")
+)
+_BACKUPS_ENV = os.environ.get("ST_BACKUPS_DIR", "").strip()
+LOCAL = os.path.abspath(_BACKUPS_ENV) if _BACKUPS_ENV else os.path.join(HOME, "Backups", "shutong")
+BACKUP_SKIPPED_LOCK_EXIT_CODE = 75
 SETS = {"daily": ["memory.db"], "kernel": ["kernel.db"]}
 EXTRAS = ["config.json", "ontology.json", "eval", "wiki", "briefing-*.md"]   # daily 顺带的设置类文件与简报历史；凭据一律不在此列
 RETENTION = {"daily": 30, "kernel": 4}
@@ -354,7 +361,33 @@ def prune(kind):
 
 # 子命令 ----------
 
+def upgrade_lock_active(src_home=None):
+    """Return True if an active, unexpired `.upgrade.lock` exists for a live PID."""
+    base = src_home or SRC_HOME
+    lock_path = os.path.join(base, "backups", "upgrades", ".upgrade.lock")
+    if not os.path.isfile(lock_path):
+        return False
+    try:
+        with open(lock_path, encoding="utf-8") as f:
+            info = json.load(f)
+        if not isinstance(info, dict):
+            return False
+        pid = int(info.get("pid", 0))
+        expires_at = float(info.get("expires_at", 0))
+        if pid <= 0 or expires_at <= time.time():
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def cmd_run(a):
+    if upgrade_lock_active(SRC_HOME):
+        log("run：skipped_upgrade_lock（检测到有效 .upgrade.lock，升级进行中，跳过本轮备份）")
+        return BACKUP_SKIPPED_LOCK_EXIT_CODE if a.force else 0
     os.makedirs(LOCAL, mode=0o700, exist_ok=True)
     lock = open(os.path.join(LOCAL, ".lock"), "a")
     try:

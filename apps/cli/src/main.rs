@@ -21,6 +21,7 @@ mod hook;
 mod questions;
 mod setup;
 mod token;
+mod upgrade;
 mod watch;
 
 use serde_json::{json, Value};
@@ -269,10 +270,10 @@ pub(crate) struct Args { pos: Vec<String>, opts: Vec<(String, Option<String>)> }
 /// trim 入列——`search --trim 查询词` 旧形态把查询词吞成 trim 的值
 /// （query 只剩空串 usage 报错），是吞值 bug 非有人依赖的行为；--trim 在全部消费点
 /// （search .flag("trim")）均为布尔语义，入列后解析行为修复（behavior fix）。
-const BOOL_FLAGS: &[&str] = &["admin", "apply", "archived", "backlog", "deep", "delete",
+const BOOL_FLAGS: &[&str] = &["admin", "allow-downgrade", "apply", "archived", "backlog", "deep", "delete",
     "dry-run", "execute", "export", "export-questions", "force", "fresh", "frozen", "full", "json", "llm",
     "local", "lock-model", "no-ghosts", "no-noise", "no-retitle", "once", "rebuild", "redact", "repin", "rerank", "run", "timing", "trim",
-    "trap-lenient", "trend", "verbose", "viewer", "zip"];
+    "trap-lenient", "trend", "verbose", "viewer", "yes", "zip"];
 
 // ═══ ：全局 flag 注册表——未知 flag 运行时告警的事实源 ═══
 //
@@ -297,15 +298,15 @@ const BOOL_FLAGS: &[&str] = &["admin", "apply", "archived", "backlog", "deep", "
 // 注：--trim 由 search 消费——C2 当时红线不动 BOOL_FLAGS 仅登记注册表；C6 定性吞值为
 // bug 并入列白名单（见 BOOL_FLAGS 注）。
 const KNOWN_FLAGS: &[&str] = &[
-    "accept", "admin", "agents", "apply", "archive", "archived", "backlog", "budget", "confirm", "cursor",
+    "accept", "admin", "agents", "allow-downgrade", "apply", "archive", "archived", "backlog", "budget", "channel", "confirm", "cursor",
     "days", "deep", "delete", "dir", "dry-run", "event", "event-date", "execute", "export",
-    "export-questions", "feedback", "file", "force", "format", "fresh", "frozen", "full", "id", "ignore",
+    "export-questions", "feed", "feedback", "file", "force", "format", "fresh", "from-dir", "frozen", "full", "id", "ignore",
     "importance", "input", "interval", "json", "keep", "key", "kind", "labels", "limit", "llm", "local",
     "lock-model", "max-age-days", "max-tokens", "merge", "mode", "mrl", "n", "no-ghosts", "no-noise", "no-retitle", "note", "on-dup",
     "once", "out", "output", "params", "profile", "quiet", "rating", "rebuild", "recent", "redact",
     "register-expected", "reject", "repin", "resolve", "rerank", "restore", "run", "scope", "server", "set",
     "since", "sort", "source-ref", "space", "spaces", "text", "timing", "title", "token", "tool", "top-n",
-    "trap-lenient", "trend", "trim", "type", "verbose", "viewer", "zip",
+    "trap-lenient", "trend", "trim", "type", "verbose", "viewer", "yes", "zip",
 ];
 
 /// 未知 flag 警告生成（纯函数便于测）——对收到的每个 flag 名（parse 收进 opts 的
@@ -478,6 +479,9 @@ const COMMANDS: &[CmdDoc] = &[
     CmdDoc { name: "serve", group: "接入与运维", brief: "已退役占位：内核即全服务",
         detail: "【用途】历史命令占位，已退役。\n【参数】无参数，执行即报错退出。\n【语义定义】内核即全服务：App 启动即得 8431 端口；远程 MCP 走 /mcp 域名通道，无需独立 serve。\n【注意】保留命令名只为给老脚本明确报错指引。",
         example: "st-cli serve（恒报错：见退役提示）" },
+    CmdDoc { name: "upgrade", group: "接入与运维", brief: "本机升级、冷快照还原点与双回滚",
+        detail: "【用途】本机运维升级生命周期管理：版本一致性查看、通道检查、零副作用预检、原子升级与自动/手动双回滚。\n【参数】status [--json]；check [--channel stable|beta] [--feed <url-or-file>] [--json]；preflight --from-dir <dir> [--allow-downgrade] [--json]；apply --from-dir <dir> [--allow-downgrade] [--channel stable|beta] [--json]；list [--json]；rollback <id> [--mode bin-only|bin-and-data] [--yes] [--force] [--json]；prune [--keep 3] [--dry-run] [--json]。\n【语义定义】仅限本机主机形态使用（远程薄客户端预检拦截）；退出码 0=成功，2=预检拦截，10=失败已自动回滚，20=需人工介入。\n【注意】bin-and-data 手动回退必须传 --yes，且执行前会自动创建 pre-rollback 保护快照。",
+        example: "st-cli upgrade status --json\nst-cli upgrade preflight --from-dir ./target/release\nst-cli upgrade list" },
     CmdDoc { name: "skill", group: "接入与运维", brief: "技能列表/新增/删除/同步 AGENTS.md",
         detail: "【用途】团队技能的增删查与同步到宿主指令文件。\n【参数】list；add <技能名> --file <正文文件>（正文非空校验）；drop <名|id>（按名自动解析 id）；sync [--agents PATH]。\n【语义定义】list 走 GET /api/skill_list（含启用态图符）；add/drop 写命令 ok:false 报错退出；sync 把启用技能写成 AGENTS.md 托管区块（SHUTONG:SKILLS 标记幂等替换），缺省宿主按 ST_HOME/cwd 推导 + openclaw 约定路径，--agents 显式指定。技能面属运维域（sync 写内核主机侧宿主文件，主机路径语义跨机不成立），远程薄客户端形态预检拦截（退出码 2），请在本机内核形态使用。\n【注意】sync 单宿主写失败会逐条列出原因。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
         example: "st-cli skill list\nst-cli skill add 评审七步法 --file ./skill.md" },
@@ -1655,6 +1659,8 @@ fn main() {
 
         "hook" => hook_cmd(&a),
 
+        "upgrade" => upgrade::upgrade_cmd(&a),
+
         other => die(&format!("未知命令: {other}——st-cli help 查看全部命令")),
     }
 }
@@ -1791,14 +1797,14 @@ mod t5_cli_contract_tests {
     #[test]
     fn help_all_lists_every_command() {
         let out = render_help_all();
-        assert_eq!(COMMANDS.len(), 35, "注册表须 35 条全量");
+        assert_eq!(COMMANDS.len(), 36, "注册表须 36 条全量");
         let expected: Vec<&str> = [
             "remember", "recall", "improve", "forget", "pending", "review", "flags", "evolve",
             "search", "graph", "kg", "wiki", "wiki-export", "crystal", "extract", "audit", "briefing",
             "doc-new", "doc-write", "doc-link", "doc-unlink",
             "sessions", "hook",
             "queue",
-            "setup", "token", "connect", "doctor", "verify", "serve", "skill", "export", "ingest", "eval", "entities",
+            "setup", "token", "connect", "doctor", "verify", "serve", "upgrade", "skill", "export", "ingest", "eval", "entities",
         ].to_vec();
         // 命令行 = 恰好两空格缩进开头（组头「── 域 ──」/顶行/尾行均不匹配）
         let listed: Vec<&str> = out.lines()
@@ -1926,7 +1932,7 @@ mod t5_cli_contract_tests {
             assert!(!c.example.trim().is_empty(), "{} 的 example 不得为空", c.name);
             assert!(c.brief.chars().count() <= 30, "{} 的 brief 须 ≤30 字: {}", c.name, c.brief);
         }
-        assert_eq!(COMMANDS.len(), 35);
+        assert_eq!(COMMANDS.len(), 36);
     }
 }
 
@@ -2633,6 +2639,7 @@ mod c2_unknown_flag_tests {
         ("questions.rs", include_str!("questions.rs")),
         ("setup.rs", include_str!("setup.rs")),
         ("token.rs", include_str!("token.rs")),
+        ("upgrade.rs", include_str!("upgrade.rs")),
     ];
 
     /// 字面量调用点扫描（test-local：needle 经 format! 拼装，避免扫描器源码里的

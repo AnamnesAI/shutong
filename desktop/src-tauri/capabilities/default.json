@@ -22,6 +22,8 @@
     "allow-install-desktop-update",
     "allow-write-client-config",
     "allow-restart-app",
+    "allow-read-desktop-upgrade",
+    "allow-manage-desktop-upgrade",
     "updater:default",
     "autostart:default"
   ]

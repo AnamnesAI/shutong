@@ -586,6 +586,105 @@ else
 fi
 [ "$APPLY" -eq 1 ] || { say "DRY-RUN：前置校验全部通过，未改动任何生产文件（加 --apply 执行）"; exit 0; }
 
+LOCK_DIR="${ST_DEPLOY_LOCK_DIR:-${ST_HOME:-$HOME/.shutong}/backups/upgrades}"
+LOCK_FILE="$LOCK_DIR/.upgrade.lock"
+LOCK_CTL="$LOCK_DIR/.upgrade.lock.ctl"
+LOCK_ACQUIRED=0
+release_upgrade_lock() {
+  if [ "$LOCK_ACQUIRED" -eq 1 ] && [ -f "$LOCK_FILE" ]; then
+    python3 - "$LOCK_FILE" "$$" <<'PY' >/dev/null 2>&1 || true
+import json, os, sys
+path, my_pid = sys.argv[1], int(sys.argv[2])
+try:
+    with open(path, encoding="utf-8") as f:
+        info = json.load(f)
+    if isinstance(info, dict) and int(info.get("pid", 0)) == my_pid:
+        os.remove(path)
+except Exception:
+    pass
+PY
+  fi
+}
+acquire_upgrade_lock() {
+  mkdir -p "$LOCK_DIR"
+  chmod 700 "$LOCK_DIR" 2>/dev/null || true
+  python3 - "$LOCK_FILE" "$LOCK_CTL" "$$" <<'PY' || exit 1
+import fcntl, json, os, sys, time
+path, ctl_path, my_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
+now = int(time.time())
+ctl_fd = os.open(ctl_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(ctl_fd, fcntl.LOCK_EX)
+    if os.path.exists(path):
+        stale = False
+        try:
+            with open(path, encoding="utf-8") as f:
+                info = json.load(f)
+            if not isinstance(info, dict):
+                stale = True
+            else:
+                pid = int(info.get("pid", 0))
+                exp = int(info.get("expires_at", 0))
+                alive = False
+                if pid > 0 and exp > now:
+                    try:
+                        os.kill(pid, 0)
+                        alive = True
+                    except PermissionError:
+                        alive = True
+                    except OSError:
+                        alive = False
+                if alive:
+                    print(f"⛔ .upgrade.lock is held by active pid={pid} ({info.get('operation', 'unknown')})")
+                    sys.exit(1)
+                stale = True
+        except SystemExit:
+            raise
+        except Exception:
+            try:
+                stale = (time.time() - os.path.getmtime(path)) >= 2.0
+            except OSError:
+                stale = True
+            if not stale:
+                print("⛔ .upgrade.lock is freshly created and unreadable; retry shortly")
+                sys.exit(1)
+        if stale:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    payload = {
+        "pid": my_pid,
+        "owner": "deploy_kernel.sh",
+        "operation": "apply",
+        "restore_point_id": "",
+        "started_at": now,
+        "expires_at": now + 600,
+    }
+    tmp = f"{path}.tmp.{my_pid}.{time.time_ns()}"
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+finally:
+    os.close(ctl_fd)
+PY
+  LOCK_ACQUIRED=1
+  trap release_upgrade_lock EXIT
+  trap 'release_upgrade_lock; exit 130' INT
+  trap 'release_upgrade_lock; exit 143' TERM
+}
+acquire_upgrade_lock
+
 TS=$(date +%Y%m%d-%H%M%S)
 mkdir -p "$BK"
 say "① 备份旧三件套 → $(backup_zip)"
