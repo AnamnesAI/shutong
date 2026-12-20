@@ -66,7 +66,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.6.238-beta.6"
+version = "0.6.238-beta.7"
 dependencies = [
  "log",
  "semver",
@@ -3280,11 +3280,11 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shutong-home"
-version = "0.6.238-beta.6"
+version = "0.6.238-beta.7"
 
 [[package]]
 name = "shutong-upgrade"
-version = "0.6.238-beta.6"
+version = "0.6.238-beta.7"
 dependencies = [
  "chrono",
  "libc",
