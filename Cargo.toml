@@ -13,7 +13,7 @@ default-members = ["apps/kernel", "apps/cli", "apps/mcp"]
 exclude = ["desktop/src-tauri"]
 
 [workspace.package]
-version = "0.6.238-beta.4"
+version = "0.6.238-beta.5"
 edition = "2021"
 license = "Apache-2.0"
 
