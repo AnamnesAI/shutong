@@ -208,6 +208,152 @@ pub struct ChannelFeed {
     pub artifacts: BTreeMap<String, FeedArtifact>,
 }
 
+pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/AnamnesAI/shutong/releases?per_page=20";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedGitHubFeed {
+    pub feed: ChannelFeed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseItem {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", s[..end].trim_end())
+}
+
+/// Parse GitHub Releases API JSON array into a `ChannelFeed` matching the selected channel.
+///
+/// `Stable` selects the highest-precedence non-prerelease, non-draft SemVer release.
+/// `Beta` selects the highest-precedence non-draft SemVer release (prerelease or stable).
+pub fn parse_github_releases_feed(
+    body: &[u8],
+    channel: Channel,
+    current_schema: i32,
+) -> Result<Option<ParsedGitHubFeed>, String> {
+    let releases: Vec<GitHubReleaseItem> = serde_json::from_slice(body)
+        .map_err(|e| format!("Failed to parse GitHub Releases JSON: {e}"))?;
+
+    let mut best: Option<(Version, GitHubReleaseItem)> = None;
+    for rel in releases {
+        if rel.draft {
+            continue;
+        }
+        if channel == Channel::Stable && rel.prerelease {
+            continue;
+        }
+        let raw_ver = rel.tag_name.trim();
+        let stripped = raw_ver.strip_prefix('v').unwrap_or(raw_ver);
+        let Ok(ver) = Version::parse(stripped) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_ver, _)) => ver.cmp_precedence(best_ver) == Ordering::Greater,
+        };
+        if replace {
+            best = Some((ver, rel));
+        }
+    }
+
+    let Some((best_ver, rel)) = best else {
+        return Ok(None);
+    };
+
+    let schema = if current_schema > 0 {
+        current_schema
+    } else {
+        crate::CURRENT_KNOWN_SCHEMA_VERSION
+    };
+    let mut release_notes = BTreeMap::new();
+    if let Some(note) = rel.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let capped = truncate_utf8_bytes(note, 2000);
+        release_notes.insert("en".to_string(), capped.clone());
+        release_notes.insert("zh".to_string(), capped);
+    }
+
+    let mut artifacts: BTreeMap<String, FeedArtifact> = BTreeMap::new();
+    for asset in rel.assets {
+        let name = asset.name.as_str();
+        if name.starts_with("Shutong_") && name.ends_with("_aarch64.dmg") {
+            let entry = artifacts.entry("darwin-arm64".to_string()).or_insert(FeedArtifact {
+                desktop_url: None,
+                bundle_url: None,
+                sha256: String::new(),
+                signature: None,
+            });
+            entry.desktop_url = Some(asset.browser_download_url);
+        } else if name.starts_with("shutong-macos-arm64-") && name.ends_with(".tar.gz") {
+            let entry = artifacts.entry("darwin-arm64".to_string()).or_insert(FeedArtifact {
+                desktop_url: None,
+                bundle_url: None,
+                sha256: String::new(),
+                signature: None,
+            });
+            entry.bundle_url = Some(asset.browser_download_url);
+        } else if name.starts_with("shutong-linux-x86_64-") && name.ends_with(".tar.gz") {
+            let entry = artifacts.entry("linux-x86_64".to_string()).or_insert(FeedArtifact {
+                desktop_url: None,
+                bundle_url: None,
+                sha256: String::new(),
+                signature: None,
+            });
+            entry.bundle_url = Some(asset.browser_download_url);
+        }
+    }
+
+    let feed = ChannelFeed {
+        manifest_version: 1,
+        channel: if rel.prerelease {
+            Channel::Beta
+        } else {
+            Channel::Stable
+        },
+        version: best_ver.to_string(),
+        build_id: String::new(),
+        published_at: rel.published_at.unwrap_or_default(),
+        min_schema_version: schema,
+        target_schema_version: schema,
+        release_notes,
+        artifacts,
+    };
+
+    Ok(Some(ParsedGitHubFeed {
+        feed,
+        release_url: rel.html_url,
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionKind {
@@ -295,8 +441,18 @@ pub fn evaluate_channel_transition(
     }
 
     if ord == Ordering::Equal {
+        let feed_bid = feed.build_id.trim();
+        if feed_bid.is_empty() {
+            return TransitionDecision {
+                allowed: true,
+                requires_confirmation: false,
+                requires_data_rollback: false,
+                kind: TransitionKind::UpToDate,
+                reason: "Already running this version".to_string(),
+            };
+        }
         let same_build = current_build_id
-            .map(|bid| bid.trim() == feed.build_id.trim())
+            .map(|bid| bid.trim() == feed_bid)
             .unwrap_or(false);
         if same_build {
             return TransitionDecision {
@@ -577,5 +733,96 @@ mod tests {
         fs::write(dir.join("st-cli"), b"tampered").unwrap();
         assert!(read_back.verify_dir(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_github_releases_filters_channels_drafts_and_maps_assets() {
+        let payload = br#"[
+            {
+                "tag_name": "v0.6.239-beta.1",
+                "draft": true,
+                "prerelease": true,
+                "published_at": "2026-12-21T00:00:00Z",
+                "html_url": "https://github.com/AnamnesAI/shutong/releases/tag/v0.6.239-beta.1",
+                "body": "Draft notes",
+                "assets": []
+            },
+            {
+                "tag_name": "not-a-semver",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.6.238-beta.6",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-20T18:01:37Z",
+                "html_url": "https://github.com/AnamnesAI/shutong/releases/tag/v0.6.238-beta.6",
+                "body": "Beta 6 notes",
+                "assets": [
+                    {
+                        "name": "Shutong_0.6.238-beta.6_aarch64.dmg",
+                        "browser_download_url": "https://example.com/Shutong_0.6.238-beta.6_aarch64.dmg"
+                    },
+                    {
+                        "name": "shutong-macos-arm64-v0.6.238-beta.6.tar.gz",
+                        "browser_download_url": "https://example.com/shutong-macos-arm64-v0.6.238-beta.6.tar.gz"
+                    },
+                    {
+                        "name": "shutong-linux-x86_64-v0.6.238-beta.6.tar.gz",
+                        "browser_download_url": "https://example.com/shutong-linux-x86_64-v0.6.238-beta.6.tar.gz"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.6.238-beta.5",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-20T16:53:23Z",
+                "html_url": "https://github.com/AnamnesAI/shutong/releases/tag/v0.6.238-beta.5",
+                "body": "Beta 5 notes",
+                "assets": []
+            }
+        ]"#;
+
+        let stable = parse_github_releases_feed(payload, Channel::Stable, 12).unwrap();
+        assert!(stable.is_none());
+
+        let beta = parse_github_releases_feed(payload, Channel::Beta, 12)
+            .unwrap()
+            .expect("should pick beta.6");
+        assert_eq!(beta.feed.version, "0.6.238-beta.6");
+        assert_eq!(beta.feed.channel, Channel::Beta);
+        assert!(beta.feed.build_id.is_empty());
+        assert_eq!(
+            beta.release_url.as_deref(),
+            Some("https://github.com/AnamnesAI/shutong/releases/tag/v0.6.238-beta.6")
+        );
+        assert_eq!(beta.feed.min_schema_version, 12);
+        assert_eq!(beta.feed.release_notes.get("en").map(String::as_str), Some("Beta 6 notes"));
+        assert_eq!(
+            beta.feed.artifacts["darwin-arm64"].desktop_url.as_deref(),
+            Some("https://example.com/Shutong_0.6.238-beta.6_aarch64.dmg")
+        );
+        assert_eq!(
+            beta.feed.artifacts["darwin-arm64"].bundle_url.as_deref(),
+            Some("https://example.com/shutong-macos-arm64-v0.6.238-beta.6.tar.gz")
+        );
+        assert_eq!(
+            beta.feed.artifacts["linux-x86_64"].bundle_url.as_deref(),
+            Some("https://example.com/shutong-linux-x86_64-v0.6.238-beta.6.tar.gz")
+        );
+
+        let same_empty_bid = evaluate_channel_transition(
+            Channel::Beta,
+            "0.6.238-beta.6",
+            Some(BID_A),
+            12,
+            &beta.feed,
+        );
+        assert!(same_empty_bid.allowed);
+        assert_eq!(same_empty_bid.kind, TransitionKind::UpToDate);
+        assert_eq!(same_empty_bid.reason, "Already running this version");
     }
 }

@@ -35,6 +35,32 @@ export type RestorePointSummary = {
   protected_reason?: string | null
 }
 
+export type BackupTaskSnapshot = {
+  run_id: number
+  running: boolean
+  kind?: string | null
+  started_at_unix?: number | null
+  finished_at_unix?: number | null
+  stage: 'idle' | 'starting' | 'daily' | 'kernel' | 'finishing' | 'done' | 'skipped' | 'failed'
+  percent: number
+  latest_line: string
+  ok?: boolean | null
+  skipped: boolean
+  exit_code?: number | null
+  error?: string | null
+}
+
+export type BackupRunStartResult = {
+  ok: boolean
+  started?: boolean
+  already_running?: boolean
+  skipped?: boolean
+  exit_code?: number | null
+  stdout?: string
+  stderr?: string
+  task?: BackupTaskSnapshot
+}
+
 export type UpgradeStatusPayload = {
   app_version?: string
   kernel_version?: string | null
@@ -76,6 +102,7 @@ export type UpgradeStatusPayload = {
     cross_db_skew_secs?: number | null
     archive_bytes?: number
   }
+  backup_task?: BackupTaskSnapshot
 }
 
 export type CheckItem = {
@@ -112,6 +139,9 @@ export type UpgradeProgressEvent = {
 export type ChannelCheckResult = {
   ok: boolean
   configured: boolean
+  source?: 'github_releases' | 'custom'
+  feed_url?: string | null
+  release_url?: string | null
   channel?: UpdateChannel
   current_channel?: UpdateChannel
   current_version?: string
@@ -122,14 +152,14 @@ export type ChannelCheckResult = {
     channel: UpdateChannel
     target_schema_version: number
     min_schema_version: number
-  }
+  } | null
   decision?: {
     allowed: boolean
     requires_confirmation: boolean
     requires_data_rollback: boolean
     kind: string
     reason: string
-  }
+  } | null
 }
 
 export type ApplyOutcomePayload = {
@@ -236,10 +266,10 @@ export async function removeRestorePoint(id: string): Promise<void> {
 
 export async function runBackupNow(
   kind: 'daily' | 'kernel' | 'all',
-): Promise<{ ok: boolean; skipped?: boolean; exit_code?: number | null; stdout?: string; stderr?: string }> {
+): Promise<BackupRunStartResult> {
   const inv = getTauriInvoke()
   if (!inv) throw new Error('Desktop IPC unavailable')
-  return inv('backup_run_now', { kind })
+  return inv<BackupRunStartResult>('backup_run_now', { kind })
 }
 
 export async function verifyLatestBackup(): Promise<{ ok: boolean; message?: string; stdout?: string; stderr?: string }> {
@@ -254,6 +284,23 @@ export async function listenUpgradeProgress(
   const listen = getTauriListen()
   if (!listen) return () => {}
   return listen<UpgradeProgressEvent>('upgrade://progress', e => handler(e.payload))
+}
+
+export async function openReleaseUrl(url: string): Promise<void> {
+  const inv = getTauriInvoke()
+  if (inv) {
+    await inv('upgrade_open_release_url', { url })
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+export async function listenBackupProgress(
+  handler: (ev: BackupTaskSnapshot) => void,
+): Promise<() => void> {
+  const listen = getTauriListen()
+  if (!listen) return () => {}
+  return listen<BackupTaskSnapshot>('backup://progress', e => handler(e.payload))
 }
 
 export function formatBytes(bytes?: number | null): string {

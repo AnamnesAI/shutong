@@ -933,6 +933,7 @@ pub fn run() {
       upgrade::upgrade_get_status,
       upgrade::upgrade_set_channel,
       upgrade::upgrade_check,
+      upgrade::upgrade_open_release_url,
       upgrade::upgrade_preflight,
       upgrade::upgrade_apply,
       upgrade::upgrade_list_restore_points,
@@ -948,6 +949,7 @@ pub fn run() {
       bin_dir: shutong_upgrade::UpgradePaths::from_env().bin_dir,
       exe_path: exe_abs.clone(),
     })
+    .manage(upgrade::BackupTaskState::default())
     .on_window_event(|w, e| {
       // S7-3：关窗=隐藏到菜单栏托盘（后台常驻）；真退出走托盘菜单/Cmd+Q
       if let tauri::WindowEvent::CloseRequested { api, .. } = e {
