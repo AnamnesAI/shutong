@@ -216,6 +216,8 @@ pub struct ParsedGitHubFeed {
     pub feed: ChannelFeed,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_manifest_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,9 +305,12 @@ pub fn parse_github_releases_feed(
     }
 
     let mut artifacts: BTreeMap<String, FeedArtifact> = BTreeMap::new();
+    let mut updater_manifest_url: Option<String> = None;
     for asset in rel.assets {
         let name = asset.name.as_str();
-        if name.starts_with("Shutong_") && name.ends_with("_aarch64.dmg") {
+        if name == "latest.json" {
+            updater_manifest_url = Some(asset.browser_download_url);
+        } else if name.starts_with("Shutong_") && name.ends_with("_aarch64.dmg") {
             let entry = artifacts.entry("darwin-arm64".to_string()).or_insert(FeedArtifact {
                 desktop_url: None,
                 bundle_url: None,
@@ -351,6 +356,7 @@ pub fn parse_github_releases_feed(
     Ok(Some(ParsedGitHubFeed {
         feed,
         release_url: rel.html_url,
+        updater_manifest_url,
     }))
 }
 
@@ -772,6 +778,10 @@ mod tests {
                     {
                         "name": "shutong-linux-x86_64-v0.6.238-beta.6.tar.gz",
                         "browser_download_url": "https://example.com/shutong-linux-x86_64-v0.6.238-beta.6.tar.gz"
+                    },
+                    {
+                        "name": "latest.json",
+                        "browser_download_url": "https://github.com/AnamnesAI/shutong/releases/download/v0.6.238-beta.6/latest.json"
                     }
                 ]
             },
@@ -813,6 +823,23 @@ mod tests {
             beta.feed.artifacts["linux-x86_64"].bundle_url.as_deref(),
             Some("https://example.com/shutong-linux-x86_64-v0.6.238-beta.6.tar.gz")
         );
+        assert_eq!(
+            beta.updater_manifest_url.as_deref(),
+            Some("https://github.com/AnamnesAI/shutong/releases/download/v0.6.238-beta.6/latest.json")
+        );
+
+        let no_latest = br#"[
+            {
+                "tag_name": "v0.6.238-beta.4",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
+            }
+        ]"#;
+        let parsed_old = parse_github_releases_feed(no_latest, Channel::Beta, 12)
+            .unwrap()
+            .expect("should parse older release without latest.json");
+        assert!(parsed_old.updater_manifest_url.is_none());
 
         let same_empty_bid = evaluate_channel_transition(
             Channel::Beta,

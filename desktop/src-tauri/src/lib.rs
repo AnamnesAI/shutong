@@ -57,14 +57,17 @@ fn resolve_updater_pubkey(env_pubkey: Option<&str>, config_pubkey: Option<&str>)
 }
 
 #[cfg(desktop)]
-fn updater_for(handle: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-  let endpoint = std::env::var("ST_UPDATE_ENDPOINT").ok()
-    .map(|u| u.trim().to_string())
-    .filter(|u| !u.is_empty())
-    .ok_or_else(|| tr(
-      "This open-source build does not preset an update feed; set ST_UPDATE_ENDPOINT to your latest.json to enable auto-updates",
-      "当前开源构建未预设更新源；如需启用自动更新，请设置 ST_UPDATE_ENDPOINT 指向自建 latest.json",
-    ).to_string())?;
+pub(crate) fn updater_for_endpoint(
+  handle: &tauri::AppHandle,
+  endpoint: &str,
+) -> Result<tauri_plugin_updater::Updater, String> {
+  let endpoint = endpoint.trim();
+  if endpoint.is_empty() {
+    return Err(tr(
+      "Update endpoint cannot be empty",
+      "更新地址不能为空",
+    ).to_string());
+  }
   let env_pubkey = std::env::var("ST_UPDATE_PUBKEY").ok();
   let config_pubkey = handle
     .config()
@@ -85,16 +88,24 @@ fn updater_for(handle: &tauri::AppHandle) -> Result<tauri_plugin_updater::Update
   } else {
     builder
   };
-  let builder = if env_pubkey.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
-    builder.pubkey(effective_pubkey)
-  } else {
-    builder
-  };
+  let builder = builder.pubkey(effective_pubkey);
   builder
     .endpoints(vec![endpoint.parse().map_err(|e| format!("{}{e}", tr("Invalid update URL: ", "更新地址无效：")))?])
     .map_err(|e| format!("{}{e}", tr("Failed to configure update URL: ", "更新地址配置失败：")))?
     .build()
     .map_err(|e| format!("{}{e}", tr("Failed to initialize updater: ", "更新器初始化失败：")))
+}
+
+#[cfg(desktop)]
+fn updater_for(handle: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+  let endpoint = std::env::var("ST_UPDATE_ENDPOINT").ok()
+    .map(|u| u.trim().to_string())
+    .filter(|u| !u.is_empty())
+    .ok_or_else(|| tr(
+      "This open-source build does not preset an update feed; set ST_UPDATE_ENDPOINT to your latest.json to enable auto-updates",
+      "当前开源构建未预设更新源；如需启用自动更新，请设置 ST_UPDATE_ENDPOINT 指向自建 latest.json",
+    ).to_string())?;
+  updater_for_endpoint(handle, &endpoint)
 }
 
 #[cfg(desktop)]
@@ -572,6 +583,11 @@ fn client_config_file() -> Option<PathBuf> {
 }
 
 #[cfg(desktop)]
+#[cfg(desktop)]
+pub(crate) fn is_client_mode() -> bool {
+  client_mode_config().is_some()
+}
+
 fn client_mode_config() -> Option<(String, Option<String>)> {
     let v: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(client_config_file()?).ok()?).ok()?;
@@ -936,6 +952,7 @@ pub fn run() {
       upgrade::upgrade_open_release_url,
       upgrade::upgrade_preflight,
       upgrade::upgrade_apply,
+      upgrade::upgrade_download_and_install,
       upgrade::upgrade_list_restore_points,
       upgrade::upgrade_rollback,
       upgrade::upgrade_delete_restore_point,
@@ -1995,7 +2012,7 @@ mod updater_config_tests {
         let cfg: tauri_plugin_updater::Config =
             serde_json::from_value(updater_val).expect("plugins.updater must deserialize cleanly");
         assert!(cfg.endpoints.is_empty());
-        assert!(cfg.pubkey.is_empty());
+        assert!(!cfg.pubkey.trim().is_empty(), "plugins.updater.pubkey must be embedded for signed open-source updates");
     }
 
     #[test]

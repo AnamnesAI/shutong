@@ -158,8 +158,15 @@ jobs:
 
       - name: Build Tauri macOS desktop bundle (DMG + app)
         working-directory: desktop/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          cargo tauri build --ci --bundles dmg,app --config tauri.macos.conf.json -- --locked
+          EXTRA_CONFIG=()
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            EXTRA_CONFIG+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          cargo tauri build --ci --bundles dmg,app --config tauri.macos.conf.json "${EXTRA_CONFIG[@]}" -- --locked
 
       - name: Package macOS release assets
         env:
@@ -169,6 +176,13 @@ jobs:
           DMG_SRC="$(find desktop/src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)"
           test -n "$DMG_SRC"
           cp "$DMG_SRC" "release-assets/Shutong_${VERSION}_aarch64.dmg"
+
+          APP_TAR_SRC="$(find desktop/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' | head -n 1 || true)"
+          APP_SIG_SRC="$(find desktop/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz.sig' | head -n 1 || true)"
+          if [[ -n "$APP_TAR_SRC" && -n "$APP_SIG_SRC" ]]; then
+            cp "$APP_TAR_SRC" "release-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
+            cp "$APP_SIG_SRC" "release-assets/Shutong_${VERSION}_aarch64.app.tar.gz.sig"
+          fi
 
           STAGE_FULL="$(mktemp -d)"
           cp target/release/st-kernel target/release/st-cli target/release/st-mcp LICENSE "$STAGE_FULL/"
@@ -287,6 +301,42 @@ jobs:
           path: dist-assets
           merge-multiple: true
 
+      - name: Generate Tauri updater latest.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          ver = os.environ["VERSION"]
+          dist = Path("dist-assets")
+          tar_name = f"Shutong_{ver}_aarch64.app.tar.gz"
+          sig_path = dist / f"{tar_name}.sig"
+          if not (dist / tar_name).is_file() or not sig_path.is_file():
+              print("Updater archive/signature not present; skipping latest.json")
+              raise SystemExit(0)
+
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          manifest = {
+              "version": ver,
+              "notes": f"Shutong {tag}",
+              "pub_date": pub_date,
+              "platforms": {
+                  "darwin-aarch64": {
+                      "signature": sig_path.read_text(encoding="utf-8").strip(),
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{tar_name}",
+                  }
+              },
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print("Generated dist-assets/latest.json")
+          PY
+
       - name: Generate SHA256SUMS.txt
         working-directory: dist-assets
         run: |
@@ -321,6 +371,7 @@ jobs:
             \`\`\`
           - **Artifacts (${VERSION})**:
             - \`Shutong_${VERSION}_aarch64.dmg\` — macOS Apple Silicon Desktop App
+            - \`Shutong_${VERSION}_aarch64.app.tar.gz\` / \`.sig\` / \`latest.json\` — Tauri signed updater artifacts (when signing secret is configured)
             - \`shutong-macos-arm64-v${VERSION}.tar.gz\` — macOS Apple Silicon full suite (\`st-kernel\`, \`st-cli\`, \`st-mcp\`)
             - \`shutong-cli-macos-arm64-v${VERSION}.tar.gz\` — macOS Apple Silicon lightweight client (\`st-cli\`, \`st-mcp\`, \`setup.sh\`)
             - \`shutong-linux-x86_64-v${VERSION}.tar.gz\` — Linux x86_64 full suite (\`st-kernel\`, \`st-cli\`, \`st-mcp\`)
