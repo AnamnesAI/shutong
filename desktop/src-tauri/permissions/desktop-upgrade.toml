@@ -19,6 +19,7 @@ description = "Allow explicit desktop UI actions to manage update channels, upgr
 commands.allow = [
   "upgrade_set_channel",
   "upgrade_apply",
+  "upgrade_download_and_install",
   "upgrade_rollback",
   "upgrade_delete_restore_point",
   "backup_run_now",

@@ -6,7 +6,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
-import { CheckCircle2, AlertTriangle, XCircle, Copy, RefreshCw, ShieldCheck, Trash2, RotateCcw } from 'lucide-react'
+import { CheckCircle2, AlertTriangle, XCircle, Copy, RefreshCw, ShieldCheck, Trash2, RotateCcw, Download, ChevronDown, ChevronRight } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n, type MessageKey } from '../../i18n'
 import {
@@ -19,6 +19,7 @@ import {
   openReleaseUrl,
   removeRestorePoint,
   runBackupNow,
+  runDownloadAndInstall,
   runManualRollback,
   runUpgradeApply,
   runUpgradePreflight,
@@ -104,6 +105,8 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const [expandedRp, setExpandedRp] = useState<string | null>(null)
 
   const [applyConfirmOpen, setApplyConfirmOpen] = useState(false)
+  const [downloadConfirmOpen, setDownloadConfirmOpen] = useState(false)
+  const [showAdvancedLocal, setShowAdvancedLocal] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<RestorePointSummary | null>(null)
 
   const [rollbackTarget, setRollbackTarget] = useState<RestorePointSummary | null>(null)
@@ -309,6 +312,44 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
     }
   }
 
+  const handleConfirmDownloadInstall = async () => {
+    setDownloadConfirmOpen(false)
+    if (!checkResult?.updater_manifest_url) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    setPreservedFiles([])
+    setLogs([])
+    setProgress(null)
+    try {
+      const out = await runDownloadAndInstall(
+        channel,
+        checkResult.updater_manifest_url,
+        autoSnapshot,
+      )
+      if (out.report) {
+        setPreflight(out.report)
+      }
+      if (out.preserved_failed_files && out.preserved_failed_files.length > 0) {
+        setPreservedFiles(out.preserved_failed_files)
+      }
+      if (out.outcome === 'verified') {
+        setNotice(t('upgrade.installRestarting', { version: out.version || checkResult.feed?.version || '' }))
+      } else if (out.outcome === 'rolled_back') {
+        setError(t('upgrade.applyRolledBack', { reason: out.reason || '' }))
+      } else if (out.outcome === 'needs_intervention') {
+        setError(t('upgrade.applyIntervention', { reason: out.reason || '' }))
+      } else {
+        setError(formatOutcomeError(out, t('upgrade.applyAborted')))
+      }
+      await reload({ preserveFeedback: true })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handlePreflight = async () => {
     if (!bundleDir.trim()) {
       setError(t('upgrade.bundleDirRequired'))
@@ -475,6 +516,12 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
   const backup = status?.backup_summary
   const lockKey = LOCK_LABEL_KEYS[status?.lock?.status || 'free']
   const resultKey = RESULT_LABEL_KEYS[(backup?.last_result || 'unknown').toLowerCase()]
+  const canDownloadInstall = Boolean(
+    isDesktop
+    && checkResult?.decision?.allowed
+    && checkResult.decision.kind !== 'up_to_date'
+    && checkResult.updater_manifest_url,
+  )
 
   return (
     <div className="space-y-6">
@@ -589,64 +636,33 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
                       ? t('upgrade.noStableRelease')
                       : checkResult.decision?.reason || checkResult.message || ''}
                 </span>
-                {checkResult.release_url && checkResult.release_url.startsWith('https://') && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void openReleaseUrl(checkResult.release_url!).catch(e => {
-                        setError(e instanceof Error ? e.message : String(e))
-                      })
-                    }}
-                    className="shrink-0 cursor-pointer font-medium underline underline-offset-2"
-                  >
-                    {t('upgrade.openReleasePage')}
-                  </button>
-                )}
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {canDownloadInstall && (
+                    <Button
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => setDownloadConfirmOpen(true)}
+                    >
+                      <Download className="size-3" />
+                      <span>{t('upgrade.downloadAndInstall', { version: checkResult.feed?.version || '' })}</span>
+                    </Button>
+                  )}
+                  {checkResult.release_url && checkResult.release_url.startsWith('https://') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void openReleaseUrl(checkResult.release_url!).catch(e => {
+                          setError(e instanceof Error ? e.message : String(e))
+                        })
+                      }}
+                      className="shrink-0 cursor-pointer font-medium underline underline-offset-2"
+                    >
+                      {t('upgrade.openReleasePage')}
+                    </button>
+                  )}
+                </div>
               </div>
             </InlineAlert>
-          )}
-          <div className="flex flex-wrap items-center gap-2">
-            <Input
-              uiSize="sm"
-              className="min-w-0 flex-1 font-mono text-xs"
-              placeholder={t('upgrade.bundleDirPlaceholder')}
-              value={bundleDir}
-              disabled={!isDesktop || busy}
-              onChange={e => {
-                setBundleDir(e.target.value)
-                setPreflight(null)
-              }}
-            />
-            <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => void handlePreflight()}>
-              {t('upgrade.runPreflight')}
-            </Button>
-            <Button size="xs" disabled={!isDesktop || busy || (preflight !== null && !preflight.ok)} onClick={handleRequestApply}>
-              {t('upgrade.startUpgrade')}
-            </Button>
-          </div>
-          {preflight && (
-            <div className="space-y-1.5 rounded-[6px] border border-border bg-card2/30 p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-ink">
-                <span>
-                  {preflight.ok ? t('upgrade.preflightPass') : t('upgrade.preflightFail')}
-                </span>
-                <span className="font-mono text-[11px] text-subtle">
-                  {t(MODE_LABEL_KEYS[preflight.snapshot_mode] || 'upgrade.modeCopy')} · {formatBytes(preflight.free_bytes)} / {formatBytes(preflight.required_bytes)}
-                </span>
-              </div>
-              {preflight.checks.map(c => (
-                <div key={c.key} className="flex items-start gap-2 text-ink2">
-                  {c.severity === 'ok' ? (
-                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-success" />
-                  ) : c.severity === 'warn' ? (
-                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
-                  ) : (
-                    <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-                  )}
-                  <span>{c.message}</span>
-                </div>
-              ))}
-            </div>
           )}
           {(progress || busy) && (
             <div className="space-y-2 rounded-[6px] border border-border bg-card2/30 p-3">
@@ -671,6 +687,63 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
                       {logs.join('\n')}
                     </pre>
                   )}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedLocal(v => !v)}
+              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-subtle hover:text-ink"
+            >
+              {showAdvancedLocal ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              <span>{t('upgrade.advancedLocalToggle')}</span>
+            </button>
+          </div>
+          {showAdvancedLocal && (
+            <div className="space-y-3 rounded-[6px] border border-border/70 bg-card2/20 p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  uiSize="sm"
+                  className="min-w-0 flex-1 font-mono text-xs"
+                  placeholder={t('upgrade.bundleDirPlaceholder')}
+                  value={bundleDir}
+                  disabled={!isDesktop || busy}
+                  onChange={e => {
+                    setBundleDir(e.target.value)
+                    setPreflight(null)
+                  }}
+                />
+                <Button size="xs" variant="outline" disabled={!isDesktop || busy} onClick={() => void handlePreflight()}>
+                  {t('upgrade.runPreflight')}
+                </Button>
+                <Button size="xs" disabled={!isDesktop || busy || (preflight !== null && !preflight.ok)} onClick={handleRequestApply}>
+                  {t('upgrade.startUpgrade')}
+                </Button>
+              </div>
+              {preflight && (
+                <div className="space-y-1.5 rounded-[6px] border border-border bg-card2/30 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-ink">
+                    <span>
+                      {preflight.ok ? t('upgrade.preflightPass') : t('upgrade.preflightFail')}
+                    </span>
+                    <span className="font-mono text-[11px] text-subtle">
+                      {t(MODE_LABEL_KEYS[preflight.snapshot_mode] || 'upgrade.modeCopy')} · {formatBytes(preflight.free_bytes)} / {formatBytes(preflight.required_bytes)}
+                    </span>
+                  </div>
+                  {preflight.checks.map(c => (
+                    <div key={c.key} className="flex items-start gap-2 text-ink2">
+                      {c.severity === 'ok' ? (
+                        <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-success" />
+                      ) : c.severity === 'warn' ? (
+                        <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
+                      ) : (
+                        <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                      )}
+                      <span>{c.message}</span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -823,6 +896,34 @@ export function VersionPage({ onOpenBackup }: { onOpenBackup: () => void }) {
           )}
         </div>
       </SectionBlock>
+
+      {/* Signed Download & Install Confirmation Dialog */}
+      <Dialog
+        open={downloadConfirmOpen}
+        onClose={busy ? undefined : () => setDownloadConfirmOpen(false)}
+        ariaLabel={t('upgrade.downloadConfirmTitle')}
+        maxWidth="md"
+      >
+        <div className="space-y-4">
+          <div>
+            <h3 className="m-0 text-sm font-semibold text-ink">{t('upgrade.downloadConfirmTitle')}</h3>
+            <p className="m-0 mt-1 text-xs text-subtle">
+              {t('upgrade.downloadConfirmDesc', { version: checkResult?.feed?.version || '' })}
+            </p>
+          </div>
+          {!autoSnapshot && (
+            <InlineAlert variant="warning">{t('upgrade.applyConfirmNoSnapshot')}</InlineAlert>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button size="xs" variant="outline" disabled={busy} onClick={() => setDownloadConfirmOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button size="xs" variant={autoSnapshot ? 'default' : 'destructive'} disabled={busy} onClick={() => void handleConfirmDownloadInstall()}>
+              {t('upgrade.downloadConfirmBtn')}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
 
       {/* Upgrade Confirmation Dialog */}
       <Dialog

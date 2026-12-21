@@ -142,6 +142,7 @@ export type ChannelCheckResult = {
   source?: 'github_releases' | 'custom'
   feed_url?: string | null
   release_url?: string | null
+  updater_manifest_url?: string | null
   channel?: UpdateChannel
   current_channel?: UpdateChannel
   current_version?: string
@@ -241,6 +242,20 @@ export async function runUpgradeApply(
     targetSource,
     createRestorePoint,
     allowDowngrade,
+  })
+}
+
+export async function runDownloadAndInstall(
+  channel: UpdateChannel,
+  updaterManifestUrl: string | null,
+  createRestorePoint: boolean,
+): Promise<ApplyOutcomePayload> {
+  const inv = getTauriInvoke()
+  if (!inv) throw new Error('Desktop IPC unavailable')
+  return inv<ApplyOutcomePayload>('upgrade_download_and_install', {
+    channel,
+    updaterManifestUrl,
+    createRestorePoint,
   })
 }
 

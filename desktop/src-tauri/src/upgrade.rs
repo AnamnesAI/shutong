@@ -16,6 +16,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
@@ -113,6 +114,183 @@ fn validate_release_page_url(raw: &str) -> Result<String, String> {
         return Err("Release URL must point to AnamnesAI/shutong releases.".to_string());
     }
     Ok(parsed.to_string())
+}
+
+fn validate_updater_manifest_url(
+    raw: &str,
+    allowed_custom_feed: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Updater manifest URL is empty or contains invalid characters.".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid updater manifest URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Updater manifest URL must use https://.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Updater manifest URL must not contain credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Updater manifest URL must not contain query or fragment.".to_string());
+    }
+    let path = parsed.path();
+    if path.split('/').any(|seg| seg == "..") {
+        return Err("Updater manifest URL must not contain path traversal.".to_string());
+    }
+    let is_official = parsed.host_str() == Some("github.com")
+        && (path.starts_with("/AnamnesAI/shutong/releases/download/")
+            || path.starts_with("/AnamnesAI/shutong/releases/latest/download/"))
+        && path.ends_with("/latest.json");
+    let matches_custom = allowed_custom_feed
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| tauri::Url::parse(s).ok())
+        .is_some_and(|u| u.as_str() == parsed.as_str());
+    if !is_official && !matches_custom {
+        return Err(
+            "Updater manifest URL must point to an official AnamnesAI/shutong Release latest.json or the configured custom feed."
+                .to_string(),
+        );
+    }
+    Ok(parsed.to_string())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_app_bin_entries(listing: &str) -> Result<Vec<(String, String)>, String> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw_line in listing.lines() {
+        let entry = raw_line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/') || entry.split('/').any(|seg| seg == "..") {
+            return Err(format!("Refusing unsafe archive entry path: {entry}"));
+        }
+        let normalized = entry.strip_prefix("./").unwrap_or(entry);
+        let parts: Vec<&str> = normalized.split('/').collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        let (app_dir, contents, macos, bin_name) = (parts[0], parts[1], parts[2], parts[3]);
+        if !app_dir.ends_with(".app")
+            || app_dir.len() <= 4
+            || contents != "Contents"
+            || macos != "MacOS"
+            || !BIN_NAMES.contains(&bin_name)
+        {
+            continue;
+        }
+        if !seen.insert(bin_name.to_string()) {
+            return Err(format!(
+                "Archive contains duplicate entry for binary '{bin_name}'"
+            ));
+        }
+        found.push((entry.to_string(), bin_name.to_string()));
+    }
+    for name in BIN_NAMES {
+        if !seen.contains(name) {
+            return Err(format!(
+                "Signed desktop update archive is missing Contents/MacOS/{name}"
+            ));
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_app_bins(archive_bytes: &[u8], stage_dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let extracted_dir = stage_dir.join("extracted");
+    let bins_dir = stage_dir.join("bins");
+    fs::create_dir_all(&extracted_dir)
+        .map_err(|e| format!("Failed to create extraction dir: {e}"))?;
+    fs::create_dir_all(&bins_dir)
+        .map_err(|e| format!("Failed to create staged bins dir: {e}"))?;
+
+    let archive_path = stage_dir.join("update.app.tar.gz");
+    fs::write(&archive_path, archive_bytes)
+        .map_err(|e| format!("Failed to write verified update archive: {e}"))?;
+
+    let list_out = Command::new("/usr/bin/tar")
+        .args(["-tzf"])
+        .arg(&archive_path)
+        .output()
+        .map_err(|e| format!("Failed to list update archive entries: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "Failed to inspect update archive: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    let selected = select_macos_app_bin_entries(&listing)?;
+
+    let mut tar_cmd = Command::new("/usr/bin/tar");
+    tar_cmd.args(["-xzf"]).arg(&archive_path).arg("-C").arg(&extracted_dir).arg("--");
+    for (entry, _) in &selected {
+        tar_cmd.arg(entry);
+    }
+    let ext_out = tar_cmd
+        .output()
+        .map_err(|e| format!("Failed to extract update archive binaries: {e}"))?;
+    if !ext_out.status.success() {
+        return Err(format!(
+            "Failed to extract binaries from update archive: {}",
+            String::from_utf8_lossy(&ext_out.stderr).trim()
+        ));
+    }
+
+    for (entry, bin_name) in selected {
+        let rel = entry.strip_prefix("./").unwrap_or(&entry);
+        let src = extracted_dir.join(rel);
+        let meta = fs::symlink_metadata(&src)
+            .map_err(|e| format!("Failed to stat extracted {bin_name}: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "Extracted entry for {bin_name} is not a regular file (symlinks rejected)"
+            ));
+        }
+        let dst = bins_dir.join(&bin_name);
+        fs::copy(&src, &dst)
+            .map_err(|e| format!("Failed to copy extracted {bin_name}: {e}"))?;
+        let mut perms = fs::metadata(&dst)
+            .map_err(|e| format!("Failed to read permissions for {bin_name}: {e}"))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&dst, perms)
+            .map_err(|e| format!("Failed to chmod {bin_name}: {e}"))?;
+    }
+    Ok(bins_dir)
+}
+
+fn emit_updater_progress(
+    handle: &tauri::AppHandle,
+    run_id: &str,
+    state: &str,
+    step_index: u8,
+    step_total: u8,
+    percent: u8,
+    message_key: &str,
+    started: Instant,
+    log_line: String,
+) {
+    let _ = handle.emit(
+        "upgrade://progress",
+        json!({
+            "run_id": run_id,
+            "state": state,
+            "step_index": step_index,
+            "step_total": step_total,
+            "percent": percent.min(100),
+            "message_key": message_key,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "log_line": log_line,
+        }),
+    );
 }
 
 fn append_capped_stderr(buf: &mut String, chunk: &str) {
@@ -715,6 +893,7 @@ pub async fn upgrade_check(channel: Option<String>) -> Result<Value, String> {
                 "source": "github_releases",
                 "feed_url": DEFAULT_GITHUB_RELEASES_API_URL,
                 "release_url": parsed.release_url,
+                "updater_manifest_url": parsed.updater_manifest_url,
                 "current_channel": cfg.channel,
                 "current_version": cur_ver,
                 "current_schema": cur_schema,
@@ -805,6 +984,258 @@ pub async fn upgrade_apply(
     })
     .await
     .map_err(|e| format!("upgrade_apply task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn upgrade_download_and_install(
+    handle: tauri::AppHandle,
+    channel: Option<String>,
+    updater_manifest_url: Option<String>,
+    create_restore_point: Option<bool>,
+) -> Result<ApplyOutcome, String> {
+    let started = Instant::now();
+    let run_id = format!("updater-{}", std::process::id());
+    let paths = UpgradePaths::from_env();
+    let mut cfg = ChannelConfig::read(&paths.channel_config_path());
+    if let Some(ch) = channel {
+        cfg.channel = Channel::parse(&ch)?;
+    }
+    let env_endpoint = std::env::var("ST_UPDATE_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allowed_custom = env_endpoint
+        .as_deref()
+        .or(cfg.custom_feed_url.as_deref());
+
+    let resolved_manifest_url = match updater_manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => validate_updater_manifest_url(url, allowed_custom)?,
+        None => {
+            if let Some(custom) = allowed_custom {
+                validate_updater_manifest_url(custom, Some(custom))?
+            } else {
+                let target_channel = cfg.channel;
+                let fetched_url = tauri::async_runtime::spawn_blocking(move || {
+                    let resp = ureq::AgentBuilder::new()
+                        .timeout(Duration::from_secs(15))
+                        .redirects(0)
+                        .build()
+                        .get(DEFAULT_GITHUB_RELEASES_API_URL)
+                        .set("User-Agent", &format!("shutong-desktop/{}", env!("CARGO_PKG_VERSION")))
+                        .set("Accept", "application/vnd.github+json")
+                        .call()
+                        .map_err(|e| format!("Failed to fetch GitHub Releases feed: {e}"))?;
+                    let mut body = Vec::new();
+                    resp.into_reader()
+                        .take(MAX_FEED_BYTES + 1)
+                        .read_to_end(&mut body)
+                        .map_err(|e| format!("Failed to read GitHub Releases response: {e}"))?;
+                    if body.len() as u64 > MAX_FEED_BYTES {
+                        return Err(format!("GitHub Releases response exceeds {} byte limit", MAX_FEED_BYTES));
+                    }
+                    let parsed = parse_github_releases_feed(&body, target_channel, 0)?
+                        .ok_or_else(|| "No release found for the selected channel.".to_string())?;
+                    parsed.updater_manifest_url.ok_or_else(|| {
+                        "This release does not include signed updater artifacts (latest.json); please open the Release page to install manually."
+                            .to_string()
+                    })
+                })
+                .await
+                .map_err(|e| format!("updater manifest lookup task failed: {e}"))??;
+                validate_updater_manifest_url(&fetched_url, allowed_custom)?
+            }
+        }
+    };
+
+    emit_updater_progress(
+        &handle,
+        &run_id,
+        "preflight",
+        1,
+        3,
+        5,
+        "upgrade.step.downloading",
+        started,
+        format!("Checking signed updater manifest: {resolved_manifest_url}"),
+    );
+    let updater = crate::updater_for_endpoint(&handle, &resolved_manifest_url)?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Updater check failed: {e}"))?
+    else {
+        return Ok(ApplyOutcome::AbortedNoChange {
+            reason: "Desktop app is already up to date with this release.".to_string(),
+            restore_point_id: None,
+        });
+    };
+
+    let target_version = update.version.clone();
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let last_pct = Arc::new(AtomicU64::new(5));
+    let progress_handle = handle.clone();
+    let progress_run_id = run_id.clone();
+    let dl_counter = Arc::clone(&downloaded_bytes);
+    let pct_guard = Arc::clone(&last_pct);
+    let ver_for_log = target_version.clone();
+
+    let bytes = update
+        .download(
+            move |chunk_len, total| {
+                let prev = dl_counter.fetch_add(chunk_len as u64, AtomicOrdering::Relaxed);
+                let cur = prev.saturating_add(chunk_len as u64);
+                let pct = match total {
+                    Some(t) if t > 0 => 10u64 + ((cur.saturating_mul(35)) / t).min(35),
+                    _ => 25,
+                };
+                let old_pct = pct_guard.load(AtomicOrdering::Relaxed);
+                if pct >= old_pct.saturating_add(2) || total.is_some_and(|t| cur >= t) {
+                    pct_guard.store(pct, AtomicOrdering::Relaxed);
+                    let log = match total {
+                        Some(t) if t > 0 => format!(
+                            "Downloading Shutong {ver_for_log}: {:.1} / {:.1} MiB",
+                            cur as f64 / 1_048_576.0,
+                            t as f64 / 1_048_576.0
+                        ),
+                        _ => format!(
+                            "Downloading Shutong {ver_for_log}: {:.1} MiB",
+                            cur as f64 / 1_048_576.0
+                        ),
+                    };
+                    emit_updater_progress(
+                        &progress_handle,
+                        &progress_run_id,
+                        "preflight",
+                        1,
+                        3,
+                        pct as u8,
+                        "upgrade.step.downloading",
+                        started,
+                        log,
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Failed to download or verify update signature: {e}"))?;
+
+    emit_updater_progress(
+        &handle,
+        &run_id,
+        "preflight",
+        1,
+        3,
+        48,
+        "upgrade.step.verified_signature",
+        started,
+        format!("Minisign signature verified for {target_version} ({} bytes)", bytes.len()),
+    );
+
+    let mut final_outcome = ApplyOutcome::Verified {
+        restore_point_id: None,
+        version: target_version.clone(),
+        build_id: None,
+    };
+
+    if !crate::is_client_mode() {
+        #[cfg(target_os = "macos")]
+        {
+            let snapshot = KernelHandleSnapshot::from_app(&handle);
+            let paths_clone = paths.clone();
+            let channel_for_apply = cfg.channel;
+            let do_snapshot = create_restore_point.unwrap_or(true);
+            let bytes_for_bins = bytes.clone();
+            let handle_for_apply = handle.clone();
+            let run_id_for_apply = run_id.clone();
+
+            let apply_res = tauri::async_runtime::spawn_blocking(move || {
+                let stage_root = std::env::temp_dir()
+                    .join(format!("shutong-updater-{}-{}", std::process::id(), chrono_free_stamp()));
+                let extract_res = extract_macos_app_bins(&bytes_for_bins, &stage_root);
+                let bins_dir = match extract_res {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&stage_root);
+                        return Err(e);
+                    }
+                };
+                let ctrl = TauriServiceController::new(paths_clone.clone(), snapshot);
+                let mut req = ApplyRequest::new(bins_dir);
+                req.channel = channel_for_apply;
+                req.create_restore_point = do_snapshot;
+                let outcome = apply_upgrade(&paths_clone, &req, &ctrl, None, None, |mut ev| {
+                    ev.run_id = run_id_for_apply.clone();
+                    ev.step_index = 2;
+                    ev.step_total = 3;
+                    ev.percent = 50 + ((ev.percent as u32 * 40) / 100) as u8;
+                    let _ = handle_for_apply.emit("upgrade://progress", &ev);
+                });
+                let _ = fs::remove_dir_all(&stage_root);
+                Ok(outcome)
+            })
+            .await
+            .map_err(|e| format!("kernel upgrade task failed: {e}"))??;
+
+            if !matches!(apply_res, ApplyOutcome::Verified { .. }) {
+                return Ok(apply_res);
+            }
+            final_outcome = apply_res;
+        }
+    }
+
+    emit_updater_progress(
+        &handle,
+        &run_id,
+        "swapping",
+        3,
+        3,
+        94,
+        "upgrade.step.installing_app",
+        started,
+        format!("Installing Shutong {target_version} desktop bundle..."),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        update
+            .install(&bytes)
+            .map_err(|e| format!("Failed to install desktop bundle: {e}"))
+    })
+    .await
+    .map_err(|e| format!("desktop install task failed: {e}"))??;
+
+    emit_updater_progress(
+        &handle,
+        &run_id,
+        "verified",
+        3,
+        3,
+        100,
+        "upgrade.step.restarting",
+        started,
+        format!("Shutong {target_version} installed; restarting..."),
+    );
+
+    let restart_handle = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("shutong-updater-restart".to_string())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            restart_handle.restart();
+        });
+
+    Ok(final_outcome)
+}
+
+#[cfg(target_os = "macos")]
+fn chrono_free_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 #[tauri::command]
@@ -1221,6 +1652,7 @@ mod tests {
             "upgrade_open_release_url",
             "upgrade_preflight",
             "upgrade_apply",
+            "upgrade_download_and_install",
             "upgrade_list_restore_points",
             "upgrade_rollback",
             "upgrade_delete_restore_point",
@@ -1325,5 +1757,81 @@ mod tests {
         )
         .is_err());
         assert!(validate_release_page_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn validate_updater_manifest_url_enforces_official_or_custom_https() {
+        assert!(validate_updater_manifest_url(
+            "https://github.com/AnamnesAI/shutong/releases/download/v0.6.238-beta.9/latest.json",
+            None,
+        )
+        .is_ok());
+        assert!(validate_updater_manifest_url(
+            "https://github.com/AnamnesAI/shutong/releases/latest/download/latest.json",
+            None,
+        )
+        .is_ok());
+        assert!(validate_updater_manifest_url(
+            "https://updates.example.com/shutong/latest.json",
+            Some("https://updates.example.com/shutong/latest.json"),
+        )
+        .is_ok());
+        assert!(validate_updater_manifest_url(
+            "https://evil.example.com/latest.json",
+            Some("https://updates.example.com/shutong/latest.json"),
+        )
+        .is_err());
+        assert!(validate_updater_manifest_url(
+            "http://github.com/AnamnesAI/shutong/releases/download/v1.0.0/latest.json",
+            None,
+        )
+        .is_err());
+        assert!(validate_updater_manifest_url(
+            "https://github.com/AnamnesAI/shutong/releases/download/v1.0.0/other.json",
+            None,
+        )
+        .is_err());
+        assert!(validate_updater_manifest_url(
+            "https://user:pass@github.com/AnamnesAI/shutong/releases/download/v1.0.0/latest.json",
+            None,
+        )
+        .is_err());
+        assert!(validate_updater_manifest_url(
+            "https://github.com/AnamnesAI/shutong/releases/download/v1.0.0/latest.json?foo=bar",
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn select_macos_app_bin_entries_extracts_only_three_safe_bins() {
+        let ok_listing = "\
+Shutong.app/
+Shutong.app/Contents/
+Shutong.app/Contents/MacOS/app
+Shutong.app/Contents/MacOS/st-kernel
+Shutong.app/Contents/MacOS/st-cli
+./Shutong.app/Contents/MacOS/st-mcp
+Shutong.app/Contents/Resources/other
+";
+        let picked = select_macos_app_bin_entries(ok_listing).unwrap();
+        assert_eq!(picked.len(), 3);
+
+        let missing = "Shutong.app/Contents/MacOS/st-kernel\nShutong.app/Contents/MacOS/st-cli\n";
+        assert!(select_macos_app_bin_entries(missing).is_err());
+
+        let traversal = "Shutong.app/Contents/MacOS/../../evil\n";
+        assert!(select_macos_app_bin_entries(traversal).is_err());
+
+        let abs_path = "/Shutong.app/Contents/MacOS/st-kernel\n";
+        assert!(select_macos_app_bin_entries(abs_path).is_err());
+
+        let dup = "\
+Shutong.app/Contents/MacOS/st-kernel
+Shutong.app/Contents/MacOS/st-kernel
+Shutong.app/Contents/MacOS/st-cli
+Shutong.app/Contents/MacOS/st-mcp
+";
+        assert!(select_macos_app_bin_entries(dup).is_err());
     }
 }
