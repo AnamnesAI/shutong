@@ -2503,7 +2503,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shutong-cli"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "shutong-client"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -2528,11 +2528,11 @@ dependencies = [
 
 [[package]]
 name = "shutong-home"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 
 [[package]]
 name = "shutong-kernel"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 dependencies = [
  "axum",
  "candle-core",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "shutong-mcp"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 dependencies = [
  "serde_json",
  "shutong-client",
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "shutong-session"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "shutong-upgrade"
-version = "0.6.238-beta.8"
+version = "0.6.238-beta.9"
 dependencies = [
  "chrono",
  "libc",
