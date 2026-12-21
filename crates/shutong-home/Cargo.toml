@@ -1,6 +1,6 @@
 [package]
 name = "shutong-home"
-version = "0.6.238-beta.7"
+version = "0.6.238-beta.8"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
