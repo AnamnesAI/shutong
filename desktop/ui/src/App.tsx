@@ -1128,7 +1128,7 @@ export default function App() {
               onOpen={() => {
                 setMobileNavOpen(false)
                 setVersionJumpKey(k => k + 1)
-                location.hash = '#version'
+                location.hash = '#/version'
               }}
             />
             <LoginAutostart />
