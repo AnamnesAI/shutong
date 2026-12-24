@@ -598,10 +598,12 @@ pub(crate) fn memory_hybrid_rank_full(qv: &[f32], q_tokens: &[String], rows: &[M
     picks
 }
 
-/// EVOLVES 折叠（非最新版映射到最新版行）+ 结晶提权（×1.2）+ 按行去重，纯函数可测
-pub(crate) fn fold_boost_dedupe(mut picks: Vec<MemPick>, rows: &[MemHitRow],
-                     latest: &std::collections::HashMap<String, String>,
-                     crystals: &std::collections::HashSet<String>) -> Vec<MemPick> {
+/// EVOLVES 折叠（非最新版映射到最新版行）+ 按行去重，纯函数可测。
+/// The former crystal-member boost (x1.2) was removed on purpose: memory-lane baselines
+/// ranked best without it (P@5 +0.053, no query got worse). Once crystals are produced per
+/// bucket, a boost would only ever lift classified memories and never plain notes.
+pub(crate) fn fold_dedupe(mut picks: Vec<MemPick>, rows: &[MemHitRow],
+                     latest: &std::collections::HashMap<String, String>) -> Vec<MemPick> {
     let row_idx: std::collections::HashMap<&str, usize> = rows.iter().enumerate()
         .map(|(i, r)| (r.id.as_str(), i)).collect();
     for p in picks.iter_mut() {
@@ -614,13 +616,9 @@ pub(crate) fn fold_boost_dedupe(mut picks: Vec<MemPick>, rows: &[MemHitRow],
             }
         }
     }
-    // 去重保最高分（picks 已降序）；再结晶提权重排
+    // Keep the best pick per row (picks are already sorted); scores and order stay untouched.
     let mut seen = std::collections::HashSet::new();
     picks.retain(|p| seen.insert(p.idx));
-    for p in picks.iter_mut() {
-        if crystals.contains(rows[p.idx].id.as_str()) { p.score *= 1.2; }
-    }
-    picks.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
     picks
 }
 
@@ -682,22 +680,7 @@ pub(crate) fn load_latest_map(conn: &Connection) -> std::collections::HashMap<St
     latest
 }
 
-/// 结晶成员全集（crystals.mem_ids JSON 数组解析失败静默跳过）。
-/// 只认未归档结晶（增强项）：归档旧结晶后，成员的 ×1.2 提权要跟着退场——改前这里不看
-/// archived，归档过的结晶成员一直提权。
-pub(crate) fn load_crystal_ids(conn: &Connection) -> std::collections::HashSet<String> {
-    let rows: Vec<String> = conn.prepare("SELECT COALESCE(mem_ids,'[]') FROM crystals WHERE COALESCE(archived,0)=0")
-        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0))
-            .map(|it| it.filter_map(row_ok).collect()))
-        .unwrap_or_default();
-    let mut out = std::collections::HashSet::new();
-    for mems in rows {
-        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&mems) { out.extend(ids); }
-    }
-    out
-}
-
-/// memories 混合检索 + 联想四源（ kind=memory|all 的核心； graph_lanes 扩展路+折叠+提权）
+/// memories 混合检索 + 联想四源（ kind=memory|all 的核心； graph_lanes 扩展路+折叠去重）
 pub(crate) fn do_memory_hybrid_hits(kconn: &Connection, mconn: &Connection, query: &str,
                          top_n: usize, space: Option<&str>, graph_lanes: bool,
                          do_fresh: bool, deep: bool, do_rerank: bool,
@@ -803,8 +786,7 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
     // 被弃行旧版命中折向保留行新版，不再反向把现行版折向旧行）
     let mapped = if graph_lanes {
         let latest = load_latest_map(mconn);
-        let crystals = load_crystal_ids(mconn);
-        fold_boost_dedupe(picks, &rows, &latest, &crystals)
+        fold_dedupe(picks, &rows, &latest)
     } else { picks };
     // freshness re-rank（访问驱动；无访问记录回落 created_at；fresh=false 跳过）
     // 半衰期随 importance 反比拉长——imp 0.5→30d（默认行为不变），1.0→45d，0.1→18d
@@ -2913,8 +2895,9 @@ pub(crate) mod related_tests {
         assert!((sum - full[0].score).abs() < 1e-12, "breakdown 守恒：{full:?}");
     }
 
+    /// The crystal-member boost is gone: folding and de-duplication stay, scores never change.
     #[test]
-    fn r17_2_fold_boost_dedupe() {
+    fn fold_dedupe_without_crystal_boost() {
         let rows = vec![
             MemHitRow { id: "v1".into(), title: "旧版".into(), content: "c".into(),
                 mtype: "fact".into(), importance: 0.5, labels: String::new(), vector: vec![] },
@@ -2930,17 +2913,18 @@ pub(crate) mod related_tests {
         latest.insert("v2".to_string(), "v3".to_string());
         latest.insert("v3".to_string(), "v3".to_string());
         latest.insert("cry".to_string(), "cry".to_string());
-        let mut crystals = std::collections::HashSet::new();
-        crystals.insert("cry".to_string());
-        // picks：v1 与 v2 都折叠到 v3；cry 单独（0.009，提权 ×1.2=0.0108 后反超 v3 的 0.01）
+        // picks: v1 and v2 both fold into v3; cry stands alone (0.009). Under the old boost,
+        // cry as a crystal member would be lifted to 0.0108 and overtake v3 (0.01).
         let mk = |idx: usize, score: f64, lane: &'static str| MemPick {
             idx, score, lane, points: vec![(lane, score)] };
         let picks = vec![mk(0, 0.01, "vector"), mk(1, 0.009, "vector"), mk(3, 0.009, "bm25")];
-        let out = fold_boost_dedupe(picks, &rows, &latest, &crystals);
-        // v1/v2 → v3 去重剩一条且行指到 idx2、points 带 evolves；cry 提权后第一
+        let out = fold_dedupe(picks, &rows, &latest);
+        // v1/v2 → v3 collapse into one pick that points at idx2 and carries an `evolves`
+        // point; cry keeps its score and stays behind v3.
         assert_eq!(out.len(), 2, "折叠去重：{out:?}");
-        assert_eq!(out[0].idx, 3, "结晶提权后 cry 第一：{out:?}");
-        assert!((out[0].score - 0.0108).abs() < 1e-9, "0.009×1.2=0.0108：{out:?}");
+        assert_eq!(out[0].idx, 2, "no boost for crystal members, v3 stays first: {out:?}");
+        let cry = out.iter().find(|p| p.idx == 3).unwrap();
+        assert!((cry.score - 0.009).abs() < 1e-9, "score unchanged: {out:?}");
         let v3 = out.iter().find(|p| p.idx == 2).unwrap();
         assert!(v3.points.iter().any(|(n, _)| *n == "evolves"), "折叠行 points 带 evolves：{out:?}");
     }
@@ -3061,24 +3045,6 @@ pub(crate) mod related_tests {
             superseded: claims_superseded(&latest2, "a2"), valid_to_past: false,
             claim_status: "asserted".into(), challenged: false, newer_linked: None }]);
         assert_eq!(v, "OK", "保留版证据不得裁 SUPERSEDED：{v}");
-    }
-
-    #[test]
-    fn r17_2_load_crystal_ids_parses() {
-        let m = Connection::open_in_memory().unwrap();
-        m.execute_batch("
-          CREATE TABLE crystals(id TEXT PRIMARY KEY, title TEXT, content TEXT,
-            mem_ids TEXT, score REAL DEFAULT 0, updated_at TEXT DEFAULT '', archived INTEGER DEFAULT 0);").unwrap();
-        m.execute("INSERT INTO crystals(id,title,mem_ids) VALUES('c1','t','[\"a\",\"b\"]')", []).unwrap();
-        m.execute("INSERT INTO crystals(id,title,mem_ids) VALUES('c2','t','not-json')", []).unwrap();
-        let ids = load_crystal_ids(&m);
-        assert!(ids.contains("a") && ids.contains("b"));
-        assert_eq!(ids.len(), 2, "坏 JSON 静默跳过：{ids:?}");
-        // 增强项：归档的结晶不再贡献成员（提权随归档退场）
-        m.execute("INSERT INTO crystals(id,title,mem_ids,archived) VALUES('old','旧','[\"x\",\"a\"]',1)", []).unwrap();
-        let ids = load_crystal_ids(&m);
-        assert_eq!(ids.len(), 2, "{ids:?}");
-        assert!(!ids.contains("x"), "归档结晶的成员不进全集");
     }
 
     #[test]
