@@ -3466,13 +3466,20 @@ fn names_in(dir: &Path) -> Vec<String> {
 /// 提交后把语料文件移到 corpus/archive/crystals-<标签>-<时间>/（不删）并删其检索块——
 /// 先移文件后删块，顺序同结晶演进，文件没移走就不删块（块删了文件还在，下轮 ingest 会把
 /// 旧文件重新灌回来）。`tag` 进批号：切换时的归档是 legacy，重新拟合前的是 rebuild。
-/// 成员提权随归档退场（related:load_crystal_ids 只认未归档结晶）。
+/// Crystal members are no longer boosted in retrieval (see `related::fold_dedupe`), so
+/// archiving only deals with the crystals and their corpus.
 fn archive_crystals_on(mem: &Connection, ids: &[String], tag: &str) -> Result<serde_json::Value, String> {
     if ids.is_empty() {
-        return Ok(serde_json::json!({"archived": 0, "batch": "", "files": 0, "moved": 0, "move_failed": 0, "chunk_failed": 0}));
+        return Ok(serde_json::json!({"archived": 0, "batch": "", "files": 0, "moved": 0, "move_failed": 0,
+            "chunk_failed": 0, "chunks_deleted": 0}));
     }
     let inbox = corpus_inbox_dir();
     let archive_root = inbox.parent().map(|p| p.join("archive")).unwrap_or_else(|| std::path::PathBuf::from("corpus/archive"));
+    // Open the retrieval DB first. Archiving without being able to drop chunks would flag
+    // crystals as archived while their corpus stays untouched, and the caller would not see
+    // why. If the DB cannot be opened, fail before anything is changed.
+    let kconn = kg_conn().map_err(|e| format!(
+        "retrieval DB unavailable, nothing archived (crystals and corpus untouched): {e}"))?;
     let files = corpus_files_of(&inbox, ids);
     let all_files: Vec<String> = files.values().flatten().cloned().collect();
     let now = now_utc();
@@ -3488,23 +3495,67 @@ fn archive_crystals_on(mem: &Connection, ids: &[String], tag: &str) -> Result<se
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     // 提交后的动作，失败只计数不回滚 ——
-    let dir = archive_root.join(&batch);
-    let kconn = kg_conn().ok();
-    let (mut moved, mut move_fail, mut chunk_fail) = (0usize, 0usize, 0usize);
+    let (moved, move_fail, chunk_fail, chunks) =
+        move_out_and_drop_chunks(&kconn, &inbox, &archive_root, &batch, &all_files);
+    Ok(serde_json::json!({"archived": archived, "batch": batch, "files": all_files.len(),
+        "moved": moved, "move_failed": move_fail, "chunk_failed": chunk_fail, "chunks_deleted": chunks}))
+}
+
+/// Post-commit step shared by archiving and sweeping: move the corpus files to
+/// `corpus/archive/<batch>/` and, for each moved file, drop its chunks and its ingest-ledger
+/// row. The order matches crystal evolution: a file that fails to move keeps its chunks,
+/// otherwise the next ingest would re-import it. The caller opens the retrieval connection
+/// before changing anything; moving files while chunks cannot be dropped would leave chunks
+/// without a source file and no entry point to clean them up later.
+/// The ledger row goes too: the ledger recognises files by content hash, so a file moved back
+/// into the inbox would be skipped by the next ingest and never re-chunked.
+/// Returns (moved, move_failed, index_failed, chunks_deleted).
+fn move_out_and_drop_chunks(kconn: &Connection, inbox: &Path, archive_root: &Path, batch: &str,
+    files: &[String]) -> (usize, usize, usize, usize) {
+    let dir = archive_root.join(batch);
+    let (mut moved, mut move_fail, mut index_fail, mut chunks) = (0usize, 0usize, 0usize, 0usize);
+    let mut failed: Vec<&str> = Vec::new();
     if std::fs::create_dir_all(&dir).is_err() {
-        move_fail = all_files.len();
+        move_fail = files.len();
     } else {
-        for name in &all_files {
+        for name in files {
             if std::fs::rename(inbox.join(name), dir.join(name)).is_err() { move_fail += 1; continue; }
             moved += 1;
-            match &kconn {
-                Some(k) => if k.execute("DELETE FROM chunks WHERE file=?1", [name]).is_err() { chunk_fail += 1; },
-                None => chunk_fail += 1,
-            }
+            let clean = match kconn.execute("DELETE FROM chunks WHERE file=?1", [name]) {
+                Ok(n) => { chunks += n; drop_ingest_ledger(kconn, name) }
+                Err(_) => false,
+            };
+            if !clean { index_fail += 1; failed.push(name); }
         }
     }
-    Ok(serde_json::json!({"archived": archived, "batch": batch, "files": all_files.len(),
-        "moved": moved, "move_failed": move_fail, "chunk_failed": chunk_fail}))
+    // Log the names of moved files whose index could not be cleaned: fixing them later is a
+    // manual job that needs the audit batch id and this list.
+    if !failed.is_empty() {
+        log_event("warn", "crystal", &format!(
+            "corpus moved but index not cleaned ({index_fail} files, batch {batch}): {}", failed.join(", ")));
+    }
+    (moved, move_fail, index_fail, chunks)
+}
+
+/// Crystal ids of the latest archive record that has not been fully restored, i.e. the one
+/// `restore` acts on. Empty when there is none.
+fn restorable_ids(mem: &Connection) -> Result<std::collections::HashSet<String>, String> {
+    let details: Vec<String> = mem.prepare(
+        "SELECT details FROM audit_log WHERE action='crystal_legacy_archive' ORDER BY rowid DESC")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten().collect();
+    let Some(d) = details.into_iter().find(|d| {
+        serde_json::from_str::<serde_json::Value>(d).ok().is_some_and(|v| v["restored_at"].is_null())
+    }) else { return Ok(Default::default()) };
+    let v: serde_json::Value = serde_json::from_str(&d).map_err(|e| e.to_string())?;
+    Ok(serde_json::from_str::<Vec<String>>(v["ids"].to_string().as_str()).unwrap_or_default().into_iter().collect())
+}
+
+/// Drop the ingest-ledger row of one file. A database without that table (test fixtures) does
+/// not count as a failure.
+fn drop_ingest_ledger(k: &Connection, name: &str) -> bool {
+    k.execute("DELETE FROM ingest_ledger WHERE file=?1", [name]).map(|_| true)
+        .unwrap_or_else(|e| e.to_string().contains("no such table"))
 }
 
 /// 拟合分桶的核心（输入已嵌入）：算桶、出统计；apply=true 时把中心整体替换落库
@@ -3723,16 +3774,61 @@ fn crystal_run_timed(mem: &Connection, rows: &[CrystalRow], vecs: &[Vec<f32>], c
         "note": note}))
 }
 
-/// 归档旧结晶（apply）或按最近一次归档记录恢复（restore）。两者都缺省只清点不写。
+/// 归档旧结晶（apply）、按最近一次归档记录恢复（restore）、清扫已归档结晶的语料
+/// （sweep_archived）。三者都缺省只清点不写。
 /// 旧结晶＝分桶落库之前建的在册结晶。恢复按审计流水反向执行；语料没全部移回时不算
 /// 恢复完，可以再调一次接着移。恢复不碰归档之后新出的结晶——归档回来的旧结晶会把所有桶
 /// 判成已覆盖，所以恢复只在还没出新结晶时有意义。
-pub(crate) fn crystal_legacy_archive(apply: bool, restore: bool) -> Result<serde_json::Value, String> {
+/// Sweep = corpus files of archived crystals (from any batch) that are still in the inbox:
+/// move them to the archive directory and drop their chunks; crystal flags are untouched.
+/// The sweep writes its own audit action (`crystal_corpus_sweep`) so that `restore`, which
+/// un-archives the crystals of the latest unrestored `crystal_legacy_archive` record, can
+/// never bring those crystals back. There is no unsweep endpoint: to get files back, move
+/// them from `corpus/archive/crystals-sweep-<time>/` into the inbox; their ledger rows are
+/// gone, so the next ingest re-chunks them.
+/// Crystals of the latest unrestored archive record are skipped: files that failed to move
+/// when that batch was archived are still in the inbox and belong to a restore, not to a
+/// sweep. Preview and run both report them as `skipped`.
+pub(crate) fn crystal_legacy_archive(apply: bool, restore: bool, sweep: bool) -> Result<serde_json::Value, String> {
     let mem = Connection::open(data_file("memory.db")).map_err(|e| e.to_string())?;
     mem.execute_batch("PRAGMA busy_timeout=8000;").map_err(|e| e.to_string())?;
     let inbox = corpus_inbox_dir();
     let archive_root = inbox.parent().map(|p| p.join("archive")).unwrap_or_else(|| std::path::PathBuf::from("corpus/archive"));
     let now = now_utc();
+    if restore && sweep { return Err("restore and sweep_archived cannot be combined".into()); }
+    if sweep {
+        let ids: Vec<String> = mem.prepare("SELECT id FROM crystals WHERE COALESCE(archived,0)=1 ORDER BY id")
+            .map_err(|e| e.to_string())?
+            .query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten().collect();
+        let mut files = corpus_files_of(&inbox, &ids);
+        let restorable = restorable_ids(&mem)?;
+        let skipped = files.iter().filter(|(id, _)| restorable.contains(*id)).count();
+        files.retain(|id, _| !restorable.contains(id));
+        let all_files: Vec<String> = files.values().flatten().cloned().collect();
+        if !apply {
+            return Ok(serde_json::json!({"ok": true, "apply": false, "sweep_archived": true,
+                "crystals": files.len(), "files": all_files.len(), "skipped": skipped,
+                "items": files.iter().map(|(id, fs)| serde_json::json!({"id": id, "files": fs.len()})).collect::<Vec<_>>(),
+                "note": "dry run: apply=true moves the files to corpus/archive and drops their chunks; crystal flags stay untouched"}));
+        }
+        if all_files.is_empty() {
+            return Ok(serde_json::json!({"ok": true, "apply": true, "sweep_archived": true, "crystals": 0, "files": 0,
+                "skipped": skipped, "batch": "", "moved": 0, "move_failed": 0, "chunk_failed": 0, "chunks_deleted": 0}));
+        }
+        // Open the retrieval DB before writing any audit row: an audit row without a batch
+        // directory would be misleading.
+        let kconn = kg_conn().map_err(|e| format!(
+            "retrieval DB unavailable, nothing swept (files and chunks untouched): {e}"))?;
+        // Audit first, then move: if the run dies halfway, the batch id finds what was moved.
+        let batch = format!("crystals-sweep-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        t8_audit(&mem, "crystal_corpus_sweep", &batch, serde_json::json!({"ids": files.keys().collect::<Vec<_>>(),
+            "files": all_files}))?;
+        let (moved, move_fail, chunk_fail, chunks) =
+            move_out_and_drop_chunks(&kconn, &inbox, &archive_root, &batch, &all_files);
+        return Ok(serde_json::json!({"ok": true, "apply": true, "sweep_archived": true, "crystals": files.len(),
+            "files": all_files.len(), "skipped": skipped, "batch": batch, "moved": moved, "move_failed": move_fail,
+            "chunk_failed": chunk_fail, "chunks_deleted": chunks}));
+    }
     if restore {
         // 最近一次还没恢复完的归档记录。按 rowid 取：真相库这张表的建表语句有带 id 列和不带的两种，
         // rowid 两种结构下都成立
@@ -3760,14 +3856,32 @@ pub(crate) fn crystal_legacy_archive(apply: bool, restore: bool) -> Result<serde
         // 文件移回（下轮 ingest 重新切块）。上次已经移回的不算失败；两边都不在的算丢失——
         // 再调也找不回来，不能让它卡住「恢复完」的判定。没全部移回就不标记恢复完，可以再调接着移
         let dir = archive_root.join(&batch);
-        let (mut back, mut fail, mut lost) = (0usize, 0usize, 0usize);
+        // Also drop the ingest-ledger row of every file that is back in the inbox. Batches
+        // archived before this step existed deleted the chunks but kept the row, so an
+        // unchanged content hash made the next ingest skip the file: the crystals came back,
+        // their corpus did not.
+        let kconn = kg_conn().ok();
+        let (mut back, mut fail, mut lost, mut ledger_fail) = (0usize, 0usize, 0usize, 0usize);
         for name in &files {
             let (src, dst) = (dir.join(name), inbox.join(name));
-            if dst.is_file() { back += 1; continue; }
-            if !src.exists() { lost += 1; continue; }
-            if std::fs::rename(&src, &dst).is_ok() { back += 1 } else { fail += 1 }
+            if !dst.is_file() {
+                if !src.exists() { lost += 1; continue; }
+                if std::fs::rename(&src, &dst).is_err() { fail += 1; continue; }
+            }
+            back += 1;
+            match &kconn {
+                Some(k) => if !drop_ingest_ledger(k, name) { ledger_fail += 1; },
+                None => ledger_fail += 1,
+            }
         }
-        if fail == 0 {
+        // A restore with leftover ledger rows is not complete: once the record is marked
+        // restored it cannot be found again and the corpus would never return to retrieval.
+        // Leaving it unmarked lets the next restore call finish the cleanup.
+        if ledger_fail > 0 {
+            log_event("warn", "crystal", &format!(
+                "crystal restore: ingest-ledger rows of {ledger_fail} files not removed (batch {batch}); call restore again to retry"));
+        }
+        if fail == 0 && ledger_fail == 0 {
             v["restored_at"] = serde_json::json!(now);
             mem.execute("UPDATE audit_log SET details=?1 WHERE rowid=?2", rusqlite::params![v.to_string(), row_id])
                 .map_err(|e| e.to_string())?;
@@ -3777,8 +3891,9 @@ pub(crate) fn crystal_legacy_archive(apply: bool, restore: bool) -> Result<serde
             t8_audit(&mem, "crystal_legacy_restore", &batch, serde_json::json!({"crystals": restored,
                 "files_moved_back": back, "files_lost": lost}))?;
         }
-        return Ok(serde_json::json!({"ok": true, "restore": true, "restored": restored, "complete": fail == 0,
-            "files_moved_back": back, "move_failed": fail, "files_lost": lost, "batch": batch}));
+        return Ok(serde_json::json!({"ok": true, "restore": true, "restored": restored,
+            "complete": fail == 0 && ledger_fail == 0, "files_moved_back": back, "move_failed": fail,
+            "files_lost": lost, "ledger_failed": ledger_fail, "batch": batch}));
     }
     let legacy = legacy_crystals(&mem)?;
     let ids: Vec<String> = legacy.iter().map(|c| c.0.clone()).collect();
@@ -3791,7 +3906,7 @@ pub(crate) fn crystal_legacy_archive(apply: bool, restore: bool) -> Result<serde
     let a = archive_crystals_on(&mem, &ids, "legacy")?;
     Ok(serde_json::json!({"ok": true, "apply": true, "crystals": legacy.len(), "archived": a["archived"],
         "batch": a["batch"], "files": a["files"], "moved": a["moved"], "move_failed": a["move_failed"],
-        "chunk_failed": a["chunk_failed"]}))
+        "chunk_failed": a["chunk_failed"], "chunks_deleted": a["chunks_deleted"]}))
 }
 
 // 导入导出链 Rust 原生 ----------
@@ -5967,6 +6082,14 @@ mod exp_t8_crystal_bucket_tests {
         Home { _lock: lock, root, mem }
     }
 
+    /// `ST_KERNEL_DB` is process-wide. Fixtures in this module hold `ST_HOME_TEST_LOCK` for
+    /// their whole lifetime, so no other test reads it meanwhile; the guard makes sure the
+    /// variable is removed on scope exit, panic unwinding included.
+    struct KernelDbUnset;
+    impl Drop for KernelDbUnset {
+        fn drop(&mut self) { std::env::remove_var("ST_KERNEL_DB"); }
+    }
+
     /// 写入 v.length 条已归类记忆（id 按下标补零，与 v 同序），外加 2 条不该进结晶的
     fn seed(h: &Home, v: &[Vec<f32>]) -> (Vec<CrystalRow>, Vec<Vec<f32>>) {
         for i in 0..v.len() {
@@ -6224,19 +6347,25 @@ mod exp_t8_crystal_bucket_tests {
         std::fs::write(inbox.join("b-small.md"), front("small")).unwrap();
         std::fs::write(inbox.join("c-gone.md"), front("gone")).unwrap();
         std::fs::write(inbox.join("d-other.md"), "没有 origin").unwrap();
-        Connection::open(h.root.join("data/kernel.db")).unwrap()
-            .execute_batch("INSERT INTO chunks(file,text) VALUES('a-big.md','旧'),('b-small.md','留')").unwrap();
+        let k = Connection::open(h.root.join("data/kernel.db")).unwrap();
+        k.execute_batch("INSERT INTO chunks(file,text) VALUES('a-big.md','旧'),('b-small.md','留')").unwrap();
+        // Ingest ledger: both legacy crystals have a row keyed by content hash.
+        k.execute_batch("CREATE TABLE ingest_ledger(file TEXT PRIMARY KEY, sig TEXT, updated_at TEXT);
+            INSERT INTO ingest_ledger VALUES('a-big.md','s1','2026-12-01'),('b-small.md','s2','2026-12-01');").unwrap();
+        let ledger = || -> Vec<String> {
+            k.prepare("SELECT file FROM ingest_ledger ORDER BY file").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
         let arch = |id: &str| -> i64 {
             h.mem.query_row("SELECT archived FROM crystals WHERE id=?1", [id], |r| r.get(0)).unwrap()
         };
         // 预览：只清点，什么都不动。旧结晶＝分桶之前建的在册结晶，不看成员多少
-        let d = crystal_legacy_archive(false, false).unwrap();
+        let d = crystal_legacy_archive(false, false, false).unwrap();
         assert_eq!((d["ok"].as_bool(), d["apply"].as_bool(), d["crystals"].as_u64(), d["files"].as_u64()),
             (Some(true), Some(false), Some(2), Some(2)), "{d}");
         assert_eq!((arch("big"), names_in(&inbox).len()), (0, 4), "预览不改归档位、不动文件");
         // 执行：在册的两颗都归档（成员少的也是旧分桶的产物），语料移到归档目录、检索块删除；
         // 早已归档的和别人的文件都不碰
-        let a = crystal_legacy_archive(true, false).unwrap();
+        let a = crystal_legacy_archive(true, false, false).unwrap();
         assert_eq!((a["ok"].as_bool(), a["archived"].as_u64(), a["moved"].as_u64(), a["chunk_failed"].as_u64()),
             (Some(true), Some(2), Some(2), Some(0)), "{a}");
         assert_eq!((arch("big"), arch("small"), arch("gone")), (1, 1, 1));
@@ -6247,26 +6376,189 @@ mod exp_t8_crystal_bucket_tests {
             .prepare("SELECT file FROM chunks ORDER BY file").unwrap()
             .query_map([], |r| r.get(0)).unwrap().flatten().collect();
         assert_eq!(left, Vec::<String>::new(), "两颗旧结晶的检索块都删掉");
-        assert_eq!(crystal_legacy_archive(true, false).unwrap()["archived"].as_u64(), Some(0), "没有可归档的了");
+        assert_eq!(ledger(), Vec::<String>::new(), "ledger rows are dropped as well, so files moved back get re-chunked");
+        // Stand in for batches archived before ledger cleanup existed: put the two rows back,
+        // then restore.
+        k.execute_batch("INSERT INTO ingest_ledger VALUES('a-big.md','s1','2026-12-01'),('b-small.md','s2','2026-12-01');").unwrap();
+        assert_eq!(crystal_legacy_archive(true, false, false).unwrap()["archived"].as_u64(), Some(0), "没有可归档的了");
         // 恢复：结晶先回来；语料没全部移回不算恢复完，可以再调接着移
         std::fs::create_dir_all(inbox.join("b-small.md")).unwrap();          // 目标位置被占：模拟一个文件移不回来
         std::fs::write(inbox.join("b-small.md/占位"), "x").unwrap();
-        let r = crystal_legacy_archive(false, true).unwrap();
+        let r = crystal_legacy_archive(false, true, false).unwrap();
         assert_eq!((r["ok"].as_bool(), r["restored"].as_u64(), r["files_moved_back"].as_u64(), r["move_failed"].as_u64(), r["complete"].as_bool()),
             (Some(true), Some(2), Some(1), Some(1), Some(false)), "{r}");
         assert_eq!((arch("big"), arch("small")), (0, 0), "结晶已回到未归档");
+        assert_eq!(ledger(), ["b-small.md"], "the row of the file back in the inbox is dropped; the other one waits");
         std::fs::remove_dir_all(inbox.join("b-small.md")).unwrap();
         std::fs::remove_file(inbox.join("a-big.md")).unwrap();              // a-big 两边都不在了：算丢失，不再卡住恢复完
-        let r = crystal_legacy_archive(false, true).unwrap();
-        assert_eq!((r["restored"].as_u64(), r["files_moved_back"].as_u64(), r["move_failed"].as_u64(), r["files_lost"].as_u64(), r["complete"].as_bool()),
-            (Some(0), Some(1), Some(0), Some(1), Some(true)), "接着移剩下的；丢失的不算失败: {r}");
+        // Second restore while the retrieval DB cannot be opened: the file still moves back,
+        // its ledger row cannot be dropped, so the restore does not count as complete and the
+        // record is not marked as restored.
+        {
+            let _u = KernelDbUnset;
+            std::env::set_var("ST_KERNEL_DB", h.root.join("nodir").join("kernel.db"));
+            let r = crystal_legacy_archive(false, true, false).unwrap();
+            assert_eq!((r["restored"].as_u64(), r["files_moved_back"].as_u64(), r["files_lost"].as_u64(), r["ledger_failed"].as_u64(), r["complete"].as_bool()),
+                (Some(0), Some(1), Some(1), Some(1), Some(false)), "{r}");
+        }
         assert_eq!(names_in(&inbox), ["b-small.md", "c-gone.md", "d-other.md"]);
+        assert_eq!(ledger(), ["b-small.md"], "the uncleaned row stays for the next call");
+        // Third call with the DB reachable: the file is already in the inbox, so that branch
+        // drops the row and the restore completes.
+        let r = crystal_legacy_archive(false, true, false).unwrap();
+        assert_eq!((r["restored"].as_u64(), r["files_moved_back"].as_u64(), r["move_failed"].as_u64(), r["files_lost"].as_u64(), r["ledger_failed"].as_u64(), r["complete"].as_bool()),
+            (Some(0), Some(1), Some(0), Some(1), Some(0), Some(true)), "{r}");
+        assert_eq!(ledger(), Vec::<String>::new(), "ledger rows of both files are gone: the next ingest re-chunks them");
         let restores: i64 = h.mem.query_row("SELECT count(*) FROM audit_log WHERE action='crystal_legacy_restore'", [], |r| r.get(0)).unwrap();
-        assert_eq!(restores, 2, "两次有效的恢复各写一行审计");
-        let done = crystal_legacy_archive(false, true).unwrap();
+        assert_eq!(restores, 3, "三次有效的恢复各写一行审计");
+        let done = crystal_legacy_archive(false, true, false).unwrap();
         assert_eq!((done["ok"].as_bool(), done["error"].as_str().is_some()), (Some(false), true), "恢复完的批次不能再恢复: {done}");
         let restores: i64 = h.mem.query_row("SELECT count(*) FROM audit_log WHERE action='crystal_legacy_restore'", [], |r| r.get(0)).unwrap();
-        assert_eq!(restores, 2, "被拒绝的恢复不写审计");
+        assert_eq!(restores, 3, "被拒绝的恢复不写审计");
+        // Sweep the corpus of long-archived crystals: flags stay untouched and the sweep does
+        // not occupy the "latest archive record", so restore is not misled by it.
+        let s = crystal_legacy_archive(true, false, true).unwrap();
+        assert_eq!((s["crystals"].as_u64(), s["moved"].as_u64()), (Some(1), Some(1)), "{s}");
+        assert_eq!((arch("big"), arch("small"), arch("gone")), (0, 0, 1), "the sweep leaves the archived flags alone");
+        assert_eq!(names_in(&inbox), ["b-small.md", "d-other.md"]);
+    }
+
+    /// When the retrieval DB cannot be opened, archiving and sweeping do nothing at all:
+    /// no archived flag, no audit row, no file touched, and the error says why. Before this
+    /// guard the files were still moved while the chunks stayed, leaving chunks without a
+    /// source file and no visible reason for the caller.
+    #[test]
+    fn archive_and_sweep_do_nothing_when_kernel_db_unavailable() {
+        let h = home("nokdb");
+        h.mem.execute_batch(
+            "INSERT INTO crystals(id,title,content,mem_ids,score,created_at,updated_at,archived) VALUES
+             ('c1','legacy crystal still active','body','[\"a1\"]',7,'2026-11-01','2026-11-01',0),
+             ('c2','archived long ago','body','[\"a2\"]',7,'2026-11-01','2026-11-01',1);").unwrap();
+        let inbox = corpus_inbox_dir();
+        let front = |cid: &str| format!("---\nsource: shutong\ntype: crystal\norigin: \"crystal:{cid}\"\n---\n\n# t\n\nbody\n");
+        std::fs::write(inbox.join("a-c1.md"), front("c1")).unwrap();
+        std::fs::write(inbox.join("b-c2.md"), front("c2")).unwrap();
+        let audits = |action: &str| -> i64 {
+            h.mem.query_row("SELECT count(*) FROM audit_log WHERE action=?1", [action], |r| r.get(0)).unwrap()
+        };
+        {
+            let _u = KernelDbUnset;
+            std::env::set_var("ST_KERNEL_DB", h.root.join("nodir").join("kernel.db"));
+            assert!(kg_conn().is_err(), "precondition: the retrieval DB cannot be opened");
+            let e = crystal_legacy_archive(true, false, false).unwrap_err();
+            assert!(e.contains("retrieval DB unavailable"), "archive: {e}");
+            let e = crystal_legacy_archive(true, false, true).unwrap_err();
+            assert!(e.contains("retrieval DB unavailable"), "sweep: {e}");
+            // The preview does not need the retrieval DB and keeps working.
+            let d = crystal_legacy_archive(false, false, true).unwrap();
+            assert_eq!((d["crystals"].as_u64(), d["files"].as_u64()), (Some(1), Some(1)), "{d}");
+        }
+        let arch: i64 = h.mem.query_row("SELECT archived FROM crystals WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(arch, 0, "the crystal was not flagged as archived");
+        assert_eq!((audits("crystal_legacy_archive"), audits("crystal_corpus_sweep")), (0, 0), "no audit row is written");
+        assert_eq!(names_in(&inbox), ["a-c1.md", "b-c2.md"], "no file is touched");
+        assert!(!inbox.parent().unwrap().join("archive").exists(), "no batch directory is created");
+        // Once the DB is reachable again the same calls go through.
+        let a = crystal_legacy_archive(true, false, false).unwrap();
+        assert_eq!((a["archived"].as_u64(), a["moved"].as_u64()), (Some(1), Some(1)), "{a}");
+        let s = crystal_legacy_archive(true, false, true).unwrap();
+        assert_eq!((s["crystals"].as_u64(), s["moved"].as_u64(), s["skipped"].as_u64()), (Some(1), Some(1), Some(0)), "{s}");
+        assert_eq!(names_in(&inbox), Vec::<String>::new());
+    }
+
+    /// Sweep the corpus of archived crystals: only `archived=1` crystals whose files are still
+    /// in the inbox are touched. Active crystals, foreign files and unrelated chunks stay.
+    /// The audit action is separate from archiving.
+    #[test]
+    fn sweep_archived_corpus_previews_applies_and_leaves_flags() {
+        let h = home("sweep");
+        h.mem.execute_batch(
+            "INSERT INTO crystals(id,title,content,mem_ids,score,created_at,updated_at,archived) VALUES
+             ('old1','archived long ago, one','old body','[\"a1\"]',7,'2026-11-01','2026-11-01',1),
+             ('old2','archived long ago, two','old body','[\"a2\"]',7,'2026-11-02','2026-11-02',1),
+             ('nofile','archived, corpus already gone','old body','[\"a3\"]',7,'2026-11-03','2026-11-03',1),
+             ('live','active crystal','new body','[\"b1\",\"b2\",\"b3\"]',7,'2026-12-17','2026-12-17',0);").unwrap();
+        let inbox = corpus_inbox_dir();
+        let front = |cid: &str| format!("---\nsource: shutong\ntype: crystal\norigin: \"crystal:{cid}\"\n---\n\n# t\n\nbody\n");
+        std::fs::write(inbox.join("o1-old1.md"), front("old1")).unwrap();
+        std::fs::write(inbox.join("o2-old2.md"), front("old2")).unwrap();
+        std::fs::write(inbox.join("l-live.md"), front("live")).unwrap();
+        std::fs::write(inbox.join("n-other.md"), "no origin").unwrap();
+        let k = Connection::open(h.root.join("data/kernel.db")).unwrap();
+        k.execute_batch("INSERT INTO chunks(file,text) VALUES('o1-old1.md','a'),('o1-old1.md','b'),('o2-old2.md','c'),('l-live.md','d'),('n-other.md','e')").unwrap();
+        // Ingest ledger with a row (content hash) for each of the four files. Dropping chunks
+        // without the row would make the next ingest skip a file moved back into the inbox.
+        k.execute_batch("CREATE TABLE ingest_ledger(file TEXT PRIMARY KEY, sig TEXT, updated_at TEXT);
+            INSERT INTO ingest_ledger VALUES('o1-old1.md','s1','2026-11-01'),('o2-old2.md','s2','2026-11-02'),
+            ('l-live.md','s3','2026-12-17'),('n-other.md','s4','2026-12-01');").unwrap();
+        let ledger = |k: &Connection| -> Vec<String> {
+            k.prepare("SELECT file FROM ingest_ledger ORDER BY file").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        let arch = |id: &str| -> i64 {
+            h.mem.query_row("SELECT archived FROM crystals WHERE id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        let chunk_files = || -> Vec<String> {
+            k.prepare("SELECT file FROM chunks ORDER BY file, text").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        let audits = |action: &str| -> i64 {
+            h.mem.query_row("SELECT count(*) FROM audit_log WHERE action=?1", [action], |r| r.get(0)).unwrap()
+        };
+        // Preview only counts: two of the four files belong to long-archived crystals; the
+        // active crystal and the file without an origin do not count.
+        let d = crystal_legacy_archive(false, false, true).unwrap();
+        assert_eq!((d["ok"].as_bool(), d["apply"].as_bool(), d["crystals"].as_u64(), d["files"].as_u64()),
+            (Some(true), Some(false), Some(2), Some(2)), "{d}");
+        assert_eq!(d["items"][0]["id"], "old1", "{d}");
+        assert_eq!((names_in(&inbox).len(), chunk_files().len(), ledger(&k).len()), (4, 5, 4),
+            "the preview touches neither files, chunks nor ledger rows");
+        // Run: the two files move to the archive directory and their three chunks and ledger
+        // rows are dropped; the archived flags do not change.
+        let a = crystal_legacy_archive(true, false, true).unwrap();
+        assert_eq!((a["ok"].as_bool(), a["sweep_archived"].as_bool(), a["crystals"].as_u64(), a["moved"].as_u64(),
+            a["move_failed"].as_u64(), a["chunk_failed"].as_u64(), a["chunks_deleted"].as_u64()),
+            (Some(true), Some(true), Some(2), Some(2), Some(0), Some(0), Some(3)), "{a}");
+        assert_eq!((arch("old1"), arch("old2"), arch("nofile"), arch("live")), (1, 1, 1, 0), "the sweep leaves the flags alone");
+        assert_eq!(names_in(&inbox), ["l-live.md", "n-other.md"]);
+        let dir = inbox.parent().unwrap().join("archive").join(a["batch"].as_str().unwrap());
+        assert!(a["batch"].as_str().unwrap().starts_with("crystals-sweep-"), "batch id prefix: {a}");
+        assert_eq!(names_in(&dir), ["o1-old1.md", "o2-old2.md"], "corpus files are moved, not deleted");
+        assert_eq!(chunk_files(), ["l-live.md", "n-other.md"], "only the chunks of these two crystals are dropped");
+        assert_eq!(ledger(&k), ["l-live.md", "n-other.md"], "their ledger rows are dropped as well");
+        // Audit: one sweep row (crystal and file lists, batch id as target) and no archive
+        // row, so restore does not pick up a new record.
+        assert_eq!((audits("crystal_corpus_sweep"), audits("crystal_legacy_archive")), (1, 0));
+        let (target, details): (String, String) = h.mem.query_row(
+            "SELECT target_id, details FROM audit_log WHERE action='crystal_corpus_sweep'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!((target, v["ids"].clone(), v["files"].clone()),
+            (a["batch"].as_str().unwrap().to_string(), serde_json::json!(["old1", "old2"]), serde_json::json!(["o1-old1.md", "o2-old2.md"])));
+        let r = crystal_legacy_archive(false, true, false).unwrap();
+        assert_eq!(r["ok"], false, "there is no archive record to restore: {r}");
+        // A second run finds nothing to sweep and writes no audit row.
+        let again = crystal_legacy_archive(true, false, true).unwrap();
+        assert_eq!((again["crystals"].as_u64(), again["files"].as_u64(), again["chunks_deleted"].as_u64()), (Some(0), Some(0), Some(0)), "{again}");
+        assert_eq!(audits("crystal_corpus_sweep"), 1, "an empty sweep writes no audit row");
+        // restore and sweep_archived are mutually exclusive.
+        assert!(crystal_legacy_archive(false, true, true).is_err());
+        // Crystals of the latest unrestored archive record are skipped: files that failed to
+        // move back then still sit in the inbox and belong to a restore; sweeping them would
+        // make a later restore count them as lost.
+        h.mem.execute_batch(
+            "INSERT INTO crystals(id,title,content,mem_ids,score,created_at,updated_at,archived) VALUES
+             ('stuck','archived, file never moved','old body','[\"a4\"]',7,'2026-11-04','2026-11-04',1);").unwrap();
+        std::fs::write(inbox.join("s-stuck.md"), front("stuck")).unwrap();
+        let d = crystal_legacy_archive(false, false, true).unwrap();
+        assert_eq!((d["crystals"].as_u64(), d["skipped"].as_u64()), (Some(1), Some(0)), "no restorable record yet: counted as usual: {d}");
+        // The latest unrestored archive record now contains it.
+        h.mem.execute(
+            "INSERT INTO audit_log(ts,user,action,target_id,details) VALUES('2026-12-18','crystal_t8','crystal_legacy_archive','crystals-legacy-t',?1)",
+            [serde_json::json!({"ids": ["stuck"], "files": [], "tag": "legacy"}).to_string()]).unwrap();
+        let d = crystal_legacy_archive(false, false, true).unwrap();
+        assert_eq!((d["crystals"].as_u64(), d["skipped"].as_u64()), (Some(0), Some(1)), "in the restorable record: skipped by the preview: {d}");
+        let a = crystal_legacy_archive(true, false, true).unwrap();
+        assert_eq!((a["moved"].as_u64(), a["skipped"].as_u64()), (Some(0), Some(1)), "{a}");
+        assert_eq!(names_in(&inbox), ["l-live.md", "n-other.md", "s-stuck.md"], "its corpus stays where it is");
+        assert_eq!(audits("crystal_corpus_sweep"), 1, "nothing to sweep: no audit row");
     }
 
     /// 分桶落库之后出的结晶不算旧结晶：成员再多也不会被归档接口归掉
@@ -6281,10 +6573,10 @@ mod exp_t8_crystal_bucket_tests {
             "INSERT INTO crystals(id,title,content,mem_ids,score,created_at,updated_at,archived) VALUES
              ('old','分桶前的大结晶','旧正文','{big}',7,'2026-12-01T00:00:00+00:00','2026-12-01',0),
              ('new','分桶后出的结晶','新正文','{big}',7,'{future_ts}','{future_day}',0);")).unwrap();
-        let d = crystal_legacy_archive(false, false).unwrap();
+        let d = crystal_legacy_archive(false, false, false).unwrap();
         assert_eq!(d["crystals"], 2, "还没分桶时在册的全算: {d}");
         crystal_buckets_save(&h.mem, &[vec![1.0, 0.0]], &[1]).unwrap();
-        let d = crystal_legacy_archive(false, false).unwrap();
+        let d = crystal_legacy_archive(false, false, false).unwrap();
         assert_eq!((d["crystals"].as_u64(), d["items"][0]["id"].as_str()), (Some(1), Some("old")), "{d}");
     }
 

@@ -1219,6 +1219,7 @@ pub(crate) async fn crystals_run_api() -> Json<serde_json::Value> {
 // 两个接口都是主人的操作面：结晶是跨空间全局层，身份 key 定性拒（同 crystal_detail_api）。
 // 都缺省只算不写——rebuild 要带 apply=true 才把中心点落库；legacy 要带 apply=true 才归档、
 // restore=true 才按最近一次归档记录恢复。路由（lib.rs）由维护者接线。
+// sweep_archived=true (with apply=true) sweeps the corpus left behind by archived crystals.
 
 pub(crate) async fn crystal_buckets_rebuild_api(headers: axum::http::HeaderMap, uri: axum::http::Uri,
     Json(body): Json<serde_json::Value>) -> axum::response::Response {
@@ -1233,11 +1234,31 @@ pub(crate) async fn crystal_buckets_rebuild_api(headers: axum::http::HeaderMap, 
 
 pub(crate) async fn crystal_legacy_api(headers: axum::http::HeaderMap, uri: axum::http::Uri,
     Json(body): Json<serde_json::Value>) -> axum::response::Response {
+    use axum::response::IntoResponse;
     if identity_principal_of(&headers, &uri).is_some() { return t8_forbidden(); }
-    let (apply, restore) = (body["apply"].as_bool().unwrap_or(false), body["restore"].as_bool().unwrap_or(false));
-    let v = tokio::task::spawn_blocking(move || crate::memhealth::crystal_legacy_archive(apply, restore)).await
+    let (apply, restore, sweep) = match legacy_flags(&body) {
+        Ok(f) => f,
+        Err(e) => return (axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": e}))).into_response(),
+    };
+    let v = tokio::task::spawn_blocking(move || crate::memhealth::crystal_legacy_archive(apply, restore, sweep)).await
         .unwrap_or_else(|e| Err(format!("旧结晶归档工作线程异常: {e}")));
     t8_respond(v)
+}
+
+/// The three switches of the archive endpoint. A key that is present but not a boolean
+/// (e.g. "true" or 1) is an error instead of silently meaning false: for `sweep_archived`
+/// that would turn a sweep request into a different write (archiving legacy crystals).
+/// `restore` and `sweep_archived` are mutually exclusive.
+fn legacy_flags(body: &serde_json::Value) -> Result<(bool, bool, bool), String> {
+    let one = |k: &str| match body.get(k) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(v) => Err(format!("{k} must be a boolean, got {v}")),
+    };
+    let (apply, restore, sweep) = (one("apply")?, one("restore")?, one("sweep_archived")?);
+    if restore && sweep { return Err("restore and sweep_archived cannot be combined".into()); }
+    Ok((apply, restore, sweep))
 }
 
 fn t8_forbidden() -> axum::response::Response {
@@ -8555,5 +8576,23 @@ mod exp_t9_routes_tests {
         for (m, path) in [(Method::GET, "/api/v2/review/unverified"), (Method::POST, "/api/v2/review/confirm_batch")] {
             assert!(!crate::auth::identity_api_allowed(&m, path), "{path} 不得对身份密钥开放");
         }
+    }
+
+    /// The switches of the archive endpoint must be booleans; a non-boolean value is an
+    /// error (for `sweep_archived` read as false, apply=true would archive legacy crystals
+    /// instead of sweeping), and restore + sweep_archived are mutually exclusive.
+    #[test]
+    fn exp_t8_legacy_flags_must_be_bool() {
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(super::legacy_flags(&j("{}")).unwrap(), (false, false, false));
+        assert_eq!(super::legacy_flags(&j(r#"{"apply": true, "sweep_archived": true}"#)).unwrap(), (true, false, true));
+        assert_eq!(super::legacy_flags(&j(r#"{"apply": null, "restore": true}"#)).unwrap(), (false, true, false));
+        for bad in [r#"{"sweep_archived": "true"}"#, r#"{"sweep_archived": 1}"#,
+            r#"{"apply": "yes", "sweep_archived": true}"#, r#"{"restore": []}"#] {
+            let e = super::legacy_flags(&j(bad)).unwrap_err();
+            assert!(e.contains("must be a boolean"), "{bad} -> {e}");
+        }
+        let e = super::legacy_flags(&j(r#"{"restore": true, "sweep_archived": true}"#)).unwrap_err();
+        assert!(e.contains("cannot be combined"), "{e}");
     }
 }
