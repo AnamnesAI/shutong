@@ -4767,7 +4767,19 @@ mod t13_agent_tests {
         assert!(auth["frozen_at"].as_str().is_some(), "须带冻结时间戳");
         let next: String = conn.query_row(
             "SELECT next_run_at FROM agent_plans WHERE task_id='task_ps'", [], |row| row.get(0)).unwrap();
-        assert!(next.starts_with("2026-") && next.contains("T09:00:00+08:00"), "weekly 语法落库并推算下次: {next}");
+        // The coming Friday 09:00 at +08:00, whichever year it falls in. The year is not part
+        // of the expectation: a pinned "2026-" prefix made this test fail on every run after
+        // the last Friday of 2026.
+        use chrono::Datelike;
+        let next_dt = chrono::DateTime::<chrono::FixedOffset>::parse_from_rfc3339(&next)
+            .unwrap_or_else(|e| panic!("next_run_at 须为 RFC3339: {next} ({e})"));
+        assert_eq!(next_dt.weekday(), chrono::Weekday::Fri, "weekly 语法落库并推算下次: {next}");
+        assert_eq!(next_dt.time(), chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            "weekly 语法落库并推算下次: {next}");
+        assert_eq!(next_dt.offset().local_minus_utc(), 8 * 3600, "weekly 语法落库并推算下次: {next}");
+        let now = chrono::Utc::now();
+        assert!(next_dt > now && next_dt <= now + chrono::Duration::days(7) + chrono::Duration::seconds(5),
+            "下次运行须落在将来一周内: {next}");
         // 不存在的任务 → 404，不产孤儿计划
         let r = agent_plan_create_api(axum::extract::Path("task_ghost".into()),
             Json(serde_json::json!({"context_recipe": ["x"], "schedule": ""}))).await;
