@@ -728,15 +728,39 @@ fn setup_mcp_json_and_md(
 fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".config").join("opencode");
-    setup_mcp_json_and_md(
-        &dir,
-        "⚠️ ~/.config/opencode 不存在（OpenCode 未安装？）",
-        "opencode.json",
-        &dir.join("AGENTS.md"),
-        server,
-        token,
-        profile,
-    )
+    if !dir.exists() {
+        return vec!["⚠️ ~/.config/opencode 不存在（OpenCode 未安装？）".to_string()];
+    }
+    let mut steps = vec![];
+    if let Some(bin) = st_mcp_path() {
+        let mcp = dir.join("opencode.json");
+        if mcp.exists() { backup_file(&mcp); }
+        let mut v: Value = std::fs::read_to_string(&mcp)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or(json!({"mcp": {}}));
+        expect_object(&v["mcp"], "opencode.json「mcp」键");
+        let mut env = json!({
+            "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
+            "ST_SHUTONG_TOKEN": token
+        });
+        apply_profile_env(&mut env, profile);
+        v["mcp"]["shutong"] = json!({
+            "type": "local",
+            "command": [bin],
+            "environment": env
+        });
+        write_secret_0600(&mcp, &pretty(&v))
+            .unwrap_or_else(|e| die(&format!("write opencode.json failed: {e}")));
+        steps.push(format!("✅ MCP(local) → {}", mcp.display()));
+    }
+    let md_path = dir.join("AGENTS.md");
+    let old = std::fs::read_to_string(&md_path).unwrap_or_default();
+    if md_path.exists() { backup_file(&md_path); }
+    std::fs::write(&md_path, inject_managed_block(&old, SKILLS_MD))
+        .unwrap_or_else(|e| die(&format!("write {} failed: {e}", md_path.display())));
+    steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    steps
 }
 
 fn setup_windsurf(server: &str, token: &str, profile: &str) -> Vec<String> {
@@ -1028,9 +1052,9 @@ mod u2_profile_tests {
     #[test]
     fn t41_setup_opencode_windsurf_antigravity_idempotent() {
         let tmp = std::env::temp_dir().join(format!("st_t41_{}", std::process::id()));
-        std::fs::create_dir_all(tmp.join(".config/opencode")).unwrap();
-        std::fs::create_dir_all(tmp.join(".codeium/windsurf")).unwrap();
-        std::fs::create_dir_all(tmp.join(".gemini/antigravity")).unwrap();
+        std::fs::create_dir_all(tmp.join(".config").join("opencode")).unwrap();
+        std::fs::create_dir_all(tmp.join(".codeium").join("windsurf")).unwrap();
+        std::fs::create_dir_all(tmp.join(".gemini").join("antigravity")).unwrap();
 
         let _guard = crate::test_env::EnvGuard::lock(&["HOME"]);
         std::env::set_var("HOME", &tmp);
@@ -1046,11 +1070,13 @@ mod u2_profile_tests {
             assert!(r2.iter().any(|s| s.contains("指令区块")), "{r2:?}");
         }
 
-        let oc_md = std::fs::read_to_string(tmp.join(".config/opencode/AGENTS.md")).unwrap();
+        let oc_md = std::fs::read_to_string(tmp.join(".config").join("opencode").join("AGENTS.md")).unwrap();
         assert_eq!(oc_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {oc_md}");
         let ws_md = std::fs::read_to_string(tmp.join(".windsurfrules")).unwrap();
         assert_eq!(ws_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {ws_md}");
-        let ag_md = std::fs::read_to_string(tmp.join(".gemini/antigravity/AGENTS.md")).unwrap();
+        let ag_md = std::fs::read_to_string(tmp.join(".gemini").join("antigravity").join("AGENTS.md")).unwrap();
         assert_eq!(ag_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {ag_md}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2863,6 +2863,53 @@ fn plan_doc_sync(
     plan
 }
 
+fn is_safe_sync_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.ends_with(".md")
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+fn fetch_remote_lib_docs() -> std::collections::BTreeMap<String, String> {
+    let mut remote_docs = std::collections::BTreeMap::new();
+    let mut offset = 0usize;
+    for _ in 0..50 {
+        let list = get(
+            "/api/v2/sources",
+            &[
+                ("lib", "1".into()),
+                ("limit", "200".into()),
+                ("offset", offset.to_string()),
+            ],
+        );
+        let Some(arr) = list["sources"].as_array() else {
+            break;
+        };
+        if arr.is_empty() {
+            break;
+        }
+        for item in arr {
+            if item["lib"].as_bool() == Some(false) {
+                continue;
+            }
+            if let Some(file) = item["file"].as_str().filter(|f| is_safe_sync_filename(f)) {
+                let detail = get(&format!("/api/v2/sources/{}", client::urlencode(file)), &[]);
+                if let Some(body) = detail["content"].as_str() {
+                    remote_docs.insert(file.to_string(), body.to_string());
+                }
+            }
+        }
+        offset += arr.len();
+        let total = list["total"].as_u64().unwrap_or(0) as usize;
+        if offset >= total {
+            break;
+        }
+    }
+    remote_docs
+}
+
 fn doc_sync_cmd(a: &Args) {
     let dir = std::path::PathBuf::from(a.opt("dir").unwrap_or("./shutong-docs"));
     let dry_run = a.flag("dry-run");
@@ -2879,38 +2926,36 @@ fn doc_sync_cmd(a: &Args) {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("md") {
-                if let (Some(name), Ok(body)) = (p.file_name().and_then(|n| n.to_str()), std::fs::read_to_string(&p)) {
-                    local_docs.insert(name.to_string(), body);
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if is_safe_sync_filename(name) {
+                    if let Ok(body) = std::fs::read_to_string(&p) {
+                        local_docs.insert(name.to_string(), body);
+                    }
                 }
             }
         }
     }
 
-    let list = get("/api/v2/fs", &[("op", "find".into()), ("type", "memory".into()), ("limit", "50".into())]);
-    let mut remote_docs = std::collections::BTreeMap::new();
-    if let Some(arr) = list["results"].as_array() {
-        for item in arr {
-            if let Some(file) = item["file"].as_str().filter(|f| f.ends_with(".md")) {
-                let node = get("/api/v2/fs", &[("op", "cat".into()), ("path", format!("/corpus/{file}"))]);
-                if let Some(body) = node["node"]["content"].as_str() {
-                    remote_docs.insert(file.to_string(), body.to_string());
-                }
-            }
-        }
-    }
-
+    let remote_docs = fetch_remote_lib_docs();
     let plan = plan_doc_sync(&local_docs, &remote_docs, &state);
     let mut pulled = 0usize;
     let mut pushed = 0usize;
     let mut conflicts = 0usize;
+    let mut failed = 0usize;
     for (file, op) in &plan {
         match op {
             DocSyncOp::Unchanged => {}
             DocSyncOp::PullFromServer => {
+                if !is_safe_sync_filename(file) {
+                    continue;
+                }
                 if let Some(body) = remote_docs.get(file) {
                     if !dry_run {
-                        let _ = std::fs::write(dir.join(file), body);
+                        if let Err(e) = std::fs::write(dir.join(file), body) {
+                            eprintln!("❌ write failed ({file}): {e}");
+                            failed += 1;
+                            continue;
+                        }
                         state.insert(file.clone(), sha256_hex(body));
                     }
                     pulled += 1;
@@ -2937,17 +2982,32 @@ fn doc_sync_cmd(a: &Args) {
         }
     }
     if !dry_run {
-        let _ = std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap_or_default());
+        let state_json = serde_json::to_string_pretty(&state).unwrap_or_default();
+        if let Err(e) = std::fs::write(&state_path, state_json) {
+            die(&format!("save sync state failed: {e}"));
+        }
     }
     println!(
         "{}",
-        pretty(&json!({"ok": true, "dry_run": dry_run, "pulled": pulled, "pushed": pushed, "conflicts": conflicts}))
+        pretty(&json!({"ok": failed == 0, "dry_run": dry_run, "pulled": pulled, "pushed": pushed, "conflicts": conflicts, "failed": failed}))
     );
 }
 
 #[cfg(test)]
 mod t42_doc_sync_tests {
     use super::*;
+
+    #[test]
+    fn sync_filename_guard_rejects_traversal_and_hidden_files() {
+        assert!(is_safe_sync_filename("guide.md"));
+        assert!(is_safe_sync_filename("架构说明.md"));
+        assert!(!is_safe_sync_filename("../escape.md"));
+        assert!(!is_safe_sync_filename("sub/doc.md"));
+        assert!(!is_safe_sync_filename("sub\\doc.md"));
+        assert!(!is_safe_sync_filename(".hidden.md"));
+        assert!(!is_safe_sync_filename("notes.txt"));
+        assert!(!is_safe_sync_filename(""));
+    }
 
     #[test]
     fn plan_doc_sync_handles_pull_push_unchanged_and_three_way_conflict() {
