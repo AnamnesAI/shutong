@@ -24,7 +24,9 @@ pub(crate) const LAUNCHD_LABEL: &str = "com.shutong.sessions-watch";
 const STATE_FILENAME: &str = "session_watch_state.json";
 const LOCK_FILENAME: &str = "session_watch.lock";
 const LOCK_STALE_SECS: u64 = 600;
-const MAX_BATCHES_PER_SESSION: usize = 20;
+/// Align with kernel `session_index::split_base_sid_and_part` (`-p<1..=999>` = 49,950 msgs).
+pub(crate) const MAX_BATCHES_PER_SESSION: usize = 999;
+const LEGACY_MAX_BATCHES_PER_SESSION: usize = 20;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WatchOptions {
@@ -269,6 +271,7 @@ struct StateEntryFields<'a> {
     failed_mtime: u64,
     last_synced_at: u64,
     last_file: &'a str,
+    max_batches_cap: usize,
 }
 
 fn build_state_entry(f: StateEntryFields<'_>) -> Value {
@@ -294,7 +297,22 @@ fn build_state_entry(f: StateEntryFields<'_>) -> Value {
         "failed_mtime": f.failed_mtime,
         "last_synced_at": f.last_synced_at,
         "last_file": f.last_file,
+        "max_batches_cap": f.max_batches_cap,
     })
+}
+
+/// Seal completed 50-message chunks once >=53 messages accumulate (keep >=3 trailing msgs).
+fn seal_completed_tail_window(
+    combined_window: &mut Vec<Value>,
+    eff_sealed: &mut usize,
+    eff_sealed_tail_2: &mut Vec<Value>,
+    max_batches: usize,
+) {
+    while combined_window.len() >= 53 && *eff_sealed < max_batches {
+        let sealed_chunk: Vec<Value> = combined_window.drain(..50).collect();
+        *eff_sealed_tail_2 = sealed_chunk[48..50].to_vec();
+        *eff_sealed += 1;
+    }
 }
 
 fn ymd_from_unix_secs(ts: u64) -> String {
@@ -479,6 +497,21 @@ pub(crate) fn run_watch_tick_with<F>(
     now_secs: u64,
     remote: bool,
     opts: &WatchOptions,
+    upload: F,
+) -> TickReport
+where
+    F: FnMut(Value) -> Result<Value, String>,
+{
+    run_watch_tick_with_cap(home, state_dir, now_secs, remote, opts, MAX_BATCHES_PER_SESSION, upload)
+}
+
+pub(crate) fn run_watch_tick_with_cap<F>(
+    home: &str,
+    state_dir: &Path,
+    now_secs: u64,
+    remote: bool,
+    opts: &WatchOptions,
+    max_batches: usize,
     mut upload: F,
 ) -> TickReport
 where
@@ -530,7 +563,16 @@ where
 
         let key = format!("{tool}:{sid}");
         let prev_entry = state["sessions"].get(&key).cloned().unwrap_or(Value::Null);
-        if prev_entry["mtime"].as_u64() == Some(mtime)
+        let prev_cap = prev_entry["max_batches_cap"]
+            .as_u64()
+            .unwrap_or(LEGACY_MAX_BATCHES_PER_SESSION as u64) as usize;
+        let prev_synced = prev_entry["synced_msgs"].as_u64().unwrap_or(0) as usize;
+        let needs_cap_backfill = !prev_entry.is_null()
+            && prev_cap < max_batches
+            && prev_synced >= prev_cap.saturating_mul(50);
+
+        if !needs_cap_backfill
+            && prev_entry["mtime"].as_u64() == Some(mtime)
             && prev_entry["size"].as_u64() == Some(size)
         {
             report.skipped_unchanged += 1;
@@ -587,10 +629,21 @@ where
             sealed_tail_2: Vec<Value>,
             combined_window: Vec<Value>,
             total_msgs_count: usize,
+            truncated_count: usize,
         }
 
         let pw = if is_append_only_jsonl(&tool, &file_str) {
-            let mut tr = match tail_read_append_only(&path, &tool, &prev_entry) {
+            let tail_seed = if needs_cap_backfill {
+                let sub = prev_entry["subformat"].as_str().unwrap_or("");
+                if sub.is_empty() {
+                    Value::Null
+                } else {
+                    json!({"subformat": sub})
+                }
+            } else {
+                prev_entry.clone()
+            };
+            let mut tr = match tail_read_append_only(&path, &tool, &tail_seed) {
                 Ok(r) => r,
                 Err(e) => {
                     report.failed += 1;
@@ -630,12 +683,15 @@ where
                 sealed_n = 0;
                 st2.clear();
             }
-            if sealed_n >= MAX_BATCHES_PER_SESSION {
+            let mut truncated_count = 0usize;
+            if sealed_n >= max_batches {
+                truncated_count = comb.len();
                 comb.clear();
                 st2.clear();
             } else {
-                let max_window_msgs = (MAX_BATCHES_PER_SESSION - sealed_n) * 50;
+                let max_window_msgs = (max_batches - sealed_n) * 50;
                 if comb.len() > max_window_msgs {
+                    truncated_count = comb.len() - max_window_msgs;
                     comb.truncate(max_window_msgs);
                 }
             }
@@ -652,11 +708,14 @@ where
                 sealed_tail_2: st2,
                 combined_window: comb,
                 total_msgs_count: total_n,
+                truncated_count,
             }
         } else {
             let mut all = session_scan::parse_session_all_by_tool(&tool, &path);
-            let max_msgs = MAX_BATCHES_PER_SESSION * 50;
+            let max_msgs = max_batches * 50;
+            let mut truncated_count = 0usize;
             if all.len() > max_msgs {
+                truncated_count = all.len() - max_msgs;
                 all.truncate(max_msgs);
             }
             let total_n = all.len();
@@ -672,8 +731,17 @@ where
                 sealed_tail_2: Vec::new(),
                 combined_window: all,
                 total_msgs_count: total_n,
+                truncated_count,
             }
         };
+
+        if pw.truncated_count > 0 {
+            report.details.push(format!(
+                "  ⚠ [{tool}] {sid}: reached max {max_batches} batches ({} msgs); {} trailing msgs truncated",
+                max_batches * 50,
+                pw.truncated_count
+            ));
+        }
 
         let tail_used = pw.tail_used;
         let was_full_reset = pw.full_reset;
@@ -687,9 +755,24 @@ where
         let mut combined_window = pw.combined_window;
         let total_msgs_count = pw.total_msgs_count;
 
-        let checkpoint_unchanged = |state: &mut Value, state_dirty: &mut bool, key: String, part_dates, hashes| {
+        let checkpoint_unchanged = |state: &mut Value,
+                                    state_dirty: &mut bool,
+                                    key: String,
+                                    part_dates,
+                                    hashes,
+                                    combined_window: &mut Vec<Value>,
+                                    eff_sealed: &mut usize,
+                                    eff_sealed_tail_2: &mut Vec<Value>| {
             if opts.dry_run {
                 return;
+            }
+            if tail_used {
+                seal_completed_tail_window(
+                    combined_window,
+                    eff_sealed,
+                    eff_sealed_tail_2,
+                    max_batches,
+                );
             }
             let entry_val = build_state_entry(StateEntryFields {
                 tool: &tool,
@@ -700,9 +783,9 @@ where
                 byte_offset: new_byte_offset,
                 prefix_hash: &new_prefix_hash,
                 subformat: &new_subformat,
-                sealed_batches: eff_sealed,
-                sealed_tail_2: &eff_sealed_tail_2,
-                tail_pending_msgs: if tail_used { &combined_window } else { &[] },
+                sealed_batches: *eff_sealed,
+                sealed_tail_2: eff_sealed_tail_2,
+                tail_pending_msgs: if tail_used { combined_window.as_slice() } else { &[] },
                 part_dates,
                 mtime,
                 size,
@@ -713,6 +796,7 @@ where
                 failed_mtime: 0,
                 last_synced_at: prev_entry["last_synced_at"].as_u64().unwrap_or(0),
                 last_file: prev_entry["last_file"].as_str().unwrap_or(""),
+                max_batches_cap: max_batches,
             });
             if let Some(map) = state["sessions"].as_object_mut() {
                 map.insert(key, entry_val);
@@ -720,16 +804,34 @@ where
             }
         };
 
-        if eff_sealed >= MAX_BATCHES_PER_SESSION {
+        if eff_sealed >= max_batches {
             report.skipped_unchanged += 1;
-            checkpoint_unchanged(&mut state, &mut state_dirty, key, prev_part_dates, prev_hashes);
+            checkpoint_unchanged(
+                &mut state,
+                &mut state_dirty,
+                key,
+                prev_part_dates,
+                prev_hashes,
+                &mut combined_window,
+                &mut eff_sealed,
+                &mut eff_sealed_tail_2,
+            );
             continue;
         }
 
         let tail_batches = session_scan::split_session_batches(&combined_window, 50);
         if tail_batches.is_empty() {
             report.skipped_short += 1;
-            checkpoint_unchanged(&mut state, &mut state_dirty, key, prev_part_dates, prev_hashes);
+            checkpoint_unchanged(
+                &mut state,
+                &mut state_dirty,
+                key,
+                prev_part_dates,
+                prev_hashes,
+                &mut combined_window,
+                &mut eff_sealed,
+                &mut eff_sealed_tail_2,
+            );
             continue;
         }
 
@@ -738,7 +840,7 @@ where
             .enumerate()
             .filter_map(|(offset_idx, b)| {
                 let gidx = eff_sealed + offset_idx;
-                (gidx < MAX_BATCHES_PER_SESSION).then_some((gidx, b))
+                (gidx < max_batches).then_some((gidx, b))
             })
             .collect();
         let batch_hashes: Vec<(usize, String)> = indexed_batches
@@ -757,7 +859,16 @@ where
 
         if changed_indices.is_empty() {
             report.skipped_unchanged += 1;
-            checkpoint_unchanged(&mut state, &mut state_dirty, key, prev_part_dates, prev_hashes);
+            checkpoint_unchanged(
+                &mut state,
+                &mut state_dirty,
+                key,
+                prev_part_dates,
+                prev_hashes,
+                &mut combined_window,
+                &mut eff_sealed,
+                &mut eff_sealed_tail_2,
+            );
             continue;
         }
 
@@ -902,15 +1013,17 @@ where
                 failed_mtime: f_mtime,
                 last_synced_at: prev_entry["last_synced_at"].as_u64().unwrap_or(0),
                 last_file: &last_file,
+                max_batches_cap: prev_cap,
             })
         } else {
             // 仅当尾窗积攒 >=53 条（前 50 批后已有至少 3 条新消息），前序 50 条才永久封存
             if tail_used {
-                while combined_window.len() >= 53 && eff_sealed < MAX_BATCHES_PER_SESSION {
-                    let sealed_chunk: Vec<Value> = combined_window.drain(..50).collect();
-                    eff_sealed_tail_2 = sealed_chunk[48..50].to_vec();
-                    eff_sealed += 1;
-                }
+                seal_completed_tail_window(
+                    &mut combined_window,
+                    &mut eff_sealed,
+                    &mut eff_sealed_tail_2,
+                    max_batches,
+                );
             }
             build_state_entry(StateEntryFields {
                 tool: &tool,
@@ -934,6 +1047,7 @@ where
                 failed_mtime: 0,
                 last_synced_at: now_secs,
                 last_file: &last_file,
+                max_batches_cap: max_batches,
             })
         };
 
@@ -2073,13 +2187,13 @@ mod watch_tests {
         assert_eq!(migrated["version"], 2);
         let _ = std::fs::remove_file(&fp);
 
-        // 2) MAX_BATCHES_PER_SESSION (1000 -> 1001): 第 19 批保持 50 条不缩成 48 条，tail_pending_msgs 封顶 50 条
+        // 2) 自定义封顶 max_batches=20 (1000 -> 1001): 第 19 批保持 50 条不缩成 48 条，tail_pending_msgs 封顶 50 条且记录显式截断告警
         let cap_fp = codex_dir.join("rollout-2026-12-14-cap1000.jsonl");
         let lines1000: Vec<String> = (0..1000).map(make_line).collect();
         std::fs::write(&cap_fp, lines1000.join("\n") + "\n").unwrap();
         let m_cap1 = file_mtime_secs(&cap_fp);
         let uploads_c1 = RefCell::new(Vec::<(String, usize)>::new());
-        let rc1 = run_watch_tick_with(&home_s, &state, m_cap1 + 100, true, &opts, |b| {
+        let rc1 = run_watch_tick_with_cap(&home_s, &state, m_cap1 + 100, true, &opts, 20, |b| {
             uploads_c1.borrow_mut().push((
                 b["metadata"]["session_id"].as_str().unwrap().to_string(),
                 b["messages"].as_array().unwrap().len(),
@@ -2096,12 +2210,17 @@ mod watch_tests {
         }
         let m_cap2 = file_mtime_secs(&cap_fp);
         let uploads_c2 = RefCell::new(0usize);
-        let rc2 = run_watch_tick_with(&home_s, &state, m_cap2 + 100, true, &opts, |_| {
+        let rc2 = run_watch_tick_with_cap(&home_s, &state, m_cap2 + 100, true, &opts, 20, |_| {
             *uploads_c2.borrow_mut() += 1;
             Ok(json!({"ok": true}))
         });
         assert_eq!(*uploads_c2.borrow(), 0, "1000->1001 封顶后不得把第 19 批重拆成 48 条重传");
         assert_eq!(rc2.skipped_unchanged, 1);
+        assert!(
+            rc2.details.iter().any(|d| d.contains("reached max 20 batches")),
+            "reaching cap must emit an explicit truncation warning: {:?}",
+            rc2.details
+        );
         let st_cap = load_state(&watch_state_path(&state));
         let cap_entry = &st_cap["sessions"]["codex:rollout-2026-12-14-cap1000"];
         assert_eq!(cap_entry["sealed_batches"], 19);
@@ -2256,5 +2375,265 @@ mod watch_tests {
         let opts_once = WatchOptions { tool: "all".into(), once: true, ..Default::default() };
         let _ = run_watch_tick_with(&home_s, &st_dir, now, true, &opts_once, |_| Ok(json!({"ok": true})));
         assert!(!watch_covers_tool_for_stop_hook(&home_s, &st_dir, "zcode", now + 5, false));
+    }
+
+    #[test]
+    fn watch_syncs_past_1000_messages_with_default_cap() {
+        let dir = TempDir::new("watch_past_1000");
+        let home = dir.0.join("home");
+        let state = dir.0.join("state");
+        let codex_dir = home.join(".codex/sessions/2026/12/27");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let make_line = |i: usize| -> String {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{ "type": "input_text", "text": format!("msg #{i:04} beyond legacy cap") }]
+                }
+            })
+            .to_string()
+        };
+
+        let fp = codex_dir.join("rollout-2026-12-27-long.jsonl");
+        let lines: Vec<String> = (0..1060).map(make_line).collect();
+        std::fs::write(&fp, lines.join("\n") + "\n").unwrap();
+        let mtime = file_mtime_secs(&fp);
+
+        let home_s = home.to_string_lossy().to_string();
+        let opts = WatchOptions {
+            tool: "codex".into(),
+            quiet_secs: 0,
+            max_age_days: 30,
+            ..Default::default()
+        };
+        let uploads = RefCell::new(Vec::<(String, usize)>::new());
+        let rep = run_watch_tick_with(&home_s, &state, mtime + 100, true, &opts, |b| {
+            uploads.borrow_mut().push((
+                b["metadata"]["session_id"].as_str().unwrap().to_string(),
+                b["messages"].as_array().unwrap().len(),
+            ));
+            Ok(json!({"ok": true, "file": "long.md", "chunks": 4}))
+        });
+
+        assert_eq!(rep.uploaded_sessions, 1);
+        assert_eq!(rep.uploaded_batches, 22);
+        let up = uploads.borrow();
+        assert_eq!(up[20], ("rollout-2026-12-27-long-p21".to_string(), 50));
+        assert_eq!(up[21], ("rollout-2026-12-27-long-p22".to_string(), 10));
+
+        let st = load_state(&watch_state_path(&state));
+        let entry = &st["sessions"]["codex:rollout-2026-12-27-long"];
+        assert_eq!(entry["synced_msgs"], 1060);
+        assert_eq!(entry["sealed_batches"], 21);
+        assert_eq!(entry["tail_pending_msgs"].as_array().unwrap().len(), 10);
+        assert_eq!(entry["max_batches_cap"], MAX_BATCHES_PER_SESSION);
+    }
+
+    #[test]
+    fn watch_backfills_legacy_1000_capped_session_without_reuploading_old_batches() {
+        let dir = TempDir::new("watch_legacy_backfill");
+        let home = dir.0.join("home");
+        let state = dir.0.join("state");
+        let codex_dir = home.join(".codex/sessions/2026/12/27");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let make_line = |i: usize| -> String {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{ "type": "input_text", "text": format!("legacy backfill msg #{i:04}") }]
+                }
+            })
+            .to_string()
+        };
+
+        let fp = codex_dir.join("rollout-2026-12-27-legacy1000.jsonl");
+        let lines: Vec<String> = (0..1060).map(make_line).collect();
+        std::fs::write(&fp, lines.join("\n") + "\n").unwrap();
+        let (dev, ino, size) = file_dev_ino_size(&fp).unwrap();
+        let mtime = file_mtime_secs(&fp);
+
+        // Pre-compute hashes for batches 0..20 (first 1000 messages) just like legacy 1000-capped state
+        let all_msgs = session_scan::parse_session_all_by_tool("codex", &fp);
+        assert_eq!(all_msgs.len(), 1060);
+        let first_1000_batches = session_scan::split_session_batches(&all_msgs[..1000], 50);
+        assert_eq!(first_1000_batches.len(), 20);
+        let mut legacy_hashes = serde_json::Map::new();
+        for (idx, b) in first_1000_batches.iter().enumerate() {
+            legacy_hashes.insert(idx.to_string(), json!(hash_batch(b)));
+        }
+
+        // Seed legacy v2 state (no max_batches_cap, byte_offset at EOF, synced_msgs == 1000)
+        let seed_state = json!({
+            "version": 2,
+            "sessions": {
+                "codex:rollout-2026-12-27-legacy1000": {
+                    "tool": "codex",
+                    "session_id": "rollout-2026-12-27-legacy1000",
+                    "file": fp.to_string_lossy(),
+                    "dev": dev,
+                    "ino": ino,
+                    "byte_offset": size,
+                    "prefix_hash": "",
+                    "subformat": "codex",
+                    "sealed_batches": 0,
+                    "sealed_tail_2": [],
+                    "tail_pending_msgs": [],
+                    "part_dates": {},
+                    "mtime": mtime,
+                    "size": size,
+                    "synced_msgs": 1000,
+                    "batch_hashes": legacy_hashes,
+                    "state": "current",
+                    "fail_count": 0,
+                    "failed_mtime": 0,
+                    "last_synced_at": mtime,
+                    "last_file": "legacy.md"
+                }
+            }
+        });
+        std::fs::write(
+            watch_state_path(&state),
+            serde_json::to_string_pretty(&seed_state).unwrap(),
+        )
+        .unwrap();
+
+        let home_s = home.to_string_lossy().to_string();
+        let opts = WatchOptions {
+            tool: "codex".into(),
+            quiet_secs: 0,
+            max_age_days: 30,
+            ..Default::default()
+        };
+        let uploads = RefCell::new(Vec::<(String, usize)>::new());
+        let rep = run_watch_tick_with(&home_s, &state, mtime + 100, true, &opts, |b| {
+            uploads.borrow_mut().push((
+                b["metadata"]["session_id"].as_str().unwrap().to_string(),
+                b["messages"].as_array().unwrap().len(),
+            ));
+            Ok(json!({"ok": true, "file": "legacy.md", "chunks": 4}))
+        });
+
+        assert_eq!(rep.uploaded_sessions, 1);
+        assert_eq!(rep.uploaded_batches, 2, "must only upload batches 20 & 21 without re-uploading 0..19");
+        assert_eq!(
+            *uploads.borrow(),
+            vec![
+                ("rollout-2026-12-27-legacy1000-p21".to_string(), 50),
+                ("rollout-2026-12-27-legacy1000-p22".to_string(), 10),
+            ]
+        );
+
+        let st = load_state(&watch_state_path(&state));
+        let entry = &st["sessions"]["codex:rollout-2026-12-27-legacy1000"];
+        assert_eq!(entry["synced_msgs"], 1060);
+        assert_eq!(entry["sealed_batches"], 21);
+        assert_eq!(entry["tail_pending_msgs"].as_array().unwrap().len(), 10);
+        assert_eq!(entry["max_batches_cap"], MAX_BATCHES_PER_SESSION);
+
+        // Next tick with same mtime/size must hit fast skipped_unchanged
+        let rep2 = run_watch_tick_with(&home_s, &state, mtime + 200, true, &opts, |_| {
+            panic!("subsequent unchanged tick must not upload");
+        });
+        assert_eq!(rep2.skipped_unchanged, 1);
+        assert_eq!(rep2.uploaded_batches, 0);
+    }
+
+    #[test]
+    fn watch_checkpoint_unchanged_seals_large_tail_window() {
+        let dir = TempDir::new("watch_seal_unchanged");
+        let home = dir.0.join("home");
+        let state = dir.0.join("state");
+        let codex_dir = home.join(".codex/sessions/2026/12/27");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let make_line = |i: usize| -> String {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{ "type": "input_text", "text": format!("seal unchanged msg #{i:04}") }]
+                }
+            })
+            .to_string()
+        };
+
+        let fp = codex_dir.join("rollout-2026-12-27-seal.jsonl");
+        let lines: Vec<String> = (0..1000).map(make_line).collect();
+        std::fs::write(&fp, lines.join("\n") + "\n").unwrap();
+        let (dev, ino, size) = file_dev_ino_size(&fp).unwrap();
+        let mtime = file_mtime_secs(&fp);
+
+        // Pre-populate hashes for all 20 batches, but set mtime=0 so tail_read runs full_reset
+        // and changed_indices.is_empty() triggers checkpoint_unchanged.
+        let all_msgs = session_scan::parse_session_all_by_tool("codex", &fp);
+        let batches = session_scan::split_session_batches(&all_msgs, 50);
+        let mut hashes = serde_json::Map::new();
+        for (idx, b) in batches.iter().enumerate() {
+            hashes.insert(idx.to_string(), json!(hash_batch(b)));
+        }
+        let seed_state = json!({
+            "version": 2,
+            "sessions": {
+                "codex:rollout-2026-12-27-seal": {
+                    "tool": "codex",
+                    "session_id": "rollout-2026-12-27-seal",
+                    "file": fp.to_string_lossy(),
+                    "dev": dev,
+                    "ino": ino,
+                    "byte_offset": 0,
+                    "prefix_hash": "",
+                    "subformat": "codex",
+                    "sealed_batches": 0,
+                    "sealed_tail_2": [],
+                    "tail_pending_msgs": [],
+                    "part_dates": {},
+                    "mtime": 0,
+                    "size": size,
+                    "synced_msgs": 1000,
+                    "batch_hashes": hashes,
+                    "state": "current",
+                    "fail_count": 0,
+                    "failed_mtime": 0,
+                    "last_synced_at": mtime,
+                    "last_file": "seal.md",
+                    "max_batches_cap": MAX_BATCHES_PER_SESSION
+                }
+            }
+        });
+        std::fs::write(
+            watch_state_path(&state),
+            serde_json::to_string_pretty(&seed_state).unwrap(),
+        )
+        .unwrap();
+
+        let home_s = home.to_string_lossy().to_string();
+        let opts = WatchOptions {
+            tool: "codex".into(),
+            quiet_secs: 0,
+            max_age_days: 30,
+            ..Default::default()
+        };
+        let rep = run_watch_tick_with(&home_s, &state, mtime + 100, true, &opts, |_| {
+            panic!("unchanged batches must not upload");
+        });
+        assert_eq!(rep.skipped_unchanged, 1);
+
+        let st = load_state(&watch_state_path(&state));
+        let entry = &st["sessions"]["codex:rollout-2026-12-27-seal"];
+        assert_eq!(entry["sealed_batches"], 19);
+        assert_eq!(entry["tail_pending_msgs"].as_array().unwrap().len(), 50);
     }
 }
