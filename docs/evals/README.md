@@ -48,3 +48,8 @@ ST_EVAL_FILE="$HOME/evalset.jsonl" st-cli eval --set 150 --register-expected
 ```json
 [{"name":"example","path":"/path/to/snapshot.db","sha256":"<sha256>","baseline":{"hybrid_t":{"trap":0}}}]
 ```
+
+## 与 `scripts/release_check.sh` 配合
+
+- `scripts/release_check.sh` 在检测到仓库内存在非空的 `docs/evals/MODEL.lock`（通过 `st-cli eval --lock-model` 生成，已被 `.gitignore` 忽略）或显式设置 `ST_REQUIRE_EVAL=1` 时，会严格执行第 3/4/8 步的检索评测、模型指纹校验与趋势门禁，并将结果追加到本地 `docs/eval-trend.jsonl`。
+- 在未配置 `docs/evals/MODEL.lock` 的开源干净检出中，`scripts/release_check.sh` 会自动将第 3/4/8 步标记为 `SKIP` 并继续校验测试门、二进制泄漏门、OSS 审计与未推计数。

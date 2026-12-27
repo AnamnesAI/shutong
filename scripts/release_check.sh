@@ -29,6 +29,7 @@ BASE="${ST_CLI_BASE:-http://127.0.0.1:8431}"   # eval 先注 base（缺省生产
 
 TMP="$(mktemp -d /tmp/st-release.XXXXXXXX)" || exit 1
 FROZEN_SKIPPED=0
+EVAL_SKIPPED=0
 LOG_TEST1="$TMP/cargo-test-parallel.log"
 LOG_TEST2="$TMP/cargo-test-serial.log"
 LOG_EVAL_S="$TMP/eval-strict.stdout"
@@ -48,6 +49,7 @@ render_progress() {
   for name in "${STEP_NAMES[@]}"; do
     i=$((i + 1))
     if [ "$i" -eq 5 ] && [ "$FROZEN_SKIPPED" = 1 ]; then mark="SKIP "
+    elif { [ "$i" -eq 3 ] || [ "$i" -eq 4 ] || [ "$i" -eq 8 ]; } && [ "$EVAL_SKIPPED" = 1 ]; then mark="SKIP "
     elif [ "$i" -lt "$fail_at" ]; then mark="✅"
     elif [ "$i" -eq "$fail_at" ]; then mark="⛔"
     else mark="·"; fi
@@ -291,20 +293,85 @@ TPL
   done
 }
 
+append_flag_if_missing() {
+  local current="$1" flag="$2"
+  case " $current " in
+    *" $flag "*) printf '%s' "$current" ;;
+    *)
+      if [ -n "$current" ]; then
+        printf '%s %s' "$current" "$flag"
+      else
+        printf '%s' "$flag"
+      fi
+      ;;
+  esac
+}
+
+ensure_path_remap_flags() {
+  local home_dir="${HOME:-}"
+  [ -n "$home_dir" ] || return 0
+  RUSTFLAGS="$(append_flag_if_missing "${RUSTFLAGS:-}" "--remap-path-prefix=${home_dir}=/buildhome")"
+  CFLAGS="$(append_flag_if_missing "${CFLAGS:-}" "-ffile-prefix-map=${home_dir}=/buildhome")"
+  CXXFLAGS="$(append_flag_if_missing "${CXXFLAGS:-}" "-ffile-prefix-map=${home_dir}=/buildhome")"
+  export RUSTFLAGS CFLAGS CXXFLAGS
+}
+
+scan_binaries_for_leaks() {
+  local leak_user="$1"
+  shift
+  local pattern='sk-[A-Za-z0-9-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{12,}'
+  local filter='[0-9]|ghp_|AKIA'
+  if [ -n "$leak_user" ]; then
+    pattern="${pattern}|${leak_user}"
+    filter="${filter}|${leak_user}"
+  fi
+  strings -a "$@" 2>/dev/null | grep -oE "$pattern" | grep -cE "$filter" || true
+}
+
+should_run_eval_gates() {
+  local repo_root="$1"
+  if [ "${ST_REQUIRE_EVAL:-0}" = "1" ]; then
+    return 0
+  fi
+  [ -s "$repo_root/docs/evals/MODEL.lock" ]
+}
+
+resolve_release_remote_ref() {
+  local repo_root="$1"
+  if [ -n "${ST_RELEASE_REMOTE:-}" ]; then
+    printf '%s/main\n' "$ST_RELEASE_REMOTE"
+    return 0
+  fi
+  if git -C "$repo_root" remote | grep -qx 'github'; then
+    printf 'github/main\n'
+    return 0
+  fi
+  printf 'origin/main\n'
+}
+
+if [ "${ST_RELEASE_CHECK_SOURCE_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 echo "── release_check：发版八步门 ── $(date '+%Y-%m-%d %H:%M:%S')"
 echo "仓库：$ROOT ｜ eval base：$BASE"
 
 # ══════════════════════ 第 1 步：测试门 ══════════════════════
 step_header 1
-echo "… cargo test（并行）：ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0"
-( cd "$ROOT" && ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test --workspace ) 2>&1 | tee "$LOG_TEST1"
+TEST_HOME="$TMP/test-home"
+TEST_ST_HOME="$TMP/test-st-home"
+TEST_RUSTUP_HOME="${RUSTUP_HOME:-${HOME:+$HOME/.rustup}}"
+TEST_CARGO_HOME="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
+mkdir -p "$TEST_HOME" "$TEST_ST_HOME"
+echo "… cargo test --locked --workspace（并行，隔离环境）"
+( cd "$ROOT" && RUSTUP_HOME="$TEST_RUSTUP_HOME" CARGO_HOME="$TEST_CARGO_HOME" HOME="$TEST_HOME" ST_HOME="$TEST_ST_HOME" ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test --locked --workspace ) 2>&1 | tee "$LOG_TEST1"
 rc=$?
 [ "$rc" -eq 0 ] || fail 1 "cargo test（并行）退出码 ${rc}（日志 ${LOG_TEST1}）"
 P1=$(sum_test_field "$LOG_TEST1" passed); F1=$(sum_test_field "$LOG_TEST1" failed)
 [ "$F1" -eq 0 ] && [ "$P1" -gt 0 ] || fail 1 "并行跑 failed=${F1} passed=${P1}（须 0 failed，日志 ${LOG_TEST1}）"
 
-echo "… cargo test -- --test-threads=1（单线程）"
-( cd "$ROOT" && ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test --workspace -- --test-threads=1 ) 2>&1 | tee "$LOG_TEST2"
+echo "… cargo test --locked --workspace -- --test-threads=1（单线程，隔离环境）"
+( cd "$ROOT" && RUSTUP_HOME="$TEST_RUSTUP_HOME" CARGO_HOME="$TEST_CARGO_HOME" HOME="$TEST_HOME" ST_HOME="$TEST_ST_HOME" ST_PBKDF2_ITERS=1000 ST_AUTH_MIRROR=0 ST_VAULT=0 cargo test --locked --workspace -- --test-threads=1 ) 2>&1 | tee "$LOG_TEST2"
 rc=$?
 [ "$rc" -eq 0 ] || fail 1 "cargo test（单线程）退出码 ${rc}（日志 ${LOG_TEST2}）"
 P2=$(sum_test_field "$LOG_TEST2" passed); F2=$(sum_test_field "$LOG_TEST2" failed)
@@ -313,43 +380,50 @@ echo "✅ 第 1 步过：测试门——并行 passed=${P1} failed=0 ｜ 单线�
 
 # ══════════════════════ 第 2 步：泄漏门 ══════════════════════
 step_header 2
-if [ ! -d "$APP" ]; then
-  fail 2 "bundle 不存在：${APP}——先构建（TAURI_SIGNING_PRIVATE_KEY=… cargo-tauri build，见 scripts/publish_updater.sh 头注释）"
-fi
+ensure_path_remap_flags
 # ── C1 二进制新鲜度门（前置准备动作，设计说明见头注释）──
 # 扫描前强制重建薄客户端两件：防前一日旧二进制（cargo test 不刷新普通 bin）跑 eval 产出
 # 残缺趋势行；同时用于泄漏检查——清单纳入 st-cli / st-mcp 后，重建必须先于扫描。
 # 重建产物覆盖全部后续 $STCLI 使用点（第 3 strict / 第 4 lenient / 第 5 冻结门）。
-echo "… cargo build --release --bin st-cli --bin st-mcp（新鲜度保障：强制重建，增量约秒级）"
+echo "… cargo build --locked --release --bin st-cli --bin st-mcp（带路径映射，新鲜度保障）"
 if ! ( cd "$ROOT" && cargo build --locked --release -p shutong-cli --bin st-cli -p shutong-mcp --bin st-mcp ) >"$LOG_REBUILD" 2>&1; then
   echo "── cargo build 失败日志尾部（${LOG_REBUILD}）──" >&2
   tail -30 "$LOG_REBUILD" >&2
   fail 2 "薄客户端二进制重建失败（编译错误=代码不可发版）——完整日志 ${LOG_REBUILD}"
 fi
 echo "◎ st-cli / st-mcp 已重建（新鲜度保障，增量约秒级；构建日志 ${LOG_REBUILD}）"
-[ -f "$BIN_APP" ] && [ -f "$BIN_KR" ] && [ -f "$BIN_CLI" ] && [ -f "$BIN_MCP" ] \
-  || fail 2 "发布四二进制不全（${BIN_APP} / ${BIN_KR} / ${BIN_CLI} / ${BIN_MCP} 有缺）——重跑签名构建与 cargo build --release --bin st-cli --bin st-mcp"
-# 同 publish_updater.sh 第三层口径：密钥形态 + 构建机用户名；只计命中数，不回显命中行
-# sk- 字符类补连字符（sk-[A-Za-z0-9-]{16,}）——分段式真值
-# （sk-ant-api03-…、sk-proj-…）旧口径恰不命中
-PATTERN='sk-[A-Za-z0-9-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{12,}'
-if [ -n "${USER:-}" ]; then
-  PATTERN="${PATTERN}|${USER}"
-else
+[ -f "$BIN_CLI" ] && [ -f "$BIN_MCP" ] || fail 2 "薄客户端二进制缺失（${BIN_CLI} / ${BIN_MCP}）"
+if [ -z "${USER:-}" ]; then
   echo "⚠ USER 未设，用户名形态扫描跳过（仅密钥形态）"
 fi
-# 误报滤除（T9 复诊补）：sk- 加宽后命中 Tailwind 类名（sk-image-y-to-color 等，纯
-# 字母无数字）——两段式：先提候选串再要求含数字（真 key 的 body 必含数字：
-# sk-ant-api03-…/sk-proj-…xk9…；ghp_/AKIA/用户名段不受影响，恒含数字或原样计数）
-# 包内的 st-cli / st-mcp一并扫；硬检查的是上面四件
-LEAK=$(strings -a "$BIN_APP" "$BIN_KR" "$BIN_CLI" "$BIN_MCP" \
-                  "$APP/Contents/MacOS/st-cli" "$APP/Contents/MacOS/st-mcp" 2>/dev/null \
-  | grep -oE "$PATTERN" | grep -cE '[0-9]|ghp_|AKIA|'"${USER:-}" || true)
-[ "${LEAK:-0}" -eq 0 ] || fail 2 "泄漏扫描命中 ${LEAK} 处（密钥形态或用户名 ${USER:-}）——禁止发布（同 publish_updater.sh 第三层口径）"
-echo "✅ 第 2 步过：泄漏门——app+st-kernel+st-cli+st-mcp 四二进制 strings 扫描 0 命中"
+if [ -d "$APP" ]; then
+  [ -f "$BIN_APP" ] && [ -f "$BIN_KR" ] \
+    || fail 2 "桌面 bundle 缺失关键二进制（${BIN_APP} / ${BIN_KR}）"
+  LEAK=$(scan_binaries_for_leaks "${USER:-}" \
+    "$BIN_APP" "$BIN_KR" "$BIN_CLI" "$BIN_MCP" \
+    "$APP/Contents/MacOS/st-cli" "$APP/Contents/MacOS/st-mcp")
+  [ "${LEAK:-0}" -eq 0 ] || fail 2 "泄漏扫描命中 ${LEAK} 处（密钥形态或用户名 ${USER:-}）——禁止发布（同 publish_updater.sh 第三层口径）"
+  echo "✅ 第 2 步过：泄漏门——app+st-kernel+st-cli+st-mcp 全二进制 strings 扫描 0 命中"
+elif [ "${ST_RELEASE_ALLOW_NO_BUNDLE:-0}" = "1" ] || [ "$(uname -s)" != "Darwin" ]; then
+  SCAN_TARGETS=("$BIN_CLI" "$BIN_MCP")
+  if [ -f "$TARGET_DIR/release/st-kernel" ]; then
+    SCAN_TARGETS+=("$TARGET_DIR/release/st-kernel")
+  fi
+  LEAK=$(scan_binaries_for_leaks "${USER:-}" "${SCAN_TARGETS[@]}")
+  [ "${LEAK:-0}" -eq 0 ] || fail 2 "泄漏扫描命中 ${LEAK} 处（密钥形态或用户名 ${USER:-}）——禁止发布"
+  echo "✅ 第 2 步过：泄漏门——st-cli+st-mcp${TARGET_DIR:+（含可用 release 二进制）} strings 扫描 0 命中（无桌面 bundle，已跳过 .app 扫描）"
+else
+  fail 2 "bundle 不存在：${APP}——先运行 scripts/build_macos_release_local.sh（仅校验 CLI/工作区可设 ST_RELEASE_ALLOW_NO_BUNDLE=1）"
+fi
 
 # ══════════════════════ 第 3 步：eval 严格跑 ══════════════════════
 step_header 3
+if ! should_run_eval_gates "$ROOT"; then
+  EVAL_SKIPPED=1
+  echo "SKIP 未配置 docs/evals/MODEL.lock（且 ST_REQUIRE_EVAL!=1），跳过第 3/4/8 步 eval 门禁；参见 docs/evals/README.md"
+  step_header 4
+  echo "SKIP 已跳过 lenient 留痕（未配置 docs/evals/MODEL.lock）"
+else
 # C1 二进制新鲜度门的强制重建已前移到第 2 步开头；
 # 这里只留存在性兜底——第 3 strict / 第 4 lenient / 第 5 冻结门用的都是那一次重建的产物
 [ -x "$STCLI" ] || fail 3 "st-cli 不存在：${STCLI}（第 2 步刚重建过的产物路径异常）"
@@ -407,6 +481,7 @@ HL_A=$(printf '%s\n' "$LEN_LINES"   | awk '$1=="M"&&$2=="hybrid"{print $3"/"$4}'
 HTT_L=$(printf '%s\n' "$LEN_LINES"  | awk '$1=="M"&&$2=="hybrid"{print $8}')
 echo "趋势对照：锚区 hybrid ${HS_A} → ${HL_A} ｜ temporal·hybrid trap ${HTT} → ${HTT_L}"
 echo "✅ 第 4 步过：lenient 留痕（报告 ${RMD_LEN} ｜ json ${RJSON_LEN}）"
+fi
 
 # ══════════════════════ 第 5 步：可选冻结基线门 ══════════════════════
 step_header 5
@@ -423,15 +498,17 @@ fi
 
 # ══════════════════════ 第 6 步：未推计数 ══════════════════════
 step_header 6
+bash "$ROOT/scripts/oss_audit.sh" || fail 6 "OSS 静态合规检查未通过"
 bash "$ROOT/scripts/oss_audit.sh" --history || fail 6 "Git 发布身份检查未通过"
-N=$(git -C "$ROOT" rev-list origin/main..main --count 2>/dev/null) || fail 6 "origin/main 不存在或 git 失败——先 git fetch"
+REMOTE_REF="$(resolve_release_remote_ref "$ROOT")"
+N=$(git -C "$ROOT" rev-list "${REMOTE_REF}..main" --count 2>/dev/null) || fail 6 "${REMOTE_REF} 不存在或 git 失败——先 git fetch"
 [[ "$N" =~ ^[0-9]+$ ]] || fail 6 "未推计数解析异常：${N:-空}"
 if [ "$N" -gt 0 ]; then
   echo "未推提交（前 5）：" >&2
-  git -C "$ROOT" log --oneline origin/main..main 2>/dev/null | head -5 >&2
-  fail 6 "origin/main..main 有 ${N} 个未推提交——发版纪律：先推再发"
+  git -C "$ROOT" log --oneline "${REMOTE_REF}..main" 2>/dev/null | head -5 >&2
+  fail 6 "${REMOTE_REF}..main 有 ${N} 个未推提交——发版纪律：先推再发"
 fi
-echo "✅ 第 6 步过：未推计数 0"
+echo "✅ 第 6 步过：未推计数 0（基线 ${REMOTE_REF}）"
 
 # ══════════════════════ 第 7 步：引导同步门 ══════════════════════
 step_header 7
@@ -483,16 +560,20 @@ fi
 
 # ══════════════════════ 第 8 步：eval 趋势门 ══════════════════════
 step_header 8
-# A1 硬化：rc=2 跌幅>5% 默认阻断 fail 第 8 步；rc=1 报警留痕不否决（软模式/
-# prev=0/解析异常——数据问题≠质量回归）；rc=0 通过/SKIP（合法态）。
-eval_trend_gate
-rc=$?
-if [ "$rc" -eq 2 ]; then
-  fail 8 "hybrid MRR 跌幅超 5%——检索质量回归=不可发版（默认阻断发布，prev/latest 与跌幅见上行；如属预期内语料大清洗等合理下探，ST_EVAL_TREND_SOFT=1 软模式放行并在留痕说明原因）"
-elif [ "$rc" -eq 1 ]; then
-  echo "✅ 第 8 步过：eval 趋势门（⚠ 报警已留痕不否决——人工归因检索质量回归后继续）"
+if [ "$EVAL_SKIPPED" = 1 ]; then
+  echo "SKIP 未配置 docs/evals/MODEL.lock（且 ST_REQUIRE_EVAL!=1），跳过第 8 步趋势门"
 else
-  echo "✅ 第 8 步过：eval 趋势门（未触发否决）"
+  # A1 硬化：rc=2 跌幅>5% 默认阻断 fail 第 8 步；rc=1 报警留痕不否决（软模式/
+  # prev=0/解析异常——数据问题≠质量回归）；rc=0 通过/SKIP（合法态）。
+  eval_trend_gate
+  rc=$?
+  if [ "$rc" -eq 2 ]; then
+    fail 8 "hybrid MRR 跌幅超 5%——检索质量回归=不可发版（默认阻断发布，prev/latest 与跌幅见上行；如属预期内语料大清洗等合理下探，ST_EVAL_TREND_SOFT=1 软模式放行并在留痕说明原因）"
+  elif [ "$rc" -eq 1 ]; then
+    echo "✅ 第 8 步过：eval 趋势门（⚠ 报警已留痕不否决——人工归因检索质量回归后继续）"
+  else
+    echo "✅ 第 8 步过：eval 趋势门（未触发否决）"
+  fi
 fi
 
 # ══════════════════════ 全绿收口 ══════════════════════

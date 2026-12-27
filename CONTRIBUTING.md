@@ -12,10 +12,12 @@ Use one branch per task. Choose a short lowercase description with hyphens.
 
 | Prefix | Purpose | Example |
 |---|---|---|
-| `feature/` | New functionality | `feature/client-version-history` |
+| `feature/` (or `feat/`) | New functionality | `feature/client-version-history` |
 | `fix/` | Bug fixes | `fix/restore-selection` |
 | `refactor/` | Internal restructuring | `refactor/session-parser` |
 | `docs/` | Documentation and contributor guidance | `docs/branch-policy` |
+| `chore/` | Release version bumps, CI, build tooling, and maintenance | `chore/bump-beta11` |
+| `test/` | Test-only additions or stabilization | `test/year-agnostic-schedule` |
 | `hotfix/` | Urgent release fixes | `hotfix/startup-crash` |
 
 ### Start a task
@@ -40,8 +42,8 @@ Keep unrelated local changes in their original worktree. Never bring private bra
 
 1. Review the full diff, including new files. Run the [local checks](#local-verification-isolated-environment) and the OSS audit. Reserve `bash scripts/oss_audit.sh --history` for release checks on `main`.
 2. Push only the task branch to your fork or authorized GitHub remote. For the example above, a maintainer with write access can use `git push github refs/heads/fix/restore-selection:refs/heads/fix/restore-selection`. Never force-push, mirror, or push all refs.
-3. Open a pull request against `AnamnesAI/shutong:main`. Describe the problem, the change, test results, and any upgrade or rollback implications. Mark unfinished work as draft. Address review comments on the same branch.
-4. A maintainer merges through GitHub after review approval and successful required checks. Resolve failures first and disclose any unverified platforms.
+3. Open a pull request against `AnamnesAI/shutong:main`. Describe the problem, the change, test results, and any upgrade or rollback implications. Mark work-in-progress pull requests as draft until local checks pass; ready-for-review pull requests may be opened directly once local checks are green. Address review comments on the same branch.
+4. A maintainer merges through GitHub after review approval and successful required checks. In a single-maintainer setup where GitHub blocks self-approval on a protected branch, a repository admin may use `--admin` only after all required status checks are green and self-review/local parity checks are recorded in the pull request; never bypass failing checks. Resolve failures first and disclose any unverified platforms.
 5. After the merge, confirm the worktree is clean and contains no unmerged work. Remove the completed task worktree and delete its local and remote branches when authorized.
 
 ## Shortest Path: Add a UI Page
@@ -93,6 +95,17 @@ python3 -B scripts/check_lightweight_deps.py
 python3 -I -B scripts/oss_audit_test.py
 bash scripts/oss_audit.sh
 ```
+
+## Release Process
+
+Releases are automated via `.github/workflows/release.yml` when pushing a version tag (`vX.Y.Z`):
+
+1. **Standard cloud release**: Tag push triggers `gate` -> `build-macos-arm64` + `build-linux-x64` -> `publish` (creates a Draft GitHub Release with `latest.json` and `SHA256SUMS.txt`).
+2. **Hybrid fallback (when `macos-15` runners queue or fail)**:
+   - On tag push, `publish-linux-draft` automatically creates a Draft Release with Linux artifacts if `build-linux-x64` succeeds and `build-macos-arm64` does not (or run `release.yml` manually with `mode=linux-only-draft` and `tag=vX.Y.Z`).
+   - Build macOS arm64 locally with path remapping and binary leak checks via `scripts/build_macos_release_local.sh --tag vX.Y.Z --upload-draft vX.Y.Z`.
+   - Finalize the Draft Release in the cloud via `gh workflow run release.yml -f tag=vX.Y.Z -f mode=finalize-draft` (signs `.app.tar.gz` if `.sig` is absent, cryptographically verifies the signature with `minisign -Vm`, generates `latest.json` and `SHA256SUMS.txt`, and updates draft release notes).
+3. **Local pre-release verification**: Run `scripts/release_check.sh` (or `ST_RELEASE_ALLOW_NO_BUNDLE=1 bash scripts/release_check.sh` for CLI/workspace verification without a macOS `.app` bundle). Eval gates automatically `SKIP` in clean open-source checkouts unless `docs/evals/MODEL.lock` (from `st-cli eval --lock-model`) or `ST_REQUIRE_EVAL=1` is configured.
 
 ## Security & Open-Source Hygiene
 
