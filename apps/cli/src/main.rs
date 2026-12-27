@@ -34,7 +34,10 @@ use eval::eval_cmd;
 use hook::hook_cmd;
 use setup::setup_cmd;
 use token::token_cmd;
-use watch::{WatchOptions, batch_part_sid, watch_cmd, watch_install_cmd, watch_status_cmd, watch_uninstall_cmd};
+use watch::{
+    WatchOptions, batch_part_sid, watch_cmd, watch_install_cmd, watch_status_cmd,
+    watch_uninstall_cmd, MAX_BATCHES_PER_SESSION,
+};
 
 pub(crate) fn die(msg: &str) -> ! {
     // 「未初始化」静默跳过收进钩子态门内——原实现按错误文本含
@@ -964,10 +967,18 @@ fn main() {
                         println!("  跳过 [{tool}] {sid}（消息不足 3 条）");
                         continue;
                     }
-                    let capped_len = batches.len().min(10);
+                    if batches.len() > MAX_BATCHES_PER_SESSION {
+                        eprintln!(
+                            "  ⚠ [{tool}] {sid}: 会话共 {} 批，超过内核单会话上限 {} 批（{} 条），已截断尾部",
+                            batches.len(),
+                            MAX_BATCHES_PER_SESSION,
+                            MAX_BATCHES_PER_SESSION * 50
+                        );
+                    }
+                    let capped_len = batches.len().min(MAX_BATCHES_PER_SESSION);
                     let mut item_chunks = 0usize;
                     let mut last_file = String::new();
-                    for (idx, batch) in batches.into_iter().take(10).enumerate() {
+                    for (idx, batch) in batches.into_iter().take(MAX_BATCHES_PER_SESSION).enumerate() {
                         let part_sid = batch_part_sid(&sid, idx);
                         let mut md = json!({"session_id": part_sid, "source": "cli-push", "remote": remote});
                         if !cwd.is_empty() { md["cwd"] = json!(cwd); }
