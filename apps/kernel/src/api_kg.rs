@@ -919,8 +919,8 @@ pub(crate) async fn fs_api(axum::extract::Query(q): axum::extract::Query<std::co
                     Json(serde_json::json!({"error": "type=entity 需要参数 mentions（实体按提及词匹配）；浏览实体清单用 op=ls path=/entities"})))
                     .into_response();
             }
-            let rows = fs_find(&m, &k, &ftype, &g("label"), &g("since"), &g("until"),
-                &g("mentions"), limit);
+            let rows = fs_find_with_prefix(&m, &k, &ftype, &g("label"), &g("since"), &g("until"),
+                &g("mentions"), &g("prefix"), limit);
             (axum::http::StatusCode::OK, Json(serde_json::json!({"op": "find",
                 "count": rows.len(), "results": rows,
                 "usage": "find?type=memory|crystal|entity&label=&since=&until=&mentions=&limit="}))).into_response()

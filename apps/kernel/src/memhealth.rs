@@ -915,6 +915,7 @@ pub(crate) fn corroborate_unverified_on(
 
     let mut promoted = 0usize;
     let mut flags_cleared = 0usize;
+    let has_corr_count = conn.prepare("SELECT corroborated_count FROM memories WHERE 1=0").is_ok();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for p in &promos {
         let grounding = format!(
@@ -937,6 +938,12 @@ pub(crate) fn corroborate_unverified_on(
             )
             .map_err(|e| e.to_string())?
         };
+        if n > 0 && has_corr_count {
+            let _ = tx.execute(
+                "UPDATE memories SET corroborated_count = MAX(COALESCE(corroborated_count,0), 1) WHERE id=?1",
+                [&p.mid],
+            );
+        }
         if n == 0 {
             continue;
         }
@@ -975,6 +982,46 @@ pub(crate) fn corroborate_unverified_on(
         "corroborated": promoted,
         "corroborated_flags_cleared": flags_cleared,
     }))
+}
+
+pub(crate) fn compute_task_metrics(kconn: &Connection) -> serde_json::Value {
+    let has_qlog = kconn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_log' LIMIT 1", [], |_| Ok(true))
+        .unwrap_or(false);
+    if !has_qlog {
+        return serde_json::json!({
+            "total_queries": 0,
+            "repeated_query_clusters": 0,
+            "drilldown_ratio": 0.0,
+        });
+    }
+    let total_queries: i64 = kconn
+        .query_row("SELECT COUNT(*) FROM query_log", [], |r| r.get(0))
+        .unwrap_or(0);
+    let repeated_query_clusters: i64 = kconn
+        .query_row(
+            "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(COALESCE(query,''))) AS q FROM query_log WHERE TRIM(COALESCE(query,''))!='' GROUP BY q HAVING COUNT(*) >= 3)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let drilldown_queries: i64 = kconn
+        .query_row(
+            "SELECT COUNT(*) FROM query_log WHERE LOWER(COALESCE(mode,'')) IN ('deep','evidence','detail')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let drilldown_ratio = if total_queries > 0 {
+        ((drilldown_queries as f64 / total_queries as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    serde_json::json!({
+        "total_queries": total_queries,
+        "repeated_query_clusters": repeated_query_clusters,
+        "drilldown_ratio": drilldown_ratio,
+    })
 }
 
 pub(crate) fn memory_health_native() -> Result<serde_json::Value, String> {

@@ -203,6 +203,44 @@ fn hook_rules_section(rules: &[&Value], budget: usize, title: &str, footer_noun:
     Some(sec)
 }
 
+fn format_l0_index_section(bundle: &Value, budget: usize) -> Option<String> {
+    if budget == 0 {
+        return None;
+    }
+    let items = bundle.get("l0_index").and_then(|v| v.as_array())?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["🗂️ L0 知识导航索引（按需用 fs_find/search_work_memory 下钻）：".to_string()];
+    let mut total_chars = lines[0].chars().count();
+    for item in items {
+        let uri = item["uri"].as_str().unwrap_or("");
+        let kind = item["kind"].as_str().unwrap_or("fact");
+        let title = item["title"].as_str().unwrap_or("");
+        let anchors: Vec<&str> = item["anchors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str())
+            .collect();
+        let line = if anchors.is_empty() {
+            format!("- [{kind}] {title} → {uri}")
+        } else {
+            format!("- [{kind}] {title} ({}) → {uri}", anchors.join(", "))
+        };
+        let next_chars = total_chars + 1 + line.chars().count();
+        if next_chars > budget {
+            break;
+        }
+        total_chars = next_chars;
+        lines.push(line);
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+    Some(lines.join("\n"))
+}
+
 /// SessionStart 注入正文可注入版——委托 sp 版（路由段预算读环境变量）。
 /// 仅既有测试引用（ 锚与 U1 预算五测），同上 allow。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -258,6 +296,13 @@ fn format_session_start_with_sp(bundle: &Value, rules_budget: usize, space_rules
                 route_present = true;
             }
         }
+    }
+    let l0_budget = std::env::var("ST_HOOK_L0_BUDGET_CHARS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1200);
+    if let Some(l0_sec) = format_l0_index_section(bundle, l0_budget) {
+        parts.push(l0_sec);
     }
     (parts.join("\n\n"), route_present)
 }
@@ -443,6 +488,33 @@ mod r13_21_setup_tests {
         assert!(!recall_triggered("remeber typo"), "子串+词界外不触发");
         assert!(recall_triggered("please sync the config"), "词界内命中");
         assert!(recall_triggered("history"), "整词即命中");
+    }
+
+    #[test]
+    fn t21_l0_index_section_renders_compact_anchors_within_budget() {
+        let bundle = json!({
+            "briefing_preview": "",
+            "rules": [],
+            "l0_index": [
+                {
+                    "uri": "mem://memory/mem_1",
+                    "kind": "decision",
+                    "title": "Handoff protocol",
+                    "anchors": ["session_handoffs", "hook.rs"]
+                },
+                {
+                    "uri": "mem://memory/mem_2",
+                    "kind": "lesson",
+                    "title": "Keep FlatIndex",
+                    "anchors": ["FlatIndex"]
+                }
+            ]
+        });
+        let (out, route) = format_session_start_with_sp(&bundle, 2000, 5000);
+        assert!(!route);
+        assert!(out.contains("L0 知识导航索引"));
+        assert!(out.contains("mem://memory/mem_1"));
+        assert!(out.contains("session_handoffs, hook.rs"));
     }
 
     #[test]

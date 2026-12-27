@@ -836,6 +836,10 @@ pub(crate) async fn remember_api(headers: axum::http::HeaderMap, uri: axum::http
     let had_valid_until = valid_norm.is_some();
     let valid_norm_in = valid_norm.clone();
     let scope_norm = crate::adjudicate::normalize_scope(body["scope"].as_str().unwrap_or(""));
+    let source_kind = match crate::memory::write::validate_source_kind(body["source_kind"].as_str().unwrap_or("")) {
+        Ok(k) => k.to_string(),
+        Err(e) => return Json(serde_json::json!({"ok": false, "error": e, "owner": owner})),
+    };
     let source_ref = body["source_ref"].as_str().unwrap_or("").trim().to_string();
     // valid_until_applied 必须由闭包返回值带出——
     // bool 是 Copy，move 闭包按值捕获后改的是闭包内的副本，外层变量恒为初值 false
@@ -862,7 +866,10 @@ pub(crate) async fn remember_api(headers: axum::http::HeaderMap, uri: axum::http
         }
         // 写入成功后按需落 valid_until / scope / source_ref(+受限来源信任上限)
         let mut applied_validity = false;
-        let need_post = valid_norm_in.is_some() || !scope_norm.is_empty() || !source_ref.is_empty();
+        let need_post = valid_norm_in.is_some()
+            || !scope_norm.is_empty()
+            || !source_ref.is_empty()
+            || !source_kind.is_empty();
         if need_post && out["ok"].as_bool() == Some(true) {
             let mid = out["id"].as_str().unwrap_or("").to_string();
             match crate::util::mem_db_raw() {
@@ -873,6 +880,11 @@ pub(crate) async fn remember_api(headers: axum::http::HeaderMap, uri: axum::http
                     if !scope_norm.is_empty() && conn.prepare("SELECT scope FROM memories WHERE 1=0").is_ok() {
                         if conn.execute("UPDATE memories SET scope=? WHERE id=?", rusqlite::params![&scope_norm, &mid]).is_ok() {
                             out["scope"] = serde_json::json!(scope_norm);
+                        }
+                    }
+                    if !source_kind.is_empty() && conn.prepare("SELECT source_kind FROM memories WHERE 1=0").is_ok() {
+                        if conn.execute("UPDATE memories SET source_kind=? WHERE id=?", rusqlite::params![&source_kind, &mid]).is_ok() {
+                            out["source_kind"] = serde_json::json!(source_kind);
                         }
                     }
                     if !source_ref.is_empty() {
