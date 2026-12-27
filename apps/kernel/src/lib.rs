@@ -1394,7 +1394,6 @@ pub(crate) async fn serve() {
     }
 
     /// Format a structured skill candidate JSON into Markdown with Triggers, Preconditions, Steps, and Verification.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn format_structured_skill_md(cand: &serde_json::Value) -> Option<String> {
         let name = cand["name"].as_str()?.trim();
         if name.is_empty() {
@@ -1495,6 +1494,15 @@ pub(crate) async fn serve() {
                 let out: Vec<serde_json::Value> = arr.into_iter()
                     .filter(|c| c["name"].as_str().map(|n| !existing.contains(&n.to_string())).unwrap_or(false))
                     .map(|mut c| {
+                        if c.get("trigger").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                            if let Some(t) = c.get("triggers").cloned() {
+                                c["trigger"] = t;
+                            }
+                        } else if c.get("triggers").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                            if let Some(t) = c.get("trigger").cloned() {
+                                c["triggers"] = t;
+                            }
+                        }
                         if let Some(md) = format_structured_skill_md(&c) {
                             c["markdown"] = serde_json::json!(md);
                         }

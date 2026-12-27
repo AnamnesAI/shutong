@@ -158,20 +158,25 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
     //（id=wiki:{entity}、kind=wiki_rev；与 agent wiki_generate 核心共调同一核心，
     // 快照钩子单点）。幂等缓存秒回路径（!force 且文件存在）函数头已 return 不触发；
     // 快照失败尽力而为（helper 内 warn 留痕不阻断落盘），落盘失败容忍口径不变。
+    let topic_view = body["topic_view"].as_bool().unwrap_or(false);
+    let source_ids: Vec<String> = mem_list.iter().map(|(id, _)| id.clone()).collect();
     let (entity_w, out_w) = (entity.clone(), out.clone());
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         wiki_write_with_rev(&entity_w, &out_w)
     }).await
     .unwrap_or_else(|e| { log_event("warn", "wiki", &format!("落盘工作线程异常: {e}")); Ok(()) })
     .ok();
-    Json(serde_json::json!({"cached": false, "title": entity, "content": out,
+    let mut resp = serde_json::json!({"cached": false, "title": entity, "content": out,
         "sources": {"memories": mem_list.len(), "chunks": chunks_n,
-                    "crystals": crystals_n}}))
+                    "crystals": crystals_n}});
+    if topic_view {
+        resp["mental_model_md"] = serde_json::json!(build_topic_mental_model_markdown(&entity, &source_ids, &out));
+    }
+    Json(resp)
 }
 
 /// Build a strictly recomputable, read-only topic mental model Markdown projection.
 /// Never mutates underlying `memories` rows (enforces anti-degradation red line).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_topic_mental_model_markdown(topic: &str, source_ids: &[String], body: &str) -> String {
     let ids = source_ids.join(", ");
     format!(

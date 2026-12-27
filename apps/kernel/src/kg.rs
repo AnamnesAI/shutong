@@ -997,7 +997,6 @@ pub(crate) fn load_ontology() -> serde_json::Value {
 /// 提示）；不校验方向语义（词表 direction 仅元数据，a/b 顺序无约束）——L16：
 /// 原注「方向语义」为谎注，核对实现后删除。
 /// Normalize relation type against `ontology.json` keys and aliases; falls back to trimmed input.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn canonicalize_relation_type(onto: &serde_json::Value, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1021,22 +1020,18 @@ pub(crate) fn canonicalize_relation_type(onto: &serde_json::Value, raw: &str) ->
 pub(crate) fn validate_relation(onto: &serde_json::Value, ty: &str, a: &str, b: &str)
     -> Vec<serde_json::Value> {
     let mut issues = vec![];
-    let rels = onto["relations"].as_object();
-    let norm = ty.trim().to_lowercase();
-    let canonical = rels.and_then(|r| {
-        r.iter().find(|(k, v)| {
-            k.to_lowercase() == norm
-                || v["aliases"].as_array().map(|al| al.iter()
-                    .any(|x| x.as_str() == Some(norm.as_str()))).unwrap_or(false)
-        }).map(|(k, _)| k.clone())
-    });
-    match canonical {
-        None => issues.push(serde_json::json!({"level":"warn","code":"unmapped",
-            "msg": format!("关系类型 {ty} 不在 ontology 词表，标记待映射")})),
-        Some(_spec) => {
-            issues.push(serde_json::json!({"level":"info","code":"untyped-entities",
-                "msg": "实体尚未分型，allow 约束暂不强制"}));
-        }
+    let canon = canonicalize_relation_type(onto, ty);
+    let known = !canon.is_empty()
+        && onto["relations"]
+            .as_object()
+            .map(|r| r.contains_key(&canon))
+            .unwrap_or(false);
+    if !known {
+        issues.push(serde_json::json!({"level":"warn","code":"unmapped",
+            "msg": format!("关系类型 {ty} 不在 ontology 词表，标记待映射")}));
+    } else {
+        issues.push(serde_json::json!({"level":"info","code":"untyped-entities",
+            "msg": "实体尚未分型，allow 约束暂不强制"}));
     }
     if a.is_empty() || b.is_empty() || ty.is_empty() {
         issues.push(serde_json::json!({"level":"error","code":"empty",
@@ -1162,25 +1157,21 @@ pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<s
         [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
     if has == 0 { conn.execute_batch(
         "ALTER TABLE kg_relations ADD COLUMN invalid_at TEXT NOT NULL DEFAULT '';").ok(); }
-    let has_desc: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='desc'",
-        [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
-    if has_desc == 0 { conn.execute_batch(
-        "ALTER TABLE kg_relations ADD COLUMN desc TEXT NOT NULL DEFAULT '';").ok(); }
-    for (col, ddl) in [
-        ("valid_from", "ALTER TABLE kg_relations ADD COLUMN valid_from TEXT NOT NULL DEFAULT '';"),
-        ("invalidated_by", "ALTER TABLE kg_relations ADD COLUMN invalidated_by TEXT NOT NULL DEFAULT '';"),
-    ] {
-        let has_col: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='{col}'"),
-            [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
-        if has_col == 0 { conn.execute_batch(ddl).ok(); }
-    }
+    let has_col = |col: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name=?1",
+            [col], |r| r.get::<_, i64>(0),
+        ).inspect_err(qr_noise).unwrap_or(0) > 0
+    };
+    let desc_expr = if has_col("desc") { "COALESCE(desc,'')" } else { "''" };
+    let vf_expr = if has_col("valid_from") { "COALESCE(valid_from,'')" } else { "''" };
+    let ib_expr = if has_col("invalidated_by") { "COALESCE(invalidated_by,'')" } else { "''" };
+    let sql = format!(
+        "SELECT a,b,type,COALESCE(source,''),COALESCE(invalid_at,''),{desc_expr},{vf_expr},{ib_expr} \
+         FROM kg_relations WHERE a=? OR b=? ORDER BY invalid_at!='', weight DESC LIMIT 120"
+    );
     let mut out = vec![];
-    if let Ok(mut st) = conn.prepare(
-        "SELECT a,b,type,COALESCE(source,''),COALESCE(invalid_at,''),COALESCE(desc,''),\
-         COALESCE(valid_from,''),COALESCE(invalidated_by,'')
-         FROM kg_relations WHERE a=? OR b=? ORDER BY invalid_at!='', weight DESC LIMIT 120") {
+    if let Ok(mut st) = conn.prepare(&sql) {
         out = st.query_map([&entity, &entity], |r| Ok(serde_json::json!({
             "a": r.get::<_,String>(0)?, "b": r.get::<_,String>(1)?,
             "type": r.get::<_,String>(2)?, "source": r.get::<_,String>(3)?,

@@ -1952,11 +1952,30 @@ pub(crate) fn offload_bulky_tool_output(text: &str, msg_index: usize) -> Option<
         return None;
     }
 
+    let footer = format!(
+        "[Tool output offloaded: {line_count} lines / {char_count} chars; verbatim preserved in session turn #{msg_index}]"
+    );
+    let body_budget = 1150usize.saturating_sub(footer.chars().count() + 1);
     let mut out: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut push_budgeted = |line: String| -> bool {
+        let len = line.chars().count();
+        let extra = if out.is_empty() { len } else { len + 1 };
+        if used_chars + extra > body_budget {
+            return false;
+        }
+        used_chars += extra;
+        out.push(line);
+        true
+    };
+
     let mut seen_idx = std::collections::HashSet::new();
-    for &(i, l) in non_empty.iter().take(4) {
+    for &(i, l) in non_empty.iter().take(3) {
         if seen_idx.insert(i) {
-            out.push(l.chars().take(180).collect());
+            let line: String = l.chars().take(120).collect();
+            if !push_budgeted(line) {
+                break;
+            }
         }
     }
 
@@ -1972,32 +1991,34 @@ pub(crate) fn offload_bulky_tool_output(text: &str, msg_index: usize) -> Option<
         let ll = l.to_ascii_lowercase();
         if DIAG_KEYS.iter().any(|k| ll.contains(k) || l.contains(k)) {
             seen_idx.insert(i);
-            diag_lines.push((i, l.chars().take(180).collect()));
-            if diag_lines.len() >= 12 {
+            diag_lines.push((i, l.chars().take(140).collect()));
+            if diag_lines.len() >= 6 {
                 break;
             }
         }
     }
-    if !diag_lines.is_empty() {
-        out.push("... [key diagnostic lines] ...".to_string());
+    if !diag_lines.is_empty() && push_budgeted("... [key diagnostic lines] ...".to_string()) {
         for (_, dl) in diag_lines {
-            out.push(dl);
+            if !push_budgeted(dl) {
+                break;
+            }
         }
     }
 
-    let tail_start = non_empty.len().saturating_sub(3);
-    if tail_start > 4 {
-        out.push("... [tail] ...".to_string());
+    let tail_start = non_empty.len().saturating_sub(2);
+    if tail_start > 3 {
+        let _ = push_budgeted("... [tail] ...".to_string());
     }
     for &(i, l) in &non_empty[tail_start..] {
         if seen_idx.insert(i) {
-            out.push(l.chars().take(180).collect());
+            let line: String = l.chars().take(120).collect();
+            if !push_budgeted(line) {
+                break;
+            }
         }
     }
 
-    out.push(format!(
-        "[Tool output offloaded: {line_count} lines / {char_count} chars; verbatim preserved in session turn #{msg_index}]"
-    ));
+    out.push(footer);
     Some(out.join("\n"))
 }
 
@@ -5053,6 +5074,8 @@ mod session_index_tests {
         for i in 1..=30 {
             if i == 15 {
                 log_lines.push("error[E0308]: mismatched types in session_index.rs".to_string());
+            } else if i > 15 && i <= 25 {
+                log_lines.push(format!("error[E0999]: secondary verbose diagnostic line {i} padded with extra context to verify strict 1150-char offload budget"));
             } else {
                 log_lines.push(format!("   info line {i}: building module_{i:02} with verbose diagnostics padding text to exceed threshold"));
             }
