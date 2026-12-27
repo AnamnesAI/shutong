@@ -1914,6 +1914,7 @@ pub(crate) async fn serve() {
         .route("/api/review_queue", get(review_queue_api))
         .route("/api/review_confirm", post(review_confirm_api))
         .route("/api/export", post(export_api))
+        .route("/api/v2/export/capsule", post(export_capsule_api))
         .route("/api/wiki_top_entities", get(wiki_top_entities_api))
         // ── 随处访问：管理端点（owner 级凭据：本机或远程登录会话/CLI 均可；Bearer/身份 key 拒）──
         .route("/api/auth/status", get(auth_status_api))

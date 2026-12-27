@@ -301,7 +301,7 @@ const BOOL_FLAGS: &[&str] = &["admin", "allow-downgrade", "apply", "archived", "
 // 注：--trim 由 search 消费——C2 当时红线不动 BOOL_FLAGS 仅登记注册表；C6 定性吞值为
 // bug 并入列白名单（见 BOOL_FLAGS 注）。
 const KNOWN_FLAGS: &[&str] = &[
-    "accept", "admin", "agents", "allow-downgrade", "apply", "archive", "archived", "backlog", "budget", "channel", "confirm", "cursor",
+    "accept", "admin", "agents", "allow-downgrade", "apply", "archive", "archived", "backlog", "budget", "capsule", "channel", "confirm", "cursor",
     "days", "deep", "delete", "dir", "dry-run", "event", "event-date", "execute", "export",
     "export-questions", "feed", "feedback", "file", "force", "format", "fresh", "from-dir", "frozen", "full", "id", "ignore",
     "importance", "input", "interval", "json", "keep", "key", "kind", "labels", "limit", "llm", "local",
@@ -452,6 +452,9 @@ const COMMANDS: &[CmdDoc] = &[
     CmdDoc { name: "doc-unlink", group: "知识库卷宗", brief: "解除增补篇与母卷的关系",
         detail: "【用途】解除知识库增补关系。\n【参数】<增补篇>（位置 0，必填）。\n【语义定义】双通道：本机形态 POST /api/doc_supplement（action=unregister，child）；远程薄客户端形态经 /mcp doc_link_supplement 工具（同端点代理，action/child 同名同形）；ok:false 报错退出。\n【注意】只解除关系，不删除增补篇本身。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
         example: "st-cli doc-unlink 增补篇.md" },
+    CmdDoc { name: "doc-sync", group: "知识库卷宗", brief: "知识库 Markdown 双向受控同步（哈希乐观锁）",
+        detail: "【用途】将 type=lib 知识库卷与本地 Markdown 目录做三方哈希比对同步（Pull/Push/Conflict，冲突绝不静默覆盖）。\n【参数】--dir <目录>（默认 ./shutong-docs）；--dry-run（仅预览同步计划）。\n【语义定义】本机内核形态执行，基于 .shutong-sync-state.json 乐观锁检测三方冲突；远程薄客户端形态预检拦截（本地目录与内核主机不在同机，退出码 2）。\n【注意】仅同步 type=lib 知识库文档，遇到三方冲突时跳过并保留双方内容。\n【测试】连测试内核须设 ST_CLI_BASE；ST_KERNEL_PORT 无效；默认直连生产",
+        example: "st-cli doc-sync --dir ./docs-sync --dry-run" },
     // ── 会话 ──
     CmdDoc { name: "sessions", group: "会话", brief: "会话扫描、检索、导出交接、治理、推送与后台同步",
         detail: "【用途】AI 工具会话文件的发现、全文检索、轻量交接导出、重命名/删除治理、一次性推送与后台无感增量同步（支持 zcode/opencode/antigravity/gemini_cli/codex/cursor/cindy SQLite+JSONL/claude_code/openclaw）。\n【参数】scan [--tool all|zcode|opencode|antigravity|gemini_cli|codex|cursor|cindy|claude_code|openclaw]（默认 all）[--limit N]（默认 10）[--local 扫本机目录]；search <关键词> [--tool ...] [--space ...] [--scope all|conversation|user] [--since 7d|YYYY-MM-DD] [--sort relevance|newest] [--limit N] [--cursor C] [--fresh] [--json]；status [--space ...] [--json]；export <session_key> [--format handoff|md|json] [--redact] [--recent N] [--out <路径>] [--json]；rename <session_key> --title <新标题>；delete <session_key> [--execute]；import --file <路径>（必填）[--tool <工具名>]；push [--tool <工具名>|all] [--file <本机路径或 sqlite://>] [--limit N] [--space <空间>] [--full 全量分片上传]；watch [install|uninstall|status [--json]] [--once] [--dry-run] [--force] [--interval N] [--quiet N] [--max-age-days N] [--tool <工具名>|all] [--limit N] [--space <空间>] [--verbose]。\n【语义定义】scan（不加 --local）走 GET /api/session_scan 列内核主机目录（远程薄客户端经 /mcp scan_sessions 工具代理，加 --local 则直接扫当前客户端本机目录，ZCode/OpenCode/Cindy 只读直读 SQLite 库并返回 sqlite:// URI）；search/status/export 本机走 GET /api/v2/sessions/search、/status、/export，远程走 /mcp search_sessions（严格按授权空间过滤，export 支持 handoff/md/json + --redact 脱敏）；rename/delete 为本机治理端点（delete 须传 --execute 才真删，保留已提炼 L1 记忆）；import 走 POST /api/session_import（只支持落盘文本会话，sqlite:// 会被拒）；push 在本机或远程均通过 upload_session / POST /api/session_upload 幂等上传本地解析后的会话（支持 sqlite:// URI）；watch 通过 v2 状态账本、字节偏移增量 tailing 与批次内容哈希实现无感增量同步（48+3 尾窗、failed_mtime 3 次失败冷却可由 --force 绕过），watch install 生成并加载 macOS LaunchAgent（不写入任何密钥）。\n【注意】薄客户端建议运行 `st-cli sessions watch install` 开启后台无感自动同步。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
@@ -1392,6 +1395,11 @@ fn main() {
                 json!({"action": "unregister", "child": child}));
         }
 
+        "doc-sync" => {
+            if let Some(m) = remote_unavailable_note("doc-sync", remote) { die(&m); }
+            doc_sync_cmd(&a);
+        }
+
         // lib 知识库文档（chunks.type='lib'，
         // 团队知识库 24 卷等手写成品）全量覆写。content 来源 --file <路径>（读文件全文）
         // 或 --text "内容"，二选一。--file/--text 是值参（同 --note，不在 BOOL_FLAGS，
@@ -1645,6 +1653,12 @@ fn main() {
             // 导出文件落内核主机磁盘（--out 为主机路径，客户端机器取不到产物，
             // 跨机落盘语义不成立）——远程预检拦截+文案说明
             if let Some(m) = remote_unavailable_note("export", remote) { die(&m); }
+            if let Some(space) = a.opt("capsule") {
+                let default_out = format!("./shutong-capsule-{space}.db");
+                let out = a.opt("out").unwrap_or(&default_out);
+                println!("{}", pretty(&post("/api/v2/export/capsule", json!({"space": space, "out": out}))));
+                return;
+            }
             let out = a.opt("out").unwrap_or("./shutong-export");
             let types = a.opt("type").unwrap_or("all");
             if a.flag("zip") { eprintln!("⚠️ zip 打包留 Python exporter，本次仅 JSONL"); }
@@ -1808,11 +1822,11 @@ mod t5_cli_contract_tests {
     #[test]
     fn help_all_lists_every_command() {
         let out = render_help_all();
-        assert_eq!(COMMANDS.len(), 36, "注册表须 36 条全量");
+        assert_eq!(COMMANDS.len(), 37, "注册表须 37 条全量");
         let expected: Vec<&str> = [
             "remember", "recall", "improve", "forget", "pending", "review", "flags", "evolve",
             "search", "graph", "kg", "wiki", "wiki-export", "crystal", "extract", "audit", "briefing",
-            "doc-new", "doc-write", "doc-link", "doc-unlink",
+            "doc-new", "doc-write", "doc-link", "doc-unlink", "doc-sync",
             "sessions", "hook",
             "queue",
             "setup", "token", "connect", "doctor", "verify", "serve", "upgrade", "skill", "export", "ingest", "eval", "entities",
@@ -1906,7 +1920,7 @@ mod t5_cli_contract_tests {
         const WRITE_CMDS: &[&str] = &[
             "remember", "improve", "forget", "pending", "review", "flags", "evolve",
             "wiki", "wiki-export", "crystal", "extract",
-            "doc-new", "doc-write", "doc-link", "doc-unlink",
+            "doc-new", "doc-write", "doc-link", "doc-unlink", "doc-sync",
             "sessions", "queue",
             "skill", "export", "ingest", "entities",
         ];
@@ -1943,7 +1957,7 @@ mod t5_cli_contract_tests {
             assert!(!c.example.trim().is_empty(), "{} 的 example 不得为空", c.name);
             assert!(c.brief.chars().count() <= 30, "{} 的 brief 须 ≤30 字: {}", c.name, c.brief);
         }
-        assert_eq!(COMMANDS.len(), 36);
+        assert_eq!(COMMANDS.len(), 37);
     }
 }
 
@@ -2220,7 +2234,7 @@ mod t3_remote_channel_tests {
     /// 等身份面整面拒）；crystal --run 结晶入队端点无工具（沿 T3 forget 分支拦截
     /// 先例，无参主路径已切 list_crystals）。
     const G3_BLOCKED: &[&str] = &["audit", "export", "queue", "skill", "ingest", "entities",
-        "sessions import", "crystal --run"];
+        "doc-sync", "sessions import", "crystal --run"];
 
     /// 单请求捕获：起 n=1 汇，f 须恰好发一个请求；返回 (请求行, 请求体 JSON, 剥壳响应)。
     fn capture_one(f: impl FnOnce() -> Value) -> (String, Value, Value) {
@@ -2797,4 +2811,170 @@ struct LocalSessionTarget {
     sid: String,
     cwd: String,
     title: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DocSyncOp {
+    Unchanged,
+    PullFromServer,
+    PushToServer,
+    Conflict,
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Three-way optimistic-lock sync planner for `type=lib` Markdown documents.
+fn plan_doc_sync(
+    local_docs: &std::collections::BTreeMap<String, String>,
+    remote_docs: &std::collections::BTreeMap<String, String>,
+    last_synced_hashes: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, DocSyncOp> {
+    let mut keys = std::collections::BTreeSet::new();
+    keys.extend(local_docs.keys().cloned());
+    keys.extend(remote_docs.keys().cloned());
+    let mut plan = std::collections::BTreeMap::new();
+    for k in keys {
+        let l_hash = local_docs.get(&k).map(|s| sha256_hex(s));
+        let r_hash = remote_docs.get(&k).map(|s| sha256_hex(s));
+        let base_hash = last_synced_hashes.get(&k).cloned();
+        let op = match (l_hash, r_hash, base_hash) {
+            (Some(lh), Some(rh), _) if lh == rh => DocSyncOp::Unchanged,
+            (None, Some(_), _) => DocSyncOp::PullFromServer,
+            (Some(_), None, _) => DocSyncOp::PushToServer,
+            (Some(lh), Some(rh), Some(bh)) => {
+                if lh == bh && rh != bh {
+                    DocSyncOp::PullFromServer
+                } else if rh == bh && lh != bh {
+                    DocSyncOp::PushToServer
+                } else {
+                    DocSyncOp::Conflict
+                }
+            }
+            (Some(_), Some(_), None) => DocSyncOp::Conflict,
+            (None, None, _) => DocSyncOp::Unchanged,
+        };
+        plan.insert(k, op);
+    }
+    plan
+}
+
+fn doc_sync_cmd(a: &Args) {
+    let dir = std::path::PathBuf::from(a.opt("dir").unwrap_or("./shutong-docs"));
+    let dry_run = a.flag("dry-run");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        die(&format!("create sync dir failed: {e}"));
+    }
+    let state_path = dir.join(".shutong-sync-state.json");
+    let mut state: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+
+    let mut local_docs = std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let (Some(name), Ok(body)) = (p.file_name().and_then(|n| n.to_str()), std::fs::read_to_string(&p)) {
+                    local_docs.insert(name.to_string(), body);
+                }
+            }
+        }
+    }
+
+    let list = get("/api/v2/fs", &[("op", "find".into()), ("type", "memory".into()), ("limit", "50".into())]);
+    let mut remote_docs = std::collections::BTreeMap::new();
+    if let Some(arr) = list["results"].as_array() {
+        for item in arr {
+            if let Some(file) = item["file"].as_str().filter(|f| f.ends_with(".md")) {
+                let node = get("/api/v2/fs", &[("op", "cat".into()), ("path", format!("/corpus/{file}"))]);
+                if let Some(body) = node["node"]["content"].as_str() {
+                    remote_docs.insert(file.to_string(), body.to_string());
+                }
+            }
+        }
+    }
+
+    let plan = plan_doc_sync(&local_docs, &remote_docs, &state);
+    let mut pulled = 0usize;
+    let mut pushed = 0usize;
+    let mut conflicts = 0usize;
+    for (file, op) in &plan {
+        match op {
+            DocSyncOp::Unchanged => {}
+            DocSyncOp::PullFromServer => {
+                if let Some(body) = remote_docs.get(file) {
+                    if !dry_run {
+                        let _ = std::fs::write(dir.join(file), body);
+                        state.insert(file.clone(), sha256_hex(body));
+                    }
+                    pulled += 1;
+                }
+            }
+            DocSyncOp::PushToServer => {
+                if let Some(body) = local_docs.get(file) {
+                    if !dry_run {
+                        if remote_docs.contains_key(file) {
+                            post_checked("/api/write_document", json!({"file": file, "content": body}));
+                        } else {
+                            let title = file.trim_end_matches(".md");
+                            post_checked("/api/add_document", json!({"title": title, "content": body, "kb": true}));
+                        }
+                        state.insert(file.clone(), sha256_hex(body));
+                    }
+                    pushed += 1;
+                }
+            }
+            DocSyncOp::Conflict => {
+                eprintln!("⚠️ sync conflict (skipped, never overwritten): {file}");
+                conflicts += 1;
+            }
+        }
+    }
+    if !dry_run {
+        let _ = std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap_or_default());
+    }
+    println!(
+        "{}",
+        pretty(&json!({"ok": true, "dry_run": dry_run, "pulled": pulled, "pushed": pushed, "conflicts": conflicts}))
+    );
+}
+
+#[cfg(test)]
+mod t42_doc_sync_tests {
+    use super::*;
+
+    #[test]
+    fn plan_doc_sync_handles_pull_push_unchanged_and_three_way_conflict() {
+        let mut local = std::collections::BTreeMap::new();
+        let mut remote = std::collections::BTreeMap::new();
+        let mut base = std::collections::BTreeMap::new();
+
+        local.insert("same.md".into(), "v1".into());
+        remote.insert("same.md".into(), "v1".into());
+        base.insert("same.md".into(), sha256_hex("v1"));
+
+        local.insert("pull.md".into(), "v1".into());
+        remote.insert("pull.md".into(), "v2_remote".into());
+        base.insert("pull.md".into(), sha256_hex("v1"));
+
+        local.insert("push.md".into(), "v2_local".into());
+        remote.insert("push.md".into(), "v1".into());
+        base.insert("push.md".into(), sha256_hex("v1"));
+
+        local.insert("conflict.md".into(), "v2_local".into());
+        remote.insert("conflict.md".into(), "v2_remote".into());
+        base.insert("conflict.md".into(), sha256_hex("v1"));
+
+        let plan = plan_doc_sync(&local, &remote, &base);
+        assert_eq!(plan["same.md"], DocSyncOp::Unchanged);
+        assert_eq!(plan["pull.md"], DocSyncOp::PullFromServer);
+        assert_eq!(plan["push.md"], DocSyncOp::PushToServer);
+        assert_eq!(plan["conflict.md"], DocSyncOp::Conflict);
+    }
 }

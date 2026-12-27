@@ -4055,6 +4055,228 @@ pub(crate) async fn review_confirm_api(Json(body): Json<serde_json::Value>) -> J
     Json(v)
 }
 
+/// Export a self-contained, redacted, read-only SQLite knowledge capsule scoped to `space`.
+pub(crate) fn export_space_capsule_to_file(
+    kconn: &Connection,
+    mconn: &Connection,
+    space: &str,
+    out_path: &Path,
+) -> Result<serde_json::Value, String> {
+    let sp = space.trim();
+    if sp.is_empty() {
+        return Err("space is required".to_string());
+    }
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create capsule parent dir failed: {e}"))?;
+        }
+    }
+    let tmp_path = std::path::PathBuf::from(unique_tmp_name(&out_path.display().to_string()));
+    let res = (|| -> Result<serde_json::Value, String> {
+        let cap = Connection::open(&tmp_path).map_err(|e| format!("create capsule db failed: {e}"))?;
+        cap.execute_batch(
+            "CREATE TABLE capsule_meta(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT,
+               importance REAL, labels TEXT, created_at TEXT, space_id TEXT);
+             CREATE TABLE chunks(id INTEGER PRIMARY KEY, file TEXT, section TEXT, type TEXT,
+               date TEXT, text TEXT, space_id TEXT);
+             CREATE TABLE kg_entities(name TEXT PRIMARY KEY, type TEXT, desc TEXT, space_id TEXT);
+             CREATE TABLE kg_relations(a TEXT, b TEXT, type TEXT, source TEXT, weight REAL,
+               valid_from TEXT, invalid_at TEXT);",
+        )
+        .map_err(|e| format!("init capsule schema failed: {e}"))?;
+
+        let now = now_utc();
+        cap.execute(
+            "INSERT INTO capsule_meta(key, value) VALUES ('space', ?1), ('exported_at', ?2), ('format', 'shutong-capsule-v1')",
+            rusqlite::params![sp, now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut mem_cnt = 0usize;
+        if let Ok(mut st) = mconn.prepare(
+            "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(type,'fact'),
+                    COALESCE(importance,0.5), COALESCE(labels,''), COALESCE(created_at,'')
+             FROM memories WHERE status='active' AND COALESCE(space_id,'default')=?1",
+        ) {
+            let rows = st
+                .query_map([sp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.filter_map(row_ok) {
+                let title_red = crate::session_index::redact_session_text(&row.1);
+                let content_red = crate::session_index::redact_session_text(&row.2);
+                cap.execute(
+                    "INSERT INTO memories(id,title,content,type,importance,labels,created_at,space_id)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    rusqlite::params![row.0, title_red, content_red, row.3, row.4, row.5, row.6, sp],
+                )
+                .map_err(|e| e.to_string())?;
+                mem_cnt += 1;
+            }
+        }
+
+        let mut chunk_cnt = 0usize;
+        if let Ok(mut st) = kconn.prepare(
+            "SELECT id, COALESCE(file,''), COALESCE(section,''), COALESCE(type,''),
+                    COALESCE(date,''), COALESCE(text,'')
+             FROM chunks WHERE COALESCE(space_id,'default')=?1",
+        ) {
+            let rows = st
+                .query_map([sp], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.filter_map(row_ok) {
+                let text_red = crate::session_index::redact_session_text(&row.5);
+                cap.execute(
+                    "INSERT INTO chunks(id,file,section,type,date,text,space_id)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    rusqlite::params![row.0, row.1, row.2, row.3, row.4, text_red, sp],
+                )
+                .map_err(|e| e.to_string())?;
+                chunk_cnt += 1;
+            }
+        }
+
+        let mut ent_cnt = 0usize;
+        if let Ok(mut st) = kconn.prepare(
+            "SELECT name, COALESCE(type,''), COALESCE(desc,'')
+             FROM kg_entities WHERE COALESCE(space_id,'default')=?1 AND COALESCE(archived,0)=0",
+        ) {
+            let rows = st
+                .query_map([sp], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.filter_map(row_ok) {
+                let desc_red = crate::session_index::redact_session_text(&row.2);
+                cap.execute(
+                    "INSERT OR IGNORE INTO kg_entities(name,type,desc,space_id) VALUES(?1,?2,?3,?4)",
+                    rusqlite::params![row.0, row.1, desc_red, sp],
+                )
+                .map_err(|e| e.to_string())?;
+                ent_cnt += 1;
+            }
+        }
+
+        let mut rel_cnt = 0usize;
+        if let Ok(mut st) = kconn.prepare(
+            "SELECT a, b, type, COALESCE(source,''), COALESCE(weight,1.0),
+                    COALESCE(valid_from,''), COALESCE(invalid_at,'')
+             FROM kg_relations
+             WHERE a IN (SELECT name FROM kg_entities WHERE COALESCE(space_id,'default')=?1)
+                OR b IN (SELECT name FROM kg_entities WHERE COALESCE(space_id,'default')=?1)",
+        ) {
+            let rows = st
+                .query_map([sp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.filter_map(row_ok) {
+                cap.execute(
+                    "INSERT INTO kg_relations(a,b,type,source,weight,valid_from,invalid_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    rusqlite::params![row.0, row.1, row.2, row.3, row.4, row.5, row.6],
+                )
+                .map_err(|e| e.to_string())?;
+                rel_cnt += 1;
+            }
+        }
+
+        drop(cap);
+        std::fs::rename(&tmp_path, out_path).map_err(|e| format!("finalize capsule file failed: {e}"))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "space": sp,
+            "out": out_path.display().to_string(),
+            "counts": {
+                "memories": mem_cnt,
+                "chunks": chunk_cnt,
+                "entities": ent_cnt,
+                "relations": rel_cnt,
+            }
+        }))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// `POST /api/v2/export/capsule`: Owner/local-only endpoint to export a single-file redacted Space capsule.
+pub(crate) async fn export_capsule_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if identity_principal_of(&headers, &uri).is_some() {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "capsule export is owner/local-only"})),
+        )
+            .into_response();
+    }
+    let space = body["space"].as_str().unwrap_or("default").trim().to_string();
+    let out_raw = body["out"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("./shutong-capsule-{space}.db"));
+    if out_raw.contains("..") {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "invalid output path"})),
+        )
+            .into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let k = kconn_or_err()?;
+        let m = mem_db();
+        export_space_capsule_to_file(&k, &m, &space, Path::new(&out_raw))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => (axum::http::StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": format!("capsule worker error: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
 /// 全量导出（JSONL 逐类型；zip 与 parquet 快照走旧导出脚本）
 pub(crate) async fn export_api(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
     let out_dir = body["out"].as_str().unwrap_or("./shutong-export");
@@ -6145,5 +6367,39 @@ mod evidence_drilldown_tests {
         let b2: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(d2.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(b2["memory"]["scope"], serde_json::json!("chat"));
         assert_eq!(b2["memory"]["source_trust"], serde_json::json!("standard"));
+    }
+
+    #[test]
+    fn t43_export_space_capsule_isolates_space_and_redacts_secrets() {
+        let m = Connection::open_in_memory().unwrap();
+        let k = Connection::open_in_memory().unwrap();
+        m.execute_batch(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT,
+               importance REAL, labels TEXT, created_at TEXT, status TEXT, space_id TEXT);
+             INSERT INTO memories VALUES
+               ('m_work', 'Auth key', 'Use token=secret12345 at /Users/alice/app', 'decision', 0.9, 'sec', '2026-12-28', 'active', 'work'),
+               ('m_other', 'Private', 'Should not leak', 'fact', 0.5, '', '2026-12-28', 'active', 'personal');",
+        ).unwrap();
+        k.execute_batch(
+            "CREATE TABLE chunks(id INTEGER PRIMARY KEY, file TEXT, section TEXT, type TEXT, date TEXT, text TEXT, space_id TEXT);
+             CREATE TABLE kg_entities(name TEXT PRIMARY KEY, type TEXT, desc TEXT, space_id TEXT, archived INTEGER DEFAULT 0);
+             CREATE TABLE kg_relations(a TEXT, b TEXT, type TEXT, source TEXT, weight REAL, valid_from TEXT, invalid_at TEXT);
+             INSERT INTO chunks VALUES (1, 'a.md', 'sec', 'lib', '2026-12-28', 'hello /Users/alice/doc', 'work');
+             INSERT INTO chunks VALUES (2, 'b.md', 'sec', 'lib', '2026-12-28', 'other space', 'personal');
+             INSERT INTO kg_entities VALUES ('svc_a', 'SERVICE', 'desc', 'work', 0);
+             INSERT INTO kg_relations VALUES ('svc_a', 'svc_b', 'DEPENDS_ON', 'doc', 1.0, '2026-01-01', '');",
+        ).unwrap();
+
+        let out_db = std::env::temp_dir().join(format!("st_capsule_{}.db", std::process::id()));
+        let res = export_space_capsule_to_file(&k, &m, "work", &out_db).unwrap();
+        assert_eq!(res["counts"]["memories"], 1);
+        assert_eq!(res["counts"]["chunks"], 1);
+
+        let cap = Connection::open(&out_db).unwrap();
+        let content: String = cap.query_row("SELECT content FROM memories WHERE id='m_work'", [], |r| r.get(0)).unwrap();
+        assert!(!content.contains("secret12345"), "token must be redacted: {content}");
+        assert!(!content.contains("/Users/alice"), "home path must be redacted: {content}");
+        let n_personal: i64 = cap.query_row("SELECT COUNT(*) FROM memories WHERE space_id!='work'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_personal, 0);
     }
 }

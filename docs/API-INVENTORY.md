@@ -2,8 +2,8 @@
 
 > 本文档由 `scripts/gen_api_inventory.py` 自动从 `apps/kernel/src/lib.rs` 路由表与 `crates/shutong-client/src/mcp_tools.rs` 提取生成。
 
-- **`.route(...)` 注册数**：**290**
-- **方法 × 路径总行数**：**306**（同一路径支持多个 HTTP 方法时分列）
+- **`.route(...)` 注册数**：**291**
+- **方法 × 路径总行数**：**307**（同一路径支持多个 HTTP 方法时分列）
 - **MCP 工具映射数**：**53**（详见文末 MCP 映射表与 [MCP-RUST-DESIGN.md](MCP-RUST-DESIGN.md)）
 - **默认监听地址**：`http://127.0.0.1:8431`（可通过 `ST_KERNEL_PORT` / `ST_KERNEL_BIND` 覆盖）
 - **鉴权策略**：除前端静态壳（`/ui/*`）、登录初始化入口（`/api/auth/status`、`/api/auth/init`、`/api/auth/login`）、一次性配对兑换、`/updater/*` 与本地 `/docs` 外，全部接口默认校验 `x-shutong-key` / 会话凭据。
@@ -124,7 +124,7 @@
 | `POST` | `/api/v2/crystals/legacy` | `crystal_legacy_api` | 内部/预留 |
 | `GET` | `/api/wiki_top_entities` | `wiki_top_entities_api` | UI + CLI |
 
-## 语料、文档与导入导出（26）
+## 语料、文档与导入导出（27）
 
 | 方法 | 路径 | 处理函数 | 已知消费方 |
 |---|---|---|---|
@@ -154,6 +154,7 @@
 | `POST` | `/api/write_document` | `write_document_api` | UI + MCP + CLI |
 | `GET` | `/api/doctor` | `doctor_api` | CLI |
 | `POST` | `/api/export` | `export_api` | CLI |
+| `POST` | `/api/v2/export/capsule` | `export_capsule_api` | CLI |
 
 ## 会话采集与检索（16）
 
