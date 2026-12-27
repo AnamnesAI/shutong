@@ -1975,19 +1975,29 @@ fn is_polling_heartbeat_turn(role: &str, text: &str) -> bool {
         return false;
     }
     const WAITING_ZH: &[&str] = &[
-        "等待", "仍在编译", "仍在运行", "仍在构建", "仍在排队",
+        "仍在等待", "正在等待", "继续等待", "等待构建", "等待编译",
+        "等待部署", "等待发布", "等待流水线", "等待任务",
+        "仍在编译", "仍在运行", "仍在构建", "仍在排队",
         "秒后复查", "分钟后复查", "定时任务唤醒", "轮询",
     ];
     const WAITING_EN: &[&str] = &[
         "waiting for", "still running", "still building", "still compiling",
         "still queued", "checking again", "re-check in", "polling",
     ];
-    WAITING_ZH.iter().any(|k| trimmed.contains(k))
+    let wait_with_task_zh = trimmed.contains("等待")
+        && ["完成", "构建", "编译", "运行", "排队", "唤醒", "复查"]
+            .iter()
+            .any(|c| trimmed.contains(c));
+    wait_with_task_zh
+        || WAITING_ZH.iter().any(|k| trimmed.contains(k))
         || WAITING_EN.iter().any(|k| lower.contains(k))
 }
 
 /// Select the starting turn index for handoff so polling heartbeats do not crowd out `keep_turns` substantive turns.
 fn select_handoff_start_index(msgs: &[Value], clean_texts: &[String], keep_turns: usize) -> usize {
+    if keep_turns == 0 {
+        return msgs.len();
+    }
     let max_lookback = keep_turns.saturating_mul(4).max(keep_turns);
     let floor = msgs.len().saturating_sub(max_lookback);
     let mut substantive = 0usize;
@@ -5145,6 +5155,11 @@ mod session_index_tests {
         assert!(txt.contains("等待你确认后继续"), "user turns must never be folded: {txt}");
         assert!(txt.contains("build-linux-x64 已通过"), "milestone turn must be preserved: {txt}");
         assert!(txt.contains("v0.6.238-beta.11 已正式发布"), "final turn must be preserved: {txt}");
+        assert!(!is_polling_heartbeat_turn("assistant", "请确认，我等待你的反馈。"));
+        assert_eq!(select_handoff_start_index(&[], &[], 0), 0);
+        let one_msg = vec![json!({"role": "user"})];
+        let one_txt = vec!["hi".to_string()];
+        assert_eq!(select_handoff_start_index(&one_msg, &one_txt, 0), 1);
     }
 
     #[test]
