@@ -923,7 +923,7 @@ pub(crate) async fn fs_api(axum::extract::Query(q): axum::extract::Query<std::co
                 &g("mentions"), &g("prefix"), limit);
             (axum::http::StatusCode::OK, Json(serde_json::json!({"op": "find",
                 "count": rows.len(), "results": rows,
-                "usage": "find?type=memory|crystal|entity&label=&since=&until=&mentions=&limit="}))).into_response()
+                "usage": "find?type=memory|crystal|entity&label=&since=&until=&mentions=&prefix=&limit="}))).into_response()
         }
         _ => (axum::http::StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "op 支持 ls/cat/grep/recall/find；write 走 POST（默认关，ST_FS_WRITE=1 或设置开启）"}))).into_response(),

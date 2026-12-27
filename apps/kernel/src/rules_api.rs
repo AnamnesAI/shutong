@@ -283,17 +283,33 @@ pub(crate) fn build_l0_index(mconn: &Connection, spaces: &[String], limit: usize
     if spaces.is_empty() || limit == 0 {
         return vec![];
     }
+    let has_valid_until: bool = mconn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name='valid_until'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
     let ph = std::iter::repeat("?").take(spaces.len()).collect::<Vec<_>>().join(",");
+    let validity_clause = if has_valid_until {
+        " AND (COALESCE(valid_until,'')='' OR valid_until >= ?)"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT id, type, title, content, COALESCE(created_at,''), COALESCE(space_id,'default') \
          FROM memories WHERE status='active' AND COALESCE(is_latest,1)=1 \
-         AND COALESCE(space_id,'default') IN ({ph}) \
+         AND COALESCE(space_id,'default') IN ({ph}){validity_clause} \
          ORDER BY importance DESC, rowid DESC LIMIT ?"
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = spaces
         .iter()
         .map(|s| Box::new(s.clone()) as Box<dyn rusqlite::ToSql>)
         .collect();
+    if has_valid_until {
+        params.push(Box::new(now_utc()));
+    }
     params.push(Box::new(limit as i64));
     let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
     let Ok(mut st) = mconn.prepare(&sql) else { return vec![]; };
@@ -364,7 +380,15 @@ pub(crate) fn context_bundle(spaces: &[String], agent_id: &str, scope: Option<&[
     if !sp.is_null() {
         if let Some(obj) = base.as_object_mut() { obj.insert("spaces".into(), sp); }
     }
-    let l0 = build_l0_index(&conn, spaces, 12);
+    let effective_l0_spaces: Vec<String> = match scope {
+        Some(allowed) => spaces
+            .iter()
+            .filter(|s| allowed.iter().any(|a| a == *s))
+            .cloned()
+            .collect(),
+        None => spaces.to_vec(),
+    };
+    let l0 = build_l0_index(&conn, &effective_l0_spaces, 12);
     if !l0.is_empty() {
         if let Some(obj) = base.as_object_mut() {
             obj.insert("l0_index".into(), serde_json::Value::Array(l0));
@@ -1913,6 +1937,11 @@ pub(crate) fn fs_find_with_prefix(m: &Connection, k: &Connection, ftype: &str, l
     let mut out: Vec<serde_json::Value> = vec![];
     let want = |t: &str| ftype.is_empty() || ftype == t;
     let pfx = prefix.trim();
+    let pfx_escaped = pfx
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pfx_like = format!("{pfx_escaped}%");
     if want("memory") {
         let mut sql = "SELECT id,title,COALESCE(labels,''),COALESCE(created_at,'') FROM memories WHERE status='active'".to_string();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![];
@@ -1920,7 +1949,11 @@ pub(crate) fn fs_find_with_prefix(m: &Connection, k: &Connection, ftype: &str, l
         if !since.is_empty() { sql.push_str(" AND datetime(created_at)>=datetime(?)"); params.push(Box::new(since.to_string())); }
         if !until.is_empty() { sql.push_str(" AND datetime(created_at)<=datetime(?)"); params.push(Box::new(until.to_string())); }
         if !mentions.is_empty() { sql.push_str(" AND content LIKE ?"); params.push(Box::new(format!("%{mentions}%"))); }
-        if !pfx.is_empty() { sql.push_str(" AND (title LIKE ? OR COALESCE(space_id,'') LIKE ?)"); params.push(Box::new(format!("{pfx}%"))); params.push(Box::new(format!("{pfx}%"))); }
+        if !pfx.is_empty() {
+            sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR COALESCE(space_id,'') LIKE ? ESCAPE '\\')");
+            params.push(Box::new(pfx_like.clone()));
+            params.push(Box::new(pfx_like.clone()));
+        }
         sql.push_str(&format!(" ORDER BY rowid DESC LIMIT {limit}"));
         if let Ok(rows) = m.prepare(&sql).and_then(|mut st| {
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -1939,6 +1972,11 @@ pub(crate) fn fs_find_with_prefix(m: &Connection, k: &Connection, ftype: &str, l
         if !since.is_empty() { sql.push_str(" AND datetime(updated_at)>=datetime(?)"); params.push(Box::new(since.to_string())); }
         if !until.is_empty() { sql.push_str(" AND datetime(updated_at)<=datetime(?)"); params.push(Box::new(until.to_string())); }
         if !mentions.is_empty() { sql.push_str(" AND content LIKE ?"); params.push(Box::new(format!("%{mentions}%"))); }
+        if !pfx.is_empty() {
+            sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')");
+            params.push(Box::new(pfx_like.clone()));
+            params.push(Box::new(pfx_like.clone()));
+        }
         sql.push_str(&format!(" ORDER BY rowid DESC LIMIT {limit}"));
         if let Ok(rows) = m.prepare(&sql).and_then(|mut st| {
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -1951,13 +1989,25 @@ pub(crate) fn fs_find_with_prefix(m: &Connection, k: &Connection, ftype: &str, l
     }
     if want("entity") && !mentions.is_empty() {
         let like = format!("%{mentions}%");
-        if let Ok(rows) = k.prepare(
-            "SELECT name,count FROM entities WHERE name LIKE ?1 ORDER BY count DESC LIMIT ?2")
-            .and_then(|mut st| st.query_map(rusqlite::params![like, limit as i64], |r| Ok(serde_json::json!({
+        let (sql, params): (&str, Vec<Box<dyn rusqlite::ToSql>>) = if pfx.is_empty() {
+            (
+                "SELECT name,count FROM entities WHERE name LIKE ?1 ORDER BY count DESC LIMIT ?2",
+                vec![Box::new(like), Box::new(limit as i64)],
+            )
+        } else {
+            (
+                "SELECT name,count FROM entities WHERE name LIKE ?1 AND name LIKE ?2 ESCAPE '\\' ORDER BY count DESC LIMIT ?3",
+                vec![Box::new(like), Box::new(pfx_like), Box::new(limit as i64)],
+            )
+        };
+        if let Ok(rows) = k.prepare(sql).and_then(|mut st| {
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+            st.query_map(refs.as_slice(), |r| Ok(serde_json::json!({
                 "path": format!("/entities/{}", mem_uri_encode(&r.get::<_,String>(0)?)),
                 "label": r.get::<_,String>(0)?, "count": r.get::<_,i64>(1)?, "bucket": "entities",
                 "uri": format!("mem://entity/{}", mem_uri_encode(&r.get::<_,String>(0)?)),
-            }))).map(|it| it.filter_map(row_ok).collect::<Vec<_>>())) { out.extend(rows); }
+            }))).map(|it| it.filter_map(row_ok).collect::<Vec<_>>())
+        }) { out.extend(rows); }
     }
     out
 }
@@ -4329,12 +4379,18 @@ mod e2_memory_revision_tests {
         let k = Connection::open_in_memory().unwrap();
         m.execute_batch(
             "CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT,
-             importance REAL, labels TEXT, created_at TEXT, status TEXT, is_latest INTEGER, space_id TEXT);
+             importance REAL, labels TEXT, created_at TEXT, status TEXT, is_latest INTEGER, space_id TEXT, valid_until TEXT);
              CREATE TABLE crystals(id TEXT PRIMARY KEY, title TEXT, content TEXT, updated_at TEXT, archived INTEGER DEFAULT 0);
-             INSERT INTO memories VALUES ('m1', 'FlatIndex ADR', 'Use resident_flat.rs for SIMD scan', 'decision', 0.9, 'arch', '2026-12-27', 'active', 1, 'work');
-             INSERT INTO memories VALUES ('m2', 'Personal note', 'Buy coffee', 'fact', 0.5, 'life', '2026-12-27', 'active', 1, 'personal');",
+             INSERT INTO memories VALUES ('m1', 'FlatIndex ADR', 'Use resident_flat.rs for SIMD scan', 'decision', 0.9, 'arch', '2026-12-27', 'active', 1, 'work', '');
+             INSERT INTO memories VALUES ('m2', 'Personal note', 'Buy coffee', 'fact', 0.5, 'life', '2026-12-27', 'active', 1, 'personal', '');
+             INSERT INTO memories VALUES ('m3', 'Expired ADR', 'Old decision', 'decision', 0.95, 'arch', '2020-01-01', 'active', 1, 'work', '2021-01-01T00:00:00Z');
+             INSERT INTO crystals VALUES ('c1', 'Auth crystal', 'body', '2026-12-27', 0);
+             INSERT INTO crystals VALUES ('c2', 'Other crystal', 'body', '2026-12-27', 0);",
         ).unwrap();
-        k.execute_batch("CREATE TABLE entities(name TEXT PRIMARY KEY, count INTEGER);").unwrap();
+        k.execute_batch(
+            "CREATE TABLE entities(name TEXT PRIMARY KEY, count INTEGER);
+             INSERT INTO entities VALUES ('svc_auth', 5), ('svc_billing', 3);"
+        ).unwrap();
 
         let l0 = build_l0_index(&m, &["work".to_string()], 10);
         assert_eq!(l0.len(), 1);
@@ -4344,7 +4400,20 @@ mod e2_memory_revision_tests {
         assert!(anchors.iter().any(|a| a == "resident_flat.rs"));
 
         let prefixed = fs_find_with_prefix(&m, &k, "memory", "", "", "", "", "work", 10);
-        assert_eq!(prefixed.len(), 1);
-        assert_eq!(prefixed[0]["uri"], "mem://memory/m1");
+        assert_eq!(prefixed.len(), 2);
+        assert!(prefixed.iter().any(|r| r["uri"] == "mem://memory/m1"));
+        assert!(!prefixed.iter().any(|r| r["uri"] == "mem://memory/m2"));
+
+        // Wildcard `%` / `_` in prefix must be escaped literally
+        let wildcard = fs_find_with_prefix(&m, &k, "memory", "", "", "", "", "work_%", 10);
+        assert!(wildcard.is_empty());
+
+        let crystals = fs_find_with_prefix(&m, &k, "crystal", "", "", "", "", "Auth", 10);
+        assert_eq!(crystals.len(), 1);
+        assert_eq!(crystals[0]["uri"], "mem://crystal/c1");
+
+        let entities = fs_find_with_prefix(&m, &k, "entity", "", "", "", "svc", "svc_auth", 10);
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0]["label"], "svc_auth");
     }
 }

@@ -3251,9 +3251,17 @@ pub(crate) async fn briefing_api(headers: axum::http::HeaderMap, uri: axum::http
     }
     let (b, metrics) = tokio::task::spawn_blocking(|| {
         let txt = latest_briefing();
-        let tm = Connection::open(crate::conn::kernel_db())
+        let kdb = crate::conn::kernel_db();
+        let tm = if Path::new(&kdb).exists() {
+            Connection::open_with_flags(
+                &kdb,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
             .map(|c| crate::memhealth::compute_task_metrics(&c))
-            .unwrap_or_else(|_| serde_json::json!({}));
+            .unwrap_or_else(|_| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
         (txt, tm)
     }).await
     .unwrap_or_else(|e| (format!("# 简报读取异常\n\n工作线程异常: {e}"), serde_json::json!({})));

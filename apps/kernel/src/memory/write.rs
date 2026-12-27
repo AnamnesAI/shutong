@@ -31,7 +31,6 @@ pub(crate) fn validate_source_kind(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn source_kind_trust_rank(kind: &str) -> u8 {
     match kind.trim() {
         "human_explicit" => 3,

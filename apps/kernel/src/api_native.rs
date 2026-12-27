@@ -885,6 +885,7 @@ pub(crate) async fn remember_api(headers: axum::http::HeaderMap, uri: axum::http
                     if !source_kind.is_empty() && conn.prepare("SELECT source_kind FROM memories WHERE 1=0").is_ok() {
                         if conn.execute("UPDATE memories SET source_kind=? WHERE id=?", rusqlite::params![&source_kind, &mid]).is_ok() {
                             out["source_kind"] = serde_json::json!(source_kind);
+                            out["source_trust_rank"] = serde_json::json!(crate::memory::write::source_kind_trust_rank(&source_kind));
                         }
                     }
                     if !source_ref.is_empty() {

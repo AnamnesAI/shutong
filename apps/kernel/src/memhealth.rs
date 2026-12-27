@@ -940,7 +940,7 @@ pub(crate) fn corroborate_unverified_on(
         };
         if n > 0 && has_corr_count {
             let _ = tx.execute(
-                "UPDATE memories SET corroborated_count = MAX(COALESCE(corroborated_count,0), 1) WHERE id=?1",
+                "UPDATE memories SET corroborated_count = COALESCE(corroborated_count,0) + 1 WHERE id=?1",
                 [&p.mid],
             );
         }
@@ -995,23 +995,41 @@ pub(crate) fn compute_task_metrics(kconn: &Connection) -> serde_json::Value {
             "drilldown_ratio": 0.0,
         });
     }
+    let has_col = |col: &str| -> bool {
+        kconn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('query_log') WHERE name=?1",
+                [col],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0
+    };
     let total_queries: i64 = kconn
         .query_row("SELECT COUNT(*) FROM query_log", [], |r| r.get(0))
         .unwrap_or(0);
-    let repeated_query_clusters: i64 = kconn
-        .query_row(
-            "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(COALESCE(query,''))) AS q FROM query_log WHERE TRIM(COALESCE(query,''))!='' GROUP BY q HAVING COUNT(*) >= 3)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let drilldown_queries: i64 = kconn
-        .query_row(
-            "SELECT COUNT(*) FROM query_log WHERE LOWER(COALESCE(mode,'')) IN ('deep','evidence','detail')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let repeated_query_clusters: i64 = if has_col("query") {
+        kconn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(COALESCE(query,''))) AS q FROM query_log WHERE TRIM(COALESCE(query,''))!='' GROUP BY q HAVING COUNT(*) >= 3)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let drilldown_queries: i64 = if has_col("kind") {
+        kconn
+            .query_row(
+                "SELECT COUNT(*) FROM query_log WHERE LOWER(COALESCE(kind,'')) IN ('recall_evidence','graph','deep','evidence','detail')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let drilldown_ratio = if total_queries > 0 {
         ((drilldown_queries as f64 / total_queries as f64) * 1000.0).round() / 1000.0
     } else {
@@ -6687,5 +6705,22 @@ mod exp_t8_crystal_bucket_tests {
         for path in ["/api/v2/crystals/buckets/rebuild", "/api/v2/crystals/legacy"] {
             assert!(!crate::auth::identity_api_allowed(&Method::POST, path), "{path} 不得对身份密钥开放");
         }
+    }
+
+    #[test]
+    fn t23_compute_task_metrics_uses_kind_column() {
+        let k = Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE query_log(id INTEGER PRIMARY KEY, ts TEXT, user TEXT, query TEXT, kind TEXT);
+             INSERT INTO query_log VALUES
+               (1, '2026-12-28T00:00:00Z', 'owner', 'flat index', 'memory'),
+               (2, '2026-12-28T00:01:00Z', 'owner', 'Flat Index', 'memory'),
+               (3, '2026-12-28T00:02:00Z', 'owner', 'flat index ', 'recall_evidence'),
+               (4, '2026-12-28T00:03:00Z', 'owner', 'kg path', 'graph');",
+        ).unwrap();
+        let m = compute_task_metrics(&k);
+        assert_eq!(m["total_queries"], 4);
+        assert_eq!(m["repeated_query_clusters"], 1);
+        assert_eq!(m["drilldown_ratio"], 0.5);
     }
 }
