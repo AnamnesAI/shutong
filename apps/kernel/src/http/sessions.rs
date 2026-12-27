@@ -489,8 +489,8 @@ pub(crate) fn cwd_boundary_matches(baton_cwd: &str, req_cwd: &str) -> bool {
         return true;
     }
     let is_prefix = |parent: &str, child: &str| -> bool {
-        if parent == "/" {
-            return child.starts_with('/');
+        if parent == "/" || (parent.len() == 2 && parent.ends_with(':')) {
+            return false;
         }
         child.strip_prefix(parent)
             .map(|rest| rest.starts_with('/'))
@@ -595,7 +595,7 @@ pub(crate) fn claim_handoff_on(
                 "SELECT id, space_id, cwd, from_tool, session_key, title, payload_md, created_at
                  FROM session_handoffs
                  WHERE status = 'pending'
-                 ORDER BY created_at DESC
+                 ORDER BY created_at DESC, rowid DESC
                  LIMIT 64",
             )
             .map_err(|e| format!("query pending handoffs failed: {e}"))?;
@@ -664,10 +664,17 @@ pub(crate) async fn handoff_emit_api(
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
     axum::Json(body): axum::Json<serde_json::Value>,
-) -> axum::Json<serde_json::Value> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let space = match session_write_space(&headers, &uri, &body) {
         Ok(s) => s,
-        Err(e) => return axum::Json(serde_json::json!({"ok": false, "error": e})),
+        Err(e) => {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
     };
     let cwd = body["cwd"].as_str().unwrap_or_default().to_string();
     let from_tool = body["from_tool"].as_str().unwrap_or("unknown").to_string();
@@ -675,32 +682,53 @@ pub(crate) async fn handoff_emit_api(
     let title = body["title"].as_str().unwrap_or_default().to_string();
     let explicit_payload = body["payload_md"].as_str().unwrap_or_default().to_string();
 
-    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
-        let mut payload = explicit_payload;
-        if payload.trim().is_empty() && !session_key.trim().is_empty() {
-            let kconn = rusqlite::Connection::open(crate::conn::kernel_db())
-                .map_err(|e| format!("open kernel.db failed: {e}"))?;
-            let inbox = crate::memhealth::corpus_inbox_dir();
-            let (st, detail) = crate::session_index::query_session_detail(
-                &kconn,
-                &inbox,
-                session_key.trim(),
-                Some(&[space.clone()]),
-            )?;
-            if st == 200 {
-                let exp = crate::session_index::build_session_export(&detail, "handoff", true, 12)?;
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+            let mut payload = explicit_payload;
+            if payload.trim().is_empty() && !session_key.trim().is_empty() {
+                let mut kconn = rusqlite::Connection::open(crate::conn::kernel_db())
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("open kernel.db failed: {e}")))?;
+                kconn
+                    .execute_batch("PRAGMA busy_timeout=5000;")
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("busy_timeout failed: {e}")))?;
+                let inbox = crate::memhealth::corpus_inbox_dir();
+                crate::session_index::sync_session_index_from_inbox(&mut kconn, &inbox, false)
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                let (st, detail) = crate::session_index::query_session_detail(
+                    &kconn,
+                    &inbox,
+                    session_key.trim(),
+                    Some(&[space.clone()]),
+                )
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if st != 200 {
+                    let status = axum::http::StatusCode::from_u16(st)
+                        .unwrap_or(axum::http::StatusCode::BAD_REQUEST);
+                    let msg = detail["error"]
+                        .as_str()
+                        .unwrap_or("session lookup failed")
+                        .to_string();
+                    return Err((status, msg));
+                }
+                let exp = crate::session_index::build_session_export(&detail, "handoff", true, 12)
+                    .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
                 payload = exp["content"].as_str().unwrap_or_default().to_string();
             }
-        }
-        let mut mconn = mem_db();
-        emit_handoff_on(&mut mconn, &space, &cwd, &from_tool, &session_key, &title, &payload)
-    })
+            let mut mconn = mem_db();
+            emit_handoff_on(&mut mconn, &space, &cwd, &from_tool, &session_key, &title, &payload)
+                .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))
+        },
+    )
     .await;
 
     match res {
-        Ok(Ok(v)) => axum::Json(v),
-        Ok(Err(e)) => axum::Json(serde_json::json!({"ok": false, "error": e})),
-        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": format!("handoff emit worker error: {e}")})),
+        Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(Err((st, e))) => (st, axum::Json(serde_json::json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": format!("handoff emit worker error: {e}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -709,7 +737,8 @@ pub(crate) async fn handoff_claim_api(
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
     axum::Json(body): axum::Json<serde_json::Value>,
-) -> axum::Json<serde_json::Value> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let allowed = write_scope_spaces(&headers, &uri, &body);
     let cwd = body["cwd"].as_str().unwrap_or_default().to_string();
     let to_tool = body["to_tool"].as_str().unwrap_or("unknown").to_string();
@@ -720,9 +749,17 @@ pub(crate) async fn handoff_claim_api(
     .await;
 
     match res {
-        Ok(Ok(v)) => axum::Json(v),
-        Ok(Err(e)) => axum::Json(serde_json::json!({"ok": false, "error": e})),
-        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": format!("handoff claim worker error: {e}")})),
+        Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": format!("handoff claim worker error: {e}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -736,6 +773,8 @@ mod t12_handoff_tests {
         assert!(cwd_boundary_matches("/Users/dev/repo/", "/Users/dev/repo/api"));
         assert!(cwd_boundary_matches("/Users/dev/repo/api", "/Users/dev/repo"));
         assert!(!cwd_boundary_matches("/Users/dev/repo", "/Users/dev/repo2"));
+        assert!(!cwd_boundary_matches("/", "/Users/dev/repo"));
+        assert!(cwd_boundary_matches("/", "/"));
         assert!(!cwd_boundary_matches("", "/Users/dev/repo"));
     }
 

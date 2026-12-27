@@ -17,6 +17,7 @@ const HOOK_CONTEXT_CAP: usize = 6000;
 
 /// UserPromptSubmit 召回触发词（旧版仅英文，团队中文场景扩充双语）
 /// 英文词按词界匹配——子串判定会把 asynchronous 误触 sync、prehistory 误触 history
+#[cfg_attr(not(test), allow(dead_code))]
 fn recall_triggered(prompt: &str) -> bool {
     recall_triggered_with_entities(prompt, &[])
 }
@@ -28,6 +29,12 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
     const ZH: &[&str] = &["记得", "记忆", "以前", "之前", "历史", "上次", "上回", "早先", "先前",
         "老规矩", "规则", "事故", "复盘", "评审", "回顾", "教训", "踩过", "惯例", "约定"];
     let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if ZH.iter().any(|k| trimmed.contains(k)) {
+        return true;
+    }
     if trimmed.chars().count() < 4 {
         return false;
     }
@@ -37,9 +44,7 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
         let after_ok = lp[i + len..].chars().next().map_or(true, |c| !c.is_ascii_alphanumeric());
         before_ok && after_ok
     };
-    if EN.iter().any(|k| lp.match_indices(k).any(|(i, _)| word_at(i, k.len())))
-        || ZH.iter().any(|k| trimmed.contains(k))
-    {
+    if EN.iter().any(|k| lp.match_indices(k).any(|(i, _)| word_at(i, k.len()))) {
         return true;
     }
     // Engineering & diagnostic signals: file paths/extensions, error prefixes, tickets, snake_case/CamelCase.
@@ -47,7 +52,23 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
         ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".java",
         ".sql", ".toml", ".yml", ".yaml", ".json", ".sh", ".md",
     ];
-    if FILE_EXTS.iter().any(|ext| lp.contains(ext)) {
+    let has_file_ext = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`'))
+        .any(|tok| {
+            let clean = tok.trim_end_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')).to_ascii_lowercase();
+            if clean.contains("://") || clean.starts_with("www.") || clean == "docs.rs" {
+                return false;
+            }
+            FILE_EXTS.iter().any(|ext| {
+                clean.ends_with(ext)
+                    && clean.len() > ext.len()
+                    && clean[..clean.len() - ext.len()]
+                        .chars()
+                        .next_back()
+                        .map_or(false, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+        });
+    if has_file_ext {
         return true;
     }
     const ERR_SIGNALS: &[&str] = &[
@@ -445,7 +466,13 @@ pub(crate) fn hook_cmd(a: &Args) {
         }
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or_default();
-            if !recall_triggered(prompt) { None } else {
+            let env_entities: Vec<String> = std::env::var("ST_HOOK_ENTITIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !recall_triggered_with_entities(prompt, &env_entities) { None } else {
                 // kind=all 记忆+语料都召回，命中带 related 联想
                 //（search_work_memory 即 POST /api/search，同端点同形状——远端经 /mcp 同义）
                 // 本机路径盖 x-st-caller 调用方标签（请求体不变，post_with_headers
@@ -529,6 +556,12 @@ mod r13_21_setup_tests {
         assert!(recall_triggered("FlatIndex panics on reload"));
         assert!(recall_triggered("Inspect kg_relations table"));
         assert!(recall_triggered_with_entities("如何排查动态加价超时", &["动态加价".to_string()]));
+        assert!(recall_triggered("复盘"));
+        assert!(recall_triggered("记得吗"));
+        assert!(recall_triggered("老规矩"));
+        assert!(!recall_triggered("Check https://www.google.com and docs.google.com"));
+        assert!(!recall_triggered("visit https://docs.rs"));
+        assert!(recall_triggered("visit https://docs.rs and fix apps/cli/src/hook.rs"));
         assert!(!recall_triggered("ok"));
     }
 
