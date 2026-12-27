@@ -1827,10 +1827,39 @@ fn kg_system_prompt(extra: &str) -> String {
     prompt
 }
 
+/// Build KG extraction system prompt constrained by `ontology.json` entity_types & relation keys.
+pub(crate) fn kg_system_prompt_with_ontology(extra: &str, onto: &serde_json::Value) -> String {
+    let mut prompt = kg_system_prompt(extra);
+    let etypes: Vec<&str> = onto["entity_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if !etypes.is_empty() {
+        prompt.push_str(&format!(" 优先使用本体实体类型：[{}]。", etypes.join("/")));
+    }
+    let rels: Vec<&str> = onto["relations"]
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if !rels.is_empty() {
+        prompt.push_str(&format!(" 优先使用本体关系词：[{}]。", rels.join("/")));
+    }
+    prompt
+}
+
 #[test]
 fn graph_prompt_extensions_are_optional() {
     assert_eq!(kg_system_prompt(" ,invalid,type!"), KG_EXTRACT_SYS);
     assert!(kg_system_prompt(" NOTE,DATA_SET ").ends_with(" 可选实体类型：NOTE。 可选实体类型：DATA_SET。"));
+    let onto = serde_json::json!({
+        "entity_types": ["SERVICE", "RULE"],
+        "relations": {"DEPENDS_ON": {}, "GUARDS": {}}
+    });
+    let p = kg_system_prompt_with_ontology("", &onto);
+    assert!(p.contains("SERVICE/RULE"));
+    assert!(p.contains("DEPENDS_ON"));
 }
 
 pub(crate) fn kg_extract_user(seg: &str) -> String {
@@ -1863,7 +1892,8 @@ pub(crate) fn kg_chat_extract(seg: &str) -> Result<serde_json::Value, LlmSendErr
 fn kg_chat_extract_with<F, G>(seg: &str, first: F, rescue: G) -> Result<serde_json::Value, LlmSendError>
 where F: Fn(&str, &str, i64) -> Result<String, LlmSendError>,
       G: Fn(&str, &str, i64) -> Option<serde_json::Value> {
-    let sys = kg_system_prompt(&std::env::var("ST_KG_EXTRA_TYPES").unwrap_or_default());
+    let onto = crate::kg::load_ontology();
+    let sys = kg_system_prompt_with_ontology(&std::env::var("ST_KG_EXTRA_TYPES").unwrap_or_default(), &onto);
     let instruction = format!("{sys}\n只输出 JSON，不要输出任何其他文字、注释或代码块标记。");
     let out = first(&instruction, &kg_extract_user(seg), KG_EXTRACT_MAX_TOKENS)?;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) {

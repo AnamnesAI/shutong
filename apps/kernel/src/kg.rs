@@ -996,6 +996,28 @@ pub(crate) fn load_ontology() -> serde_json::Value {
 /// a/b/type 非空（error）。allow 实体类型约束因实体未分型暂不强制（info 如实
 /// 提示）；不校验方向语义（词表 direction 仅元数据，a/b 顺序无约束）——L16：
 /// 原注「方向语义」为谎注，核对实现后删除。
+/// Normalize relation type against `ontology.json` keys and aliases; falls back to trimmed input.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn canonicalize_relation_type(onto: &serde_json::Value, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let norm = trimmed.to_lowercase();
+    if let Some(rels) = onto["relations"].as_object() {
+        if let Some((canonical, _)) = rels.iter().find(|(k, v)| {
+            k.to_lowercase() == norm
+                || v["aliases"]
+                    .as_array()
+                    .map(|al| al.iter().any(|x| x.as_str() == Some(norm.as_str())))
+                    .unwrap_or(false)
+        }) {
+            return canonical.clone();
+        }
+    }
+    trimmed.to_string()
+}
+
 pub(crate) fn validate_relation(onto: &serde_json::Value, ty: &str, a: &str, b: &str)
     -> Vec<serde_json::Value> {
     let mut issues = vec![];
@@ -1145,19 +1167,34 @@ pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<s
         [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
     if has_desc == 0 { conn.execute_batch(
         "ALTER TABLE kg_relations ADD COLUMN desc TEXT NOT NULL DEFAULT '';").ok(); }
+    for (col, ddl) in [
+        ("valid_from", "ALTER TABLE kg_relations ADD COLUMN valid_from TEXT NOT NULL DEFAULT '';"),
+        ("invalidated_by", "ALTER TABLE kg_relations ADD COLUMN invalidated_by TEXT NOT NULL DEFAULT '';"),
+    ] {
+        let has_col: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='{col}'"),
+            [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
+        if has_col == 0 { conn.execute_batch(ddl).ok(); }
+    }
     let mut out = vec![];
     if let Ok(mut st) = conn.prepare(
-        "SELECT a,b,type,COALESCE(source,''),COALESCE(invalid_at,''),COALESCE(desc,'')
+        "SELECT a,b,type,COALESCE(source,''),COALESCE(invalid_at,''),COALESCE(desc,''),\
+         COALESCE(valid_from,''),COALESCE(invalidated_by,'')
          FROM kg_relations WHERE a=? OR b=? ORDER BY invalid_at!='', weight DESC LIMIT 120") {
         out = st.query_map([&entity, &entity], |r| Ok(serde_json::json!({
             "a": r.get::<_,String>(0)?, "b": r.get::<_,String>(1)?,
             "type": r.get::<_,String>(2)?, "source": r.get::<_,String>(3)?,
             "invalid_at": r.get::<_,String>(4)?, "desc": r.get::<_,String>(5)?,
+            "valid_from": r.get::<_,String>(6)?, "invalidated_by": r.get::<_,String>(7)?,
         }))).map(|it| it.filter_map(row_ok).collect()).unwrap_or_default();
     }
-    // 二批：as_of 过滤——只保留该时点仍有效的边（invalid_at 空=一直在）
+    // 二批：as_of 过滤——只保留该时点仍有效的边（valid_from<=as_of 且 invalid_at 空或 >as_of）
     if let Some(at) = q.get("as_of").map(|v| v.trim()).filter(|v| !v.is_empty()).and_then(asof_instant) {
-        out.retain(|e| still_valid_at(e.get("invalid_at").and_then(|v| v.as_str()).unwrap_or(""), at));
+        out.retain(|e| {
+            let vf = e.get("valid_from").and_then(|v| v.as_str()).unwrap_or("");
+            let ia = e.get("invalid_at").and_then(|v| v.as_str()).unwrap_or("");
+            (vf.is_empty() || crate::memhealth::already_born_at(vf, at)) && still_valid_at(ia, at)
+        });
     }
     Json(serde_json::Value::Array(out))
 }
@@ -2008,6 +2045,14 @@ mod i2_kg_global_guard_tests {
             axum::http::Uri::default()).await).await;
         assert_eq!(st2, axum::http::StatusCode::OK, "root 照常可读: {v2}");
         assert!(v2["ontology"]["relations"].as_object().is_some(), "词表本体保留: {v2}");
+    }
+
+    #[test]
+    fn t32_canonicalize_relation_type_maps_aliases() {
+        let onto = load_ontology();
+        assert_eq!(canonicalize_relation_type(&onto, "depends on"), "DEPENDS_ON");
+        assert_eq!(canonicalize_relation_type(&onto, "caused_by"), "CAUSES");
+        assert_eq!(canonicalize_relation_type(&onto, "custom_rel"), "custom_rel");
     }
 
     /// graph_bridges：身份 403（红=修复前 200 图谱桥实体）；root 对照 200 空桥数组

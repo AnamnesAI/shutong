@@ -169,3 +169,31 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
                     "crystals": crystals_n}}))
 }
 
+/// Build a strictly recomputable, read-only topic mental model Markdown projection.
+/// Never mutates underlying `memories` rows (enforces anti-degradation red line).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_topic_mental_model_markdown(topic: &str, source_ids: &[String], body: &str) -> String {
+    let ids = source_ids.join(", ");
+    format!(
+        "---\ntopic: \"{topic}\"\nderived: true\nrecomputable: true\nsource_ids: [{ids}]\n---\n\n{body}"
+    )
+}
+
+#[cfg(test)]
+mod t33_wiki_mental_model_tests {
+    use super::*;
+
+    #[test]
+    fn topic_mental_model_marks_derived_and_recomputable() {
+        let md = build_topic_mental_model_markdown(
+            "Release Pipeline",
+            &["mem_1".to_string(), "mem_2".to_string()],
+            "## Overview\nHybrid release flow.",
+        );
+        assert!(md.contains("derived: true"));
+        assert!(md.contains("recomputable: true"));
+        assert!(md.contains("source_ids: [mem_1, mem_2]"));
+        assert!(md.contains("Hybrid release flow."));
+    }
+}
+
