@@ -7,15 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional tag label for a dry-run build (does not create a GitHub Release)'
+        description: 'Release tag vX.Y.Z (required for linux-only-draft and finalize-draft; optional label for dry-run)'
         required: false
         type: string
+      mode:
+        description: 'Workflow execution mode'
+        required: false
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - linux-only-draft
+          - finalize-draft
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ inputs.mode || 'tag' }}-${{ inputs.tag || 'auto' }}
   cancel-in-progress: false
 
 jobs:
@@ -26,14 +35,18 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       is_tag_push: ${{ steps.meta.outputs.is_tag_push }}
+      mode: ${{ steps.meta.outputs.mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'dry-run' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Resolve and validate version metadata
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MODE: ${{ inputs.mode }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -47,7 +60,11 @@ jobs:
 
           ref_type = os.environ["REF_TYPE"]
           is_tag_push = ref_type == "tag"
+          mode = "tag-push" if is_tag_push else (os.environ.get("INPUT_MODE") or "dry-run").strip()
           raw_tag = os.environ["REF_NAME"] if is_tag_push else (os.environ.get("INPUT_TAG") or "").strip()
+
+          if mode in ("linux-only-draft", "finalize-draft") and not raw_tag:
+              sys.exit(f"Input 'tag' is required when mode={mode}")
 
           cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           cargo_ver = cargo["workspace"]["package"]["version"]
@@ -67,7 +84,7 @@ jobs:
           if not semver_re.fullmatch(version):
               sys.exit(f"Invalid SemVer version in tag: {version}")
 
-          if is_tag_push:
+          if mode in ("tag-push", "linux-only-draft", "finalize-draft"):
               if cargo_ver != version:
                   sys.exit(f"Cargo.toml workspace version ({cargo_ver}) != tag version ({version})")
               if tauri_ver != version:
@@ -79,7 +96,8 @@ jobs:
               out.write(f"version={version}\n")
               out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
               out.write(f"is_tag_push={'true' if is_tag_push else 'false'}\n")
-          print(f"tag={raw_tag} version={version} prerelease={is_prerelease} tag_push={is_tag_push}")
+              out.write(f"mode={mode}\n")
+          print(f"mode={mode} tag={raw_tag} version={version} prerelease={is_prerelease} tag_push={is_tag_push}")
           PY
 
       - name: Run OSS audit unit tests
@@ -87,6 +105,9 @@ jobs:
 
       - name: Run OSS compliance audit
         run: bash scripts/oss_audit.sh
+
+      - name: Run release manifest unit tests
+        run: python3 -I -B scripts/release_manifest_test.py
 
       - name: Run API inventory generator unit tests
         run: python3 -B scripts/gen_api_inventory_test.py
@@ -96,6 +117,8 @@ jobs:
 
   build-macos-arm64:
     needs: gate
+    if: needs.gate.outputs.mode == 'tag-push' || needs.gate.outputs.mode == 'dry-run'
+    timeout-minutes: 45
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -140,6 +163,10 @@ jobs:
           npm test
 
       - name: Build release binaries and prepare sidecars
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ runner.temp }}=/buildtmp --remap-path-prefix=${{ github.workspace }}=/buildsrc
+          CFLAGS: -ffile-prefix-map=${{ runner.temp }}=/buildtmp -ffile-prefix-map=${{ github.workspace }}=/buildsrc
+          CXXFLAGS: -ffile-prefix-map=${{ runner.temp }}=/buildtmp -ffile-prefix-map=${{ github.workspace }}=/buildsrc
         run: bash scripts/build_ui.sh
 
       - name: Verify kernel --version has no storage side effects
@@ -159,6 +186,9 @@ jobs:
       - name: Build Tauri macOS desktop bundle (DMG + app)
         working-directory: desktop/src-tauri
         env:
+          RUSTFLAGS: --remap-path-prefix=${{ runner.temp }}=/buildtmp --remap-path-prefix=${{ github.workspace }}=/buildsrc
+          CFLAGS: -ffile-prefix-map=${{ runner.temp }}=/buildtmp -ffile-prefix-map=${{ github.workspace }}=/buildsrc
+          CXXFLAGS: -ffile-prefix-map=${{ runner.temp }}=/buildtmp -ffile-prefix-map=${{ github.workspace }}=/buildsrc
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
@@ -167,6 +197,14 @@ jobs:
             EXTRA_CONFIG+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
           fi
           cargo tauri build --ci --bundles dmg,app --config tauri.macos.conf.json "${EXTRA_CONFIG[@]}" -- --locked
+
+      - name: Scan macOS binaries for secret patterns
+        run: |
+          APP_BIN="desktop/src-tauri/target/release/bundle/macos/Shutong.app/Contents/MacOS"
+          LEAK="$(strings -a "$APP_BIN/app" "$APP_BIN/st-kernel" "$APP_BIN/st-cli" "$APP_BIN/st-mcp" target/release/st-kernel target/release/st-cli target/release/st-mcp 2>/dev/null \
+            | grep -oE 'sk-[A-Za-z0-9-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{12,}' \
+            | grep -cE '[0-9]|ghp_|AKIA' || true)"
+          test "${LEAK:-0}" -eq 0
 
       - name: Package macOS release assets
         env:
@@ -182,6 +220,7 @@ jobs:
           if [[ -n "$APP_TAR_SRC" && -n "$APP_SIG_SRC" ]]; then
             cp "$APP_TAR_SRC" "release-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
             cp "$APP_SIG_SRC" "release-assets/Shutong_${VERSION}_aarch64.app.tar.gz.sig"
+            python3 -B scripts/release_manifest.py inspect-app-tar --archive "release-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
           fi
 
           STAGE_FULL="$(mktemp -d)"
@@ -208,10 +247,14 @@ jobs:
 
   build-linux-x64:
     needs: gate
+    if: needs.gate.outputs.mode == 'tag-push' || needs.gate.outputs.mode == 'dry-run' || needs.gate.outputs.mode == 'linux-only-draft'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.mode == 'linux-only-draft' && format('refs/tags/{0}', needs.gate.outputs.tag) || github.ref }}
 
       - name: Install Linux build dependencies
         run: |
@@ -240,11 +283,22 @@ jobs:
           npm test
 
       - name: Build Linux release binaries
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ runner.temp }}=/buildtmp --remap-path-prefix=${{ github.workspace }}=/buildsrc
+          CFLAGS: -ffile-prefix-map=${{ runner.temp }}=/buildtmp -ffile-prefix-map=${{ github.workspace }}=/buildsrc
+          CXXFLAGS: -ffile-prefix-map=${{ runner.temp }}=/buildtmp -ffile-prefix-map=${{ github.workspace }}=/buildsrc
         run: |
           cargo build --locked --release \
             -p shutong-kernel --bin st-kernel \
             -p shutong-cli --bin st-cli \
             -p shutong-mcp --bin st-mcp
+
+      - name: Scan Linux binaries for secret patterns
+        run: |
+          LEAK="$(strings -a target/release/st-kernel target/release/st-cli target/release/st-mcp 2>/dev/null \
+            | grep -oE 'sk-[A-Za-z0-9-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{12,}' \
+            | grep -cE '[0-9]|ghp_|AKIA' || true)"
+          test "${LEAK:-0}" -eq 0
 
       - name: Verify kernel --version has no storage side effects
         run: |
@@ -290,59 +344,51 @@ jobs:
 
   publish:
     needs: [gate, build-macos-arm64, build-linux-x64]
-    if: needs.gate.outputs.is_tag_push == 'true'
+    if: needs.gate.outputs.mode == 'tag-push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download all release assets
         uses: actions/download-artifact@v4
         with:
           path: dist-assets
           merge-multiple: true
 
-      - name: Generate Tauri updater latest.json
+      - name: Verify updater signature and generate latest.json
         env:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.gate.outputs.tag }}
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          python3 - <<'PY'
-          import datetime, json, os
-          from pathlib import Path
+          TAR_PATH="dist-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
+          SIG_PATH="${TAR_PATH}.sig"
+          if [[ -f "$TAR_PATH" && -f "$SIG_PATH" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+            python3 -B scripts/release_manifest.py decode-minisign \
+              --tauri-conf desktop/src-tauri/tauri.conf.json \
+              --sig-file "$SIG_PATH" \
+              --pub-out /tmp/shutong.pub \
+              --sig-out /tmp/shutong.minisig
+            minisign -Vm "$TAR_PATH" -p /tmp/shutong.pub -x /tmp/shutong.minisig
+            python3 -B scripts/release_manifest.py generate-latest-json \
+              --repo "$GH_REPO" \
+              --tag "$TAG" \
+              --version "$VERSION" \
+              --dist-dir dist-assets \
+              --tauri-conf desktop/src-tauri/tauri.conf.json
+          else
+            echo "Updater archive/signature not present; skipping latest.json"
+          fi
 
-          repo = os.environ["GH_REPO"]
-          tag = os.environ["TAG"]
-          ver = os.environ["VERSION"]
-          dist = Path("dist-assets")
-          tar_name = f"Shutong_{ver}_aarch64.app.tar.gz"
-          sig_path = dist / f"{tar_name}.sig"
-          if not (dist / tar_name).is_file() or not sig_path.is_file():
-              print("Updater archive/signature not present; skipping latest.json")
-              raise SystemExit(0)
-
-          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          manifest = {
-              "version": ver,
-              "notes": f"Shutong {tag}",
-              "pub_date": pub_date,
-              "platforms": {
-                  "darwin-aarch64": {
-                      "signature": sig_path.read_text(encoding="utf-8").strip(),
-                      "url": f"https://github.com/{repo}/releases/download/{tag}/{tar_name}",
-                  }
-              },
-          }
-          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          print("Generated dist-assets/latest.json")
-          PY
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: dist-assets
+      - name: Generate and verify SHA256SUMS.txt
         run: |
-          LC_ALL=C sha256sum * | sort -k2 > ../SHA256SUMS.txt
-          mv ../SHA256SUMS.txt SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          python3 -B scripts/release_manifest.py generate-checksums --dist-dir dist-assets
+          cat dist-assets/SHA256SUMS.txt
 
       - name: Create Draft GitHub Release
         env:
@@ -351,31 +397,194 @@ jobs:
           TAG: ${{ needs.gate.outputs.tag }}
           VERSION: ${{ needs.gate.outputs.version }}
           IS_PRERELEASE: ${{ needs.gate.outputs.is_prerelease }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          python3 -B scripts/release_manifest.py render-notes \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --provenance ci \
+            --run-url "$RUN_URL" \
+            --out /tmp/release-notes.md
           FLAGS=(--repo "$GH_REPO" --verify-tag --draft --generate-notes --title "Shutong ${TAG}")
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             FLAGS+=(--prerelease)
           fi
-          cat > /tmp/release-notes.md <<EOF
-          ## Install / Verification
-
-          - **Verify checksums**:
-            \`\`\`bash
-            sha256sum -c SHA256SUMS.txt   # Linux
-            shasum -a 256 -c SHA256SUMS.txt   # macOS
-            \`\`\`
-          - **macOS (Apple Silicon, ad-hoc signed)**:
-            If Gatekeeper blocks the first launch of the unsigned open-source DMG build, remove the quarantine attribute after verifying \`SHA256SUMS.txt\`:
-            \`\`\`bash
-            xattr -dr com.apple.quarantine /Applications/Shutong.app
-            \`\`\`
-          - **Artifacts (${VERSION})**:
-            - \`Shutong_${VERSION}_aarch64.dmg\` — macOS Apple Silicon Desktop App
-            - \`Shutong_${VERSION}_aarch64.app.tar.gz\` / \`.sig\` / \`latest.json\` — Tauri signed updater artifacts (when signing secret is configured)
-            - \`shutong-macos-arm64-v${VERSION}.tar.gz\` — macOS Apple Silicon full suite (\`st-kernel\`, \`st-cli\`, \`st-mcp\`)
-            - \`shutong-cli-macos-arm64-v${VERSION}.tar.gz\` — macOS Apple Silicon lightweight client (\`st-cli\`, \`st-mcp\`, \`setup.sh\`)
-            - \`shutong-linux-x86_64-v${VERSION}.tar.gz\` — Linux x86_64 full suite (\`st-kernel\`, \`st-cli\`, \`st-mcp\`)
-            - \`shutong-cli-linux-x86_64-v${VERSION}.tar.gz\` — Linux x86_64 lightweight client (\`st-cli\`, \`st-mcp\`, \`setup.sh\`)
-            - \`SHA256SUMS.txt\` — SHA-256 checksums for all assets
-          EOF
           gh release create "$TAG" dist-assets/* "${FLAGS[@]}" --notes-file /tmp/release-notes.md
+
+  publish-linux-draft:
+    needs: [gate, build-macos-arm64, build-linux-x64]
+    if: always() && needs.gate.result == 'success' && needs.build-linux-x64.result == 'success' && (needs.gate.outputs.mode == 'linux-only-draft' || (needs.gate.outputs.mode == 'tag-push' && needs.build-macos-arm64.result != 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.gate.outputs.tag }}
+
+      - name: Download Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: assets-linux-x64
+          path: dist-assets
+
+      - name: Create or update Linux Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.gate.outputs.is_prerelease }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -B scripts/release_manifest.py render-notes \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --provenance linux-only-draft \
+            --run-url "$RUN_URL" \
+            --out /tmp/release-notes.md
+          if EXISTING_DRAFT="$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [[ "$EXISTING_DRAFT" != "true" ]]; then
+              echo "Refusing to modify already-published release $TAG" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" dist-assets/* --repo "$GH_REPO" --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --notes-file /tmp/release-notes.md
+          else
+            FLAGS=(--repo "$GH_REPO" --verify-tag --draft --generate-notes --title "Shutong ${TAG}")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist-assets/* "${FLAGS[@]}" --notes-file /tmp/release-notes.md
+          fi
+
+  finalize-draft:
+    needs: [gate]
+    if: needs.gate.outputs.mode == 'finalize-draft'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.gate.outputs.tag }}
+
+      - name: Download existing Draft Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          IS_DRAFT="$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')"
+          if [[ "$IS_DRAFT" != "true" ]]; then
+            echo "Refusing finalize-draft: release $TAG must exist and be a draft (isDraft=$IS_DRAFT)" >&2
+            exit 1
+          fi
+          mkdir -p dist-assets
+          gh release download "$TAG" --repo "$GH_REPO" --dir dist-assets
+          ls -lh dist-assets/
+
+      - name: Verify base archives and inspect .app.tar.gz
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          for f in \
+            "Shutong_${VERSION}_aarch64.dmg" \
+            "Shutong_${VERSION}_aarch64.app.tar.gz" \
+            "shutong-macos-arm64-v${VERSION}.tar.gz" \
+            "shutong-cli-macos-arm64-v${VERSION}.tar.gz" \
+            "shutong-linux-x86_64-v${VERSION}.tar.gz" \
+            "shutong-cli-linux-x86_64-v${VERSION}.tar.gz"; do
+            test -f "dist-assets/$f"
+          done
+          python3 -B scripts/release_manifest.py inspect-app-tar \
+            --archive "dist-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
+
+      - name: Install Tauri CLI if .sig needs cloud signing
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          if [[ ! -f "dist-assets/Shutong_${VERSION}_aarch64.app.tar.gz.sig" ]]; then
+            echo "NEED_SIGN=true" >> "$GITHUB_ENV"
+          else
+            echo "NEED_SIGN=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install cargo-binstall (when signing)
+        if: env.NEED_SIGN == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Sign updater archive in cloud (when .sig absent)
+        if: env.NEED_SIGN == 'true'
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "${TAURI_SIGNING_PRIVATE_KEY:-}"
+          cargo binstall --no-confirm "tauri-cli@^2"
+          cargo tauri signer sign \
+            -k "$TAURI_SIGNING_PRIVATE_KEY" \
+            -p "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
+            --app-version "$VERSION" \
+            "dist-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
+
+      - name: Cryptographically verify signature, generate latest.json and SHA256SUMS.txt
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          TAR_PATH="dist-assets/Shutong_${VERSION}_aarch64.app.tar.gz"
+          SIG_PATH="${TAR_PATH}.sig"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          python3 -B scripts/release_manifest.py decode-minisign \
+            --tauri-conf desktop/src-tauri/tauri.conf.json \
+            --sig-file "$SIG_PATH" \
+            --pub-out /tmp/shutong.pub \
+            --sig-out /tmp/shutong.minisig
+          minisign -Vm "$TAR_PATH" -p /tmp/shutong.pub -x /tmp/shutong.minisig
+          python3 -B scripts/release_manifest.py generate-latest-json \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --dist-dir dist-assets \
+            --tauri-conf desktop/src-tauri/tauri.conf.json
+          python3 -B scripts/release_manifest.py generate-checksums \
+            --dist-dir dist-assets \
+            --require "Shutong_${VERSION}_aarch64.dmg" \
+            --require "Shutong_${VERSION}_aarch64.app.tar.gz" \
+            --require "Shutong_${VERSION}_aarch64.app.tar.gz.sig" \
+            --require "latest.json" \
+            --require "shutong-macos-arm64-v${VERSION}.tar.gz" \
+            --require "shutong-cli-macos-arm64-v${VERSION}.tar.gz" \
+            --require "shutong-linux-x86_64-v${VERSION}.tar.gz" \
+            --require "shutong-cli-linux-x86_64-v${VERSION}.tar.gz"
+          cat dist-assets/SHA256SUMS.txt
+
+      - name: Upload finalized updater assets & checksums to Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -B scripts/release_manifest.py render-notes \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --provenance hybrid \
+            --run-url "$RUN_URL" \
+            --out /tmp/release-notes.md
+          gh release upload "$TAG" \
+            "dist-assets/Shutong_${VERSION}_aarch64.app.tar.gz.sig" \
+            "dist-assets/latest.json" \
+            "dist-assets/SHA256SUMS.txt" \
+            --repo "$GH_REPO" \
+            --clobber
+          gh release edit "$TAG" --repo "$GH_REPO" --notes-file /tmp/release-notes.md
