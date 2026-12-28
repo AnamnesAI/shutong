@@ -334,6 +334,98 @@ pub(crate) fn build_l0_index(mconn: &Connection, spaces: &[String], limit: usize
     .unwrap_or_default()
 }
 
+/// Build space-scoped project entity hints from `kg_entities` (strictly read-only).
+/// Returns empty when `space_id` is absent or `spaces` is empty to prevent cross-space leaks.
+pub(crate) fn build_top_entities_from_conn(
+    kconn: &Connection,
+    spaces: &[String],
+    limit: usize,
+) -> Vec<String> {
+    if spaces.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let cols: std::collections::HashSet<String> = kconn
+        .prepare("PRAGMA table_info(kg_entities)")
+        .and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, String>(1))
+                .map(|it| it.filter_map(row_ok).collect())
+        })
+        .unwrap_or_default();
+    if !cols.contains("name") || !cols.contains("space_id") {
+        return vec![];
+    }
+    let ph = std::iter::repeat("?")
+        .take(spaces.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut sql = format!(
+        "SELECT name FROM kg_entities WHERE COALESCE(space_id,'default') IN ({ph})"
+    );
+    if cols.contains("archived") {
+        sql.push_str(" AND COALESCE(archived, 0) = 0");
+    }
+    if cols.contains("merged_into") {
+        sql.push_str(" AND COALESCE(merged_into, '') = ''");
+    }
+    if cols.contains("pagerank") {
+        sql.push_str(" ORDER BY COALESCE(pagerank, 0) DESC, rowid DESC");
+    } else {
+        sql.push_str(" ORDER BY rowid DESC");
+    }
+    sql.push_str(" LIMIT ?");
+
+    let fetch_limit = ((limit * 2).min(120)) as i64;
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = spaces
+        .iter()
+        .map(|s| Box::new(s.clone()) as Box<dyn rusqlite::ToSql>)
+        .collect();
+    params.push(Box::new(fetch_limit));
+    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+
+    let Ok(mut st) = kconn.prepare(&sql) else {
+        return vec![];
+    };
+    let names: Vec<String> = st
+        .query_map(refs.as_slice(), |r| r.get::<_, String>(0))
+        .map(|it| it.filter_map(row_ok).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in names {
+        let trimmed = raw.trim();
+        let char_len = trimmed.chars().count();
+        if char_len < 3 || trimmed.len() > 64 || trimmed.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Open `kernel.db` strictly read-only to extract top entity hints for authorized spaces.
+pub(crate) fn build_top_entities(spaces: &[String], limit: usize) -> Vec<String> {
+    if spaces.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let kdb = crate::conn::kernel_db();
+    if !std::path::Path::new(&kdb).exists() {
+        return vec![];
+    }
+    let Ok(kconn) = Connection::open_with_flags(
+        &kdb,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return vec![];
+    };
+    build_top_entities_from_conn(&kconn, spaces, limit)
+}
+
 pub(crate) fn context_bundle(spaces: &[String], agent_id: &str, scope: Option<&[String]>) -> serde_json::Value {
     let conn = mem_db(); guidance_ensure(&conn);
     let (owner, agent) = remote_identities(agent_id);
@@ -392,6 +484,12 @@ pub(crate) fn context_bundle(spaces: &[String], agent_id: &str, scope: Option<&[
     if !l0.is_empty() {
         if let Some(obj) = base.as_object_mut() {
             obj.insert("l0_index".into(), serde_json::Value::Array(l0));
+        }
+    }
+    let top_entities = build_top_entities(&effective_l0_spaces, 30);
+    if !top_entities.is_empty() {
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("top_entities".into(), serde_json::json!(top_entities));
         }
     }
     base
@@ -4415,5 +4513,28 @@ mod e2_memory_revision_tests {
         let entities = fs_find_with_prefix(&m, &k, "entity", "", "", "", "svc", "svc_auth", 10);
         assert_eq!(entities.len(), 1);
         assert_eq!(entities[0]["label"], "svc_auth");
+    }
+
+    #[test]
+    fn t53_build_top_entities_respects_space_isolation_and_filters() {
+        let k = Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE kg_entities(name TEXT PRIMARY KEY, space_id TEXT, archived INTEGER DEFAULT 0, merged_into TEXT DEFAULT '', pagerank REAL DEFAULT 0);
+             INSERT INTO kg_entities VALUES ('FlatIndex', 'work', 0, '', 0.9);
+             INSERT INTO kg_entities VALUES ('session_handoffs', 'work', 0, '', 0.7);
+             INSERT INTO kg_entities VALUES ('SecretEntity', 'personal', 0, '', 0.99);
+             INSERT INTO kg_entities VALUES ('ArchivedEnt', 'work', 1, '', 0.95);
+             INSERT INTO kg_entities VALUES ('MergedEnt', 'work', 0, 'FlatIndex', 0.92);
+             INSERT INTO kg_entities VALUES ('ab', 'work', 0, '', 0.8);
+             INSERT INTO kg_entities VALUES ('12345', 'work', 0, '', 0.8);"
+        ).unwrap();
+
+        let ents = build_top_entities_from_conn(&k, &["work".to_string()], 10);
+        assert_eq!(ents, vec!["FlatIndex", "session_handoffs"]);
+
+        // Table without space_id must fail closed (return empty)
+        let k_legacy = Connection::open_in_memory().unwrap();
+        k_legacy.execute_batch("CREATE TABLE kg_entities(name TEXT PRIMARY KEY); INSERT INTO kg_entities VALUES ('FlatIndex');").unwrap();
+        assert!(build_top_entities_from_conn(&k_legacy, &["work".to_string()], 10).is_empty());
     }
 }

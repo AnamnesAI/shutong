@@ -2022,6 +2022,100 @@ pub(crate) fn offload_bulky_tool_output(text: &str, msg_index: usize) -> Option<
     Some(out.join("\n"))
 }
 
+/// Offload bulky tool/build/JSON logs inside session markdown (`## ` sections), fenced code blocks,
+/// or raw text blobs before sending them to background LLM extraction (`source_distill` / `kg_extract`).
+/// Leaves normal prose and on-disk verbatim corpus/session files untouched.
+pub(crate) fn offload_bulky_text_for_llm(text: &str, block_index: usize) -> String {
+    if text.starts_with("## ") || text.contains("\n## ") {
+        let mut starts: Vec<usize> = Vec::new();
+        if text.starts_with("## ") {
+            starts.push(0);
+        }
+        let mut search_from = 0usize;
+        while let Some(pos) = text[search_from..].find("\n## ") {
+            let abs = search_from + pos + 1; // points to "## "
+            starts.push(abs);
+            search_from = abs + 3;
+        }
+        if !starts.is_empty() {
+            let mut out = String::with_capacity(text.len());
+            if starts[0] > 0 {
+                out.push_str(&text[..starts[0]]);
+            }
+            let mut any_offloaded = false;
+            for (idx, &start) in starts.iter().enumerate() {
+                let end = starts.get(idx + 1).copied().unwrap_or(text.len());
+                let section = &text[start..end];
+                if let Some(nl) = section.find('\n') {
+                    let heading = &section[..nl];
+                    let body = &section[nl + 1..];
+                    if let Some(compact) = offload_bulky_tool_output(body, idx + 1) {
+                        any_offloaded = true;
+                        out.push_str(heading);
+                        out.push('\n');
+                        out.push_str(&compact);
+                        if end < text.len() {
+                            out.push('\n');
+                        }
+                        continue;
+                    }
+                }
+                out.push_str(section);
+            }
+            if any_offloaded {
+                return out;
+            }
+            return text.to_string();
+        }
+    }
+
+    if text.contains("```") {
+        let mut out: Vec<String> = Vec::new();
+        let mut in_fence = false;
+        let mut open_line = String::new();
+        let mut fence_lines: Vec<String> = Vec::new();
+        let mut fence_idx = 0usize;
+        let mut any_offloaded = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") {
+                if !in_fence {
+                    in_fence = true;
+                    open_line = line.to_string();
+                    fence_lines.clear();
+                } else {
+                    in_fence = false;
+                    fence_idx += 1;
+                    let inner = fence_lines.join("\n");
+                    out.push(open_line.clone());
+                    if let Some(compact) = offload_bulky_tool_output(&inner, fence_idx) {
+                        any_offloaded = true;
+                        out.push(compact);
+                    } else {
+                        out.extend(fence_lines.drain(..));
+                    }
+                    out.push(line.to_string());
+                    fence_lines.clear();
+                }
+            } else if in_fence {
+                fence_lines.push(line.to_string());
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        if in_fence {
+            out.push(open_line);
+            out.extend(fence_lines);
+        }
+        if any_offloaded {
+            return out.join("\n");
+        }
+        return text.to_string();
+    }
+
+    offload_bulky_tool_output(text, block_index).unwrap_or_else(|| text.to_string())
+}
+
 /// Extract referenced file paths prioritizing the most recent turns.
 /// Scans `texts[split..]` in reverse chronological order first, then backfills
 /// from `texts[..split]` in reverse order if fewer than `limit` paths were found.
@@ -5218,6 +5312,43 @@ mod session_index_tests {
         let md = build_session_export(&detail, "md", false, 12).unwrap();
         let md_txt = md["content"].as_str().unwrap();
         assert!(md_txt.contains("info line 10"), "md export must stay verbatim");
+    }
+
+    #[test]
+    fn t51_offload_bulky_text_for_llm_handles_sections_fences_and_prose() {
+        let mut log_lines = vec!["Compiling shutong-kernel v0.6.238".to_string()];
+        for i in 1..=30 {
+            if i == 20 {
+                log_lines.push("error[E0308]: mismatched types in hook.rs".to_string());
+            } else {
+                log_lines.push(format!("   info line {i}: building crate_{i:02} with extra verbose padding to cross 1500 chars"));
+            }
+        }
+        log_lines.push("exit code: 101".to_string());
+        let bulky = log_lines.join("\n");
+
+        // 1) Multi-turn session markdown: bulky section offloaded, prose section verbatim
+        let session_md = format!(
+            "# Session\n\n## 👤 User\nPlease check the build.\n\n## 🤖 Assistant\n{bulky}\n\n## 👤 User\nKeep normal prose untouched.\n"
+        );
+        let compacted_md = offload_bulky_text_for_llm(&session_md, 1);
+        assert!(compacted_md.contains("[Tool output offloaded:"), "{compacted_md}");
+        assert!(compacted_md.contains("turn #2]"), "{compacted_md}");
+        assert!(compacted_md.contains("error[E0308]"), "{compacted_md}");
+        assert!(compacted_md.contains("Keep normal prose untouched."), "{compacted_md}");
+        assert!(!compacted_md.contains("info line 10"), "{compacted_md}");
+
+        // 2) Fenced code block: offloaded inside fence while surrounding text remains
+        let fenced = format!("Summary before\n```text\n{bulky}\n```\nSummary after");
+        let compacted_fenced = offload_bulky_text_for_llm(&fenced, 1);
+        assert!(compacted_fenced.contains("Summary before"));
+        assert!(compacted_fenced.contains("Summary after"));
+        assert!(compacted_fenced.contains("[Tool output offloaded:"));
+        assert!(compacted_fenced.contains("error[E0308]"));
+
+        // 3) Normal prose: byte-identical
+        let prose = "This is a normal architectural note without bulky logs.\nSecond line.";
+        assert_eq!(offload_bulky_text_for_llm(prose, 1), prose);
     }
 
     #[test]

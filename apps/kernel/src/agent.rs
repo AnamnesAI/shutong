@@ -1256,7 +1256,11 @@ where F: Fn(&str, &str) -> Result<Option<serde_json::Value>, crate::llm::LlmSend
         let idx = if n <= 2 { break } else { 2 + i * (n - 2) / 8 };
         if idx < n && picked.len() < 10 { picked.push(texts[idx].clone()); }
     }
-    let body: String = picked.iter().map(|t| t.chars().take(700).collect::<String>())
+    let body: String = picked.iter().enumerate()
+        .map(|(i, t)| {
+            let compacted = crate::session_index::offload_bulky_text_for_llm(t, i + 1);
+            compacted.chars().take(700).collect::<String>()
+        })
         .collect::<Vec<_>>().join("\n──\n");
     let mc = match mem_db_raw() { Ok(c) => c,
         Err(e) => return serde_json::json!({"error": format!("memory.db 不可达: {e}")}) };
@@ -4620,6 +4624,38 @@ mod t13_agent_tests {
         assert_eq!(distill_candidates_array(wrapped)[0]["title"], serde_json::json!("a"));
         let other = serde_json::json!({"error": "boom"});
         assert_eq!(distill_candidates_array(other.clone()), other, "非候选形状原样返回");
+    }
+
+    #[test]
+    fn t51_distill_offloads_bulky_tool_log_in_prompt_and_keeps_chunk_verbatim() {
+        let (_g, conn, _dir) = fixture("t51distill");
+        let mut lines = vec!["Compiling shutong-kernel v0.6.238".to_string()];
+        for i in 1..=35 {
+            if i == 25 {
+                lines.push("error[E0308]: mismatched types in agent.rs".to_string());
+            } else {
+                lines.push(format!("   info line {i}: building crate_{i:02} with extra verbose padding to exceed 1500 chars"));
+            }
+        }
+        lines.push("exit code: 101".to_string());
+        let bulky = lines.join("\n");
+        assert!(bulky.chars().count() > 1500);
+        conn.execute(
+            "INSERT INTO chunks(file,section,type,date,text) VALUES('t51_log.md','s','session','2026-12-28',?)",
+            [&bulky],
+        ).unwrap();
+
+        let captured = std::sync::Mutex::new(String::new());
+        let _ = distill_run_file_with("t51_log.md", |_, user| {
+            *captured.lock().unwrap() = user.to_string();
+            Some(serde_json::json!([]))
+        });
+        let prompt = captured.into_inner().unwrap();
+        assert!(prompt.contains("[Tool output offloaded:"), "prompt should offload bulky log: {prompt}");
+        assert!(prompt.contains("error[E0308]"), "late diagnostic line should surface in 700-char slice: {prompt}");
+
+        let stored: String = conn.query_row("SELECT text FROM chunks WHERE file='t51_log.md'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, bulky, "verbatim chunk in kernel.db must remain untouched");
     }
 
     /// 调度路径预算门真闸——旧调用 automatic_budget_block（查

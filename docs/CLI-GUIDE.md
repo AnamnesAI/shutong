@@ -679,7 +679,7 @@ st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多�
 
 | st-cli 命令 | MCP 工具 | 内核端点 | 备注 |
 |---|---|---|---|
-| remember | remember | POST /api/remember | MCP 面多 space 参数（身份作用域内注入）；可选 valid_until 有效期至 YYYY-MM-DD，到期夜间链挂 expired 复核票 |
+| remember | remember | POST /api/remember | MCP 面多 space 参数（身份作用域内注入）；可选 valid_until 有效期至 YYYY-MM-DD（到期夜间链挂 expired 复核票）与 source_kind 来源信任层 |
 | recall | recall_with_evidence | GET /api/recall_evidence | 注意：MCP 的 recall_memory 是记忆列表（GET /api/memories），不是证据召回 |
 | improve | improve_memory | POST /api/improve | 同一打分语义 |
 | forget | forget_stale_memories | POST /api/forget | 仅覆盖干跑/执行；--archived/--restore 为 CLI 独有 |

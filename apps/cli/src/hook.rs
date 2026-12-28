@@ -99,7 +99,119 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
             return true;
         }
     }
-    entities.iter().any(|e| !e.trim().is_empty() && lp.contains(&e.trim().to_lowercase()))
+    entities.iter().any(|e| {
+        let et = e.trim();
+        if et.chars().count() < 2 {
+            return false;
+        }
+        let le = et.to_lowercase();
+        if le.is_ascii() {
+            lp.match_indices(&le).any(|(i, _)| word_at(i, le.len()))
+        } else {
+            lp.contains(&le)
+        }
+    })
+}
+
+const HOOK_ENTITY_CACHE_TTL_SECS: u64 = 24 * 3600;
+
+fn extract_bundle_entity_hints(bundle: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_hint = |raw: &str| {
+        let t = raw.trim();
+        if t.chars().count() < 3 || t.len() > 64 {
+            return;
+        }
+        if seen.insert(t.to_lowercase()) && out.len() < 40 {
+            out.push(t.to_string());
+        }
+    };
+    if let Some(arr) = bundle["top_entities"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_hint(s);
+            }
+        }
+    }
+    if let Some(l0) = bundle["l0_index"].as_array() {
+        for card in l0 {
+            if let Some(anchors) = card["anchors"].as_array() {
+                for a in anchors {
+                    if let Some(s) = a.as_str() {
+                        push_hint(s);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn hook_entity_cache_path(cwd: Option<&str>) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = cwd.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("global");
+    let digest = Sha256::digest(key.as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    shutong_home::resolve_data_paths_current()
+        .data_root
+        .join("cache")
+        .join(format!("hook-entities-{hex}.json"))
+}
+
+fn save_hook_entity_cache(path: &std::path::Path, entities: &[String]) {
+    if entities.is_empty() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = json!({
+        "updated_at": now,
+        "entities": entities,
+    });
+    let _ = std::fs::write(path, payload.to_string());
+}
+
+fn load_hook_entity_cache(path: &std::path::Path, max_age_secs: u64) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return vec![];
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return vec![];
+    };
+    let updated_at = v["updated_at"].as_u64().unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if now.saturating_sub(updated_at) > max_age_secs {
+        return vec![];
+    }
+    v["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+        .collect()
+}
+
+fn merge_hook_entities(cached: Vec<String>, env_raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in cached.into_iter().chain(env_raw.split(',').map(|s| s.trim().to_string())) {
+        if item.is_empty() {
+            continue;
+        }
+        if seen.insert(item.to_lowercase()) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn format_handoff_banner(handoff: &Value) -> String {
@@ -491,6 +603,12 @@ pub(crate) fn hook_cmd(a: &Args) {
             let tool = a.opt("tool").unwrap_or("zcode");
             let b = if remote { mcp_call("context_bundle", hook_bundle_args_remote(cwd.as_deref())) }
                 else { get("/api/v2/context/bundle", &hook_bundle_params_local(cwd.as_deref())) };
+            if std::env::var("ST_HOOK_ENTITY_CACHE").ok().as_deref() != Some("0") {
+                let hints = extract_bundle_entity_hints(&b);
+                if !hints.is_empty() {
+                    save_hook_entity_cache(&hook_entity_cache_path(cwd.as_deref()), &hints);
+                }
+            }
             // 渲染（简报 → 基础组 → 路由组）+ 总闸：路由段在场时 6000+路由段预算
             // （预算 0=不设闸）；无路由段闸值仍是 6000（ 锚）
             let (mut ctx, route) =
@@ -511,13 +629,22 @@ pub(crate) fn hook_cmd(a: &Args) {
         }
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or_default();
-            let env_entities: Vec<String> = std::env::var("ST_HOOK_ENTITIES")
-                .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !recall_triggered_with_entities(prompt, &env_entities) { None } else {
+            let cwd = hook_stdin_cwd(&v);
+            let cached_entities = if std::env::var("ST_HOOK_ENTITY_CACHE").ok().as_deref() != Some("0") {
+                let p = hook_entity_cache_path(cwd.as_deref());
+                let mut loaded = load_hook_entity_cache(&p, HOOK_ENTITY_CACHE_TTL_SECS);
+                if loaded.is_empty() && cwd.is_some() {
+                    loaded = load_hook_entity_cache(&hook_entity_cache_path(None), HOOK_ENTITY_CACHE_TTL_SECS);
+                }
+                loaded
+            } else {
+                vec![]
+            };
+            let entities = merge_hook_entities(
+                cached_entities,
+                &std::env::var("ST_HOOK_ENTITIES").unwrap_or_default(),
+            );
+            if !recall_triggered_with_entities(prompt, &entities) { None } else {
                 // kind=all 记忆+语料都召回，命中带 related 联想
                 //（search_work_memory 即 POST /api/search，同端点同形状——远端经 /mcp 同义）
                 // 本机路径盖 x-st-caller 调用方标签（请求体不变，post_with_headers
@@ -1120,5 +1247,36 @@ mod route_hook_tests {
             vec![("cwd", "/ws/proj".to_string())], "本机 GET 携 cwd");
         assert_eq!(hook_bundle_args_remote(Some("/ws/proj")),
             json!({"cwd": "/ws/proj"}), "远端 mcp_call 携 cwd");
+    }
+
+    #[test]
+    fn t53_entity_cache_roundtrip_and_word_boundary_matching() {
+        let bundle = json!({
+            "top_entities": ["redis", "动态加价", "ab", "FlatIndex"],
+            "l0_index": [
+                {"uri": "mem://memory/m1", "anchors": ["FlatIndex", "session_handoffs"]}
+            ]
+        });
+        let hints = extract_bundle_entity_hints(&bundle);
+        assert_eq!(hints, vec!["redis", "动态加价", "FlatIndex", "session_handoffs"]);
+
+        let tmp = std::env::temp_dir().join(format!("st-hook-t53-{}", std::process::id()));
+        let cache_file = tmp.join("hook-entities-test.json");
+        save_hook_entity_cache(&cache_file, &hints);
+        let loaded = load_hook_entity_cache(&cache_file, HOOK_ENTITY_CACHE_TTL_SECS);
+        assert_eq!(loaded, hints);
+
+        // Expired cache when TTL is overridden by writing old timestamp
+        std::fs::write(&cache_file, json!({"updated_at": 1, "entities": ["old_entity"]}).to_string()).unwrap();
+        assert!(load_hook_entity_cache(&cache_file, HOOK_ENTITY_CACHE_TTL_SECS).is_empty());
+
+        let merged = merge_hook_entities(loaded, "redis, extra_entity");
+        assert_eq!(merged, vec!["redis", "动态加价", "FlatIndex", "session_handoffs", "extra_entity"]);
+
+        // ASCII word boundary: "redis" matches "check redis timeout" but NOT "predispose"
+        assert!(recall_triggered_with_entities("check redis timeout", &merged));
+        assert!(!recall_triggered_with_entities("this predispose issue", &merged));
+        // CJK entity substring match still works
+        assert!(recall_triggered_with_entities("如何排查动态加价", &merged));
     }
 }

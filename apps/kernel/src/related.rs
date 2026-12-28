@@ -791,6 +791,8 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
     // freshness re-rank（访问驱动；无访问记录回落 created_at；fresh=false 跳过）
     // 半衰期随 importance 反比拉长——imp 0.5→30d（默认行为不变），1.0→45d，0.1→18d
     let usage = Connection::open(kernel_db()).ok();
+    let has_source_kind = mconn.prepare("SELECT source_kind FROM memories WHERE 1=0").is_ok();
+    let mut source_kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut scored: Vec<(MemPick, f64, f64)> = mapped.into_iter().take(top_n * 2).map(|p| {
         let r = &rows[p.idx];
         let days = if !do_fresh { 0.0 } else { usage.as_ref()
@@ -804,7 +806,17 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
             .unwrap_or(0.0) };
         let hl = 30.0 * (0.5 + r.importance.clamp(0.0, 1.0));
         let fresh = freshness_hl(days, hl);
-        let fin = p.score * (FRESH_BASE + FRESH_SPAN * fresh);
+        let sk: String = if has_source_kind {
+            mconn.query_row("SELECT COALESCE(source_kind,'') FROM memories WHERE id=?",
+                [&r.id], |row| row.get(0)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let trust_mult = crate::memory::write::source_kind_trust_multiplier(&sk);
+        if !sk.is_empty() {
+            source_kinds.insert(r.id.clone(), sk);
+        }
+        let fin = p.score * (FRESH_BASE + FRESH_SPAN * fresh) * trust_mult;
         (p, fresh, fin)
     }).collect();
     scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
@@ -941,6 +953,10 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
         // 按记忆 id 取块——排序/MMR 置换免疫（修复口径）
         if let Some(d) = combo_diag.get(&r.id) {
             v["combo"] = d.clone();
+        }
+        if let Some(sk) = source_kinds.get(&r.id) {
+            v["source_kind"] = serde_json::json!(sk);
+            v["source_trust_rank"] = serde_json::json!(crate::memory::write::source_kind_trust_rank(sk));
         }
         v
     }).collect();
@@ -1667,6 +1683,46 @@ pub(crate) mod related_tests {
         assert_eq!(nbs, [1.0, 0.75, 0.5, 0.0, 0.25], "diag.nb 须随行身份非随位次: {nbs:?}");
         // ④LLM 缺席：reranked=false 语义不变
         assert_eq!(hits[0]["reranked"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn t52_source_kind_trust_rank_orders_equal_memories_and_handles_legacy_schema() {
+        let _g6_home = crate::conn::g6_pin_home("t52_trust_rank");
+        let (m, k) = mini();
+        // Legacy table without source_kind column must work without error
+        k.execute("INSERT INTO memories(id,title,content,type,importance,status,vector,origin,space_id,rev) \
+                   VALUES('m_leg','信任排序','内容一致','fact',0.5,'active',?,'rust','default',0)",
+            [vec_to_blob(&[1.0f32, 0.0, 0.0])]).unwrap();
+        m.execute("INSERT INTO memories(id,title,content,type) VALUES('m_leg','信任排序','内容一致','fact')", []).unwrap();
+        crate::obs::query_vec_cache().lock().unwrap_or_else(|e| e.into_inner())
+            .put("信任排序q".to_string(), vec![1.0f32, 0.0, 0.0]);
+        let legacy_hits = do_memory_hybrid_hits(&k, &m, "信任排序q", 3, None, false, false, false, false, None);
+        assert_eq!(legacy_hits.len(), 1);
+        assert!(legacy_hits[0].get("source_kind").is_none());
+
+        // With source_kind column: human_explicit > agent_experience > llm_inferred
+        m.execute_batch("ALTER TABLE memories ADD COLUMN source_kind TEXT NOT NULL DEFAULT ''; DELETE FROM memories;").unwrap();
+        k.execute("DELETE FROM memories", []).unwrap();
+        for (id, sk) in [
+            ("m_low", "llm_inferred"),
+            ("m_mid", "agent_experience"),
+            ("m_top", "human_explicit"),
+        ] {
+            k.execute("INSERT INTO memories(id,title,content,type,importance,status,vector,origin,space_id,rev) \
+                       VALUES(?1,'信任排序','内容一致','fact',0.5,'active',?2,'rust','default',0)",
+                rusqlite::params![id, vec_to_blob(&[1.0f32, 0.0, 0.0])]).unwrap();
+            m.execute("INSERT INTO memories(id,title,content,type,source_kind) VALUES(?1,'信任排序','内容一致','fact',?2)",
+                rusqlite::params![id, sk]).unwrap();
+        }
+        let hits = do_memory_hybrid_hits(&k, &m, "信任排序q", 3, None, false, false, false, false, None);
+        let ids: Vec<&str> = hits.iter().map(|h| h["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["m_top", "m_mid", "m_low"], "trust rank should order equal candidates: {hits:?}");
+        assert_eq!(hits[0]["source_kind"], "human_explicit");
+        assert_eq!(hits[0]["source_trust_rank"], 3);
+        assert_eq!(hits[1]["source_kind"], "agent_experience");
+        assert_eq!(hits[1]["source_trust_rank"], 2);
+        assert_eq!(hits[2]["source_kind"], "llm_inferred");
+        assert_eq!(hits[2]["source_trust_rank"], 1);
     }
 
 

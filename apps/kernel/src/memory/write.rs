@@ -40,6 +40,15 @@ pub(crate) fn source_kind_trust_rank(kind: &str) -> u8 {
     }
 }
 
+/// Gentle retrieval multiplier derived from `source_kind_trust_rank` (neutral 1.00 for empty/default).
+pub(crate) fn source_kind_trust_multiplier(kind: &str) -> f64 {
+    match source_kind_trust_rank(kind) {
+        3 => 1.05,
+        2 => 1.00,
+        _ => 0.95,
+    }
+}
+
 pub(crate) fn remember_core(
     emb: &mut Embedder,
     content: &str,
@@ -571,5 +580,9 @@ mod tests {
         assert!(validate_source_kind("unknown_src").is_err());
         assert!(source_kind_trust_rank("human_explicit") > source_kind_trust_rank("agent_experience"));
         assert!(source_kind_trust_rank("agent_experience") > source_kind_trust_rank("llm_inferred"));
+        assert!((source_kind_trust_multiplier("") - 1.00).abs() < 1e-12);
+        assert!((source_kind_trust_multiplier("agent_experience") - 1.00).abs() < 1e-12);
+        assert!(source_kind_trust_multiplier("human_explicit") > source_kind_trust_multiplier("agent_experience"));
+        assert!(source_kind_trust_multiplier("agent_experience") > source_kind_trust_multiplier("llm_inferred"));
     }
 }
