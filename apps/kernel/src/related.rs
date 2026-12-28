@@ -792,8 +792,26 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
     // 半衰期随 importance 反比拉长——imp 0.5→30d（默认行为不变），1.0→45d，0.1→18d
     let usage = Connection::open(kernel_db()).ok();
     let has_source_kind = mconn.prepare("SELECT source_kind FROM memories WHERE 1=0").is_ok();
+    let cands: Vec<MemPick> = mapped.into_iter().take(top_n * 2).collect();
     let mut source_kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut scored: Vec<(MemPick, f64, f64)> = mapped.into_iter().take(top_n * 2).map(|p| {
+    if has_source_kind && !cands.is_empty() {
+        let ph = std::iter::repeat("?").take(cands.len()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, COALESCE(source_kind,'') FROM memories WHERE id IN ({ph})");
+        let params: Vec<&dyn rusqlite::ToSql> = cands
+            .iter()
+            .map(|p| &rows[p.idx].id as &dyn rusqlite::ToSql)
+            .collect();
+        if let Ok(mut st) = mconn.prepare(&sql) {
+            if let Ok(it) = st.query_map(params.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (id, sk) in it.filter_map(row_ok) {
+                    if !sk.is_empty() {
+                        source_kinds.insert(id, sk);
+                    }
+                }
+            }
+        }
+    }
+    let mut scored: Vec<(MemPick, f64, f64)> = cands.into_iter().map(|p| {
         let r = &rows[p.idx];
         let days = if !do_fresh { 0.0 } else { usage.as_ref()
             .and_then(|u| last_access_days_memory(u, &r.id))
@@ -806,16 +824,8 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
             .unwrap_or(0.0) };
         let hl = 30.0 * (0.5 + r.importance.clamp(0.0, 1.0));
         let fresh = freshness_hl(days, hl);
-        let sk: String = if has_source_kind {
-            mconn.query_row("SELECT COALESCE(source_kind,'') FROM memories WHERE id=?",
-                [&r.id], |row| row.get(0)).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let trust_mult = crate::memory::write::source_kind_trust_multiplier(&sk);
-        if !sk.is_empty() {
-            source_kinds.insert(r.id.clone(), sk);
-        }
+        let sk = source_kinds.get(&r.id).map(String::as_str).unwrap_or("");
+        let trust_mult = crate::memory::write::source_kind_trust_multiplier(sk);
         let fin = p.score * (FRESH_BASE + FRESH_SPAN * fresh) * trust_mult;
         (p, fresh, fin)
     }).collect();
@@ -859,7 +869,9 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
             let nb = crate::retrieval::rank_norm(i, n);
             let src = crate::retrieval::memory_source_score(&mtypes[i], hp.source_scores.as_ref());
             let rs = llm_scores.get(i).copied().flatten();
-            let cb = crate::retrieval::combo_score(rs, nb, src, hp.rerank_w, hp.basesrc_w, hp.source_w);
+            let sk = source_kinds.get(&ids[i]).map(String::as_str).unwrap_or("");
+            let cb = crate::retrieval::combo_score(rs, nb, src, hp.rerank_w, hp.basesrc_w, hp.source_w)
+                * crate::memory::write::source_kind_trust_multiplier(sk);
             let mut d = serde_json::json!({"nb": nb, "src": src});
             if let Some(v) = rs { d["rs"] = serde_json::json!(v); }
             combo_diag.insert(ids[i].clone(), d);

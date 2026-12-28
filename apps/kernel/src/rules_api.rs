@@ -393,11 +393,9 @@ pub(crate) fn build_top_entities_from_conn(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in names {
-        let trimmed = raw.trim();
-        let char_len = trimmed.chars().count();
-        if char_len < 3 || trimmed.len() > 64 || trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let Some(trimmed) = valid_entity_hint(&raw) else {
             continue;
-        }
+        };
         if seen.insert(trimmed.to_lowercase()) {
             out.push(trimmed.to_string());
             if out.len() >= limit {
@@ -406,6 +404,18 @@ pub(crate) fn build_top_entities_from_conn(
         }
     }
     out
+}
+
+fn valid_entity_hint(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let min_chars = if trimmed.is_ascii() { 3 } else { 2 };
+    if trimmed.chars().count() < min_chars {
+        return None;
+    }
+    Some(trimmed)
 }
 
 /// Open `kernel.db` strictly read-only to extract top entity hints for authorized spaces.
@@ -423,6 +433,7 @@ pub(crate) fn build_top_entities(spaces: &[String], limit: usize) -> Vec<String>
     ) else {
         return vec![];
     };
+    let _ = kconn.busy_timeout(std::time::Duration::from_millis(2000));
     build_top_entities_from_conn(&kconn, spaces, limit)
 }
 
@@ -4522,6 +4533,7 @@ mod e2_memory_revision_tests {
             "CREATE TABLE kg_entities(name TEXT PRIMARY KEY, space_id TEXT, archived INTEGER DEFAULT 0, merged_into TEXT DEFAULT '', pagerank REAL DEFAULT 0);
              INSERT INTO kg_entities VALUES ('FlatIndex', 'work', 0, '', 0.9);
              INSERT INTO kg_entities VALUES ('session_handoffs', 'work', 0, '', 0.7);
+             INSERT INTO kg_entities VALUES ('缓存', 'work', 0, '', 0.65);
              INSERT INTO kg_entities VALUES ('SecretEntity', 'personal', 0, '', 0.99);
              INSERT INTO kg_entities VALUES ('ArchivedEnt', 'work', 1, '', 0.95);
              INSERT INTO kg_entities VALUES ('MergedEnt', 'work', 0, 'FlatIndex', 0.92);
@@ -4530,7 +4542,7 @@ mod e2_memory_revision_tests {
         ).unwrap();
 
         let ents = build_top_entities_from_conn(&k, &["work".to_string()], 10);
-        assert_eq!(ents, vec!["FlatIndex", "session_handoffs"]);
+        assert_eq!(ents, vec!["FlatIndex", "session_handoffs", "缓存"]);
 
         // Table without space_id must fail closed (return empty)
         let k_legacy = Connection::open_in_memory().unwrap();

@@ -140,14 +140,20 @@ pub(crate) async fn context_bundle_api(headers: axum::http::HeaderMap, uri: axum
     // 不改既有 space 参数语义）。权限收口闸=上文已解析的 scope：root 全权（None）放行；
     // 身份直连/机器令牌自限（Some 授权集）须包含路由空间，否则静默丢弃（不报错、不回显
     // 身份会话开在无权空间对应的目录里，拿到的仍是原样上下文包）。
-    if let Some(cwd) = q.get("cwd").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if let Some(sid) = route_space_for(&mem_db(), cwd) {
-            if !spaces.contains(&sid) && scope.as_deref().map_or(true, |a| a.contains(&sid)) {
-                spaces.push(sid);
+    let cwd_opt = q.get("cwd").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let bundle = tokio::task::spawn_blocking(move || {
+        if let Some(cwd) = cwd_opt.as_deref() {
+            if let Some(sid) = route_space_for(&mem_db(), cwd) {
+                if !spaces.contains(&sid) && scope.as_deref().map_or(true, |a| a.contains(&sid)) {
+                    spaces.push(sid);
+                }
             }
         }
-    }
-    Json(context_bundle(&spaces, &agent, scope.as_deref()))
+        context_bundle(&spaces, &agent, scope.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| serde_json::json!({"error": format!("context_bundle failed: {e}")}));
+    Json(bundle)
 }
 
 // ═══ 变更影响知识包（diff-aware context pack）═══

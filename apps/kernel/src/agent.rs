@@ -1258,7 +1258,7 @@ where F: Fn(&str, &str) -> Result<Option<serde_json::Value>, crate::llm::LlmSend
     }
     let body: String = picked.iter().enumerate()
         .map(|(i, t)| {
-            let compacted = crate::session_index::offload_bulky_text_for_llm(t, i + 1);
+            let compacted = crate::session_index::offload_bulky_text_for_llm_budget(t, i + 1, 700);
             compacted.chars().take(700).collect::<String>()
         })
         .collect::<Vec<_>>().join("\n──\n");
@@ -4651,8 +4651,9 @@ mod t13_agent_tests {
             Some(serde_json::json!([]))
         });
         let prompt = captured.into_inner().unwrap();
-        assert!(prompt.contains("[Tool output offloaded:"), "prompt should offload bulky log: {prompt}");
+        assert!(prompt.contains("[Tool output offloaded:"), "prompt should keep offload footer within 700 chars: {prompt}");
         assert!(prompt.contains("error[E0308]"), "late diagnostic line should surface in 700-char slice: {prompt}");
+        assert!(prompt.contains("exit code: 101"), "exit code diagnostic should surface in 700-char slice: {prompt}");
 
         let stored: String = conn.query_row("SELECT text FROM chunks WHERE file='t51_log.md'", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, bulky, "verbatim chunk in kernel.db must remain untouched");

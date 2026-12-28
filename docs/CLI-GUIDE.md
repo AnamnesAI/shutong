@@ -721,7 +721,7 @@ st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多�
 | eval | —（无对应工具） | 本地评测器 | CLI 独有（不连内核） |
 | entities | —（详情/合并/删除无对应工具） | GET /api/entity_detail 等 | 预演-执行两段式为 CLI 通道；MCP 侧相近只读为 entity_search（GET /api/graph，实体图快照） |
 
-另有仅存在于 MCP 工具面、无 st-cli 命令对应的常用工具：memory_link（记忆关系边写入）、memory_relation_suggest（关系建议）、memories_recent（最近记忆列表）、fs_find / fs_write（记忆树文件系统面）、context_pack（上下文打包）、impact_scan（变更→影响面：从 diff 抽代码锚点反查现行记忆与规则，open=true 挂 impact 复核票）、follow_up（跟进项）、related_entities（图谱桥）、topics_list、ontology_read、artifact_create / artifact_update / artifacts_list（产物面）。
+另有仅存在于 MCP 工具面、无 st-cli 命令对应的常用工具：memory_link（记忆关系边写入）、memory_relation_suggest（关系建议）、memories_recent（最近记忆列表）、fs_find / fs_write（记忆树文件系统面，find 支持 prefix 字面量前缀过滤）、context_pack（上下文打包）、impact_scan（变更→影响面：从 diff 抽代码锚点反查现行记忆与规则，open=true 挂 impact 复核票）、follow_up（跟进项）、related_entities（图谱桥）、topics_list、ontology_read、artifact_create / artifact_update / artifacts_list（产物面）。
 
 ### `st-cli upgrade`（本机升级与双回滚）
 
