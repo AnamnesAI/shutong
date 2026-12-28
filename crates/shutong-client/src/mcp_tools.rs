@@ -135,7 +135,7 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     // 锚点抽取输入，绝不落库（票里只有记忆 id、工单号、锚点）。SCOPED：命中按授权空间过滤。
     ("impact_scan", "POST /api/v2/impact/scan", r#"{"type":"object","properties":{"diff_text":{"type":"string","description":"变更文本（与 ticket/anchors 至少一项非空；只用于抽代码锚点，绝不落库）"},"ticket":{"type":"string","description":"工单号（写进复核票原因）"},"anchors":{"type":"array","items":{"type":"string"},"description":"显式代码锚点（类名/方法名/表名）；非空时优先于自动抽取"},"open":{"type":"boolean","description":"true=给命中记忆挂 impact 复核票（缺省 false 只看不挂）"},"limit":{"type":"integer","description":"记忆命中上限（缺省 20，钳 1-100）"}},"example":{"diff_text":"变更文本","ticket":"TICKET-1001","open":false}}"#),
     // Session V2 Phase 2A：结构化会话消息级 FTS5 全文检索与索引覆盖状态（SCOPED/GET 只读）
-    ("search_sessions", "GET /api/v2/sessions/search", r#"{"type":"object","properties":{"q":{"type":"string","description":"检索关键词（status=true时可省）"},"tool":{"type":"string","description":"工具过滤"},"space":{"type":"string","description":"空间（默认全授权，all不收窄）"},"scope":{"type":"string","enum":["all","conversation","user"],"description":"匹配范围(all/conversation/user)"},"since":{"type":"string","description":"时间下界(7d/2026-12-01)"},"sort":{"type":"string","enum":["relevance","newest"],"description":"排序(relevance/newest)"},"limit":{"type":"integer","description":"每页(1-50，缺省20)"},"cursor":{"type":"string","description":"翻页游标"},"fresh":{"type":"boolean","description":"强制同步索引"},"status":{"type":"boolean","description":"仅查索引状态"}},"example":{"q":"ERR_RESET","scope":"conversation","limit":10}}"#),
+    ("search_sessions", "GET /api/v2/sessions/search", r#"{"type":"object","properties":{"q":{"type":"string","description":"检索关键词（status=true时可省）"},"tool":{"type":"string","description":"工具过滤"},"space":{"type":"string","description":"空间（默认全授权，all不收窄）"},"scope":{"type":"string","enum":["all","conversation","user"],"description":"匹配范围(all/conversation/user)"},"since":{"type":"string","description":"时间下界(7d/2026-12-01)"},"sort":{"type":"string","enum":["relevance","newest"],"description":"排序(relevance/newest)"},"limit":{"type":"integer","description":"每页(1-50，缺省20)"},"cursor":{"type":"string","description":"翻页游标"},"fresh":{"type":"boolean","description":"强制同步索引"},"status":{"type":"boolean","description":"仅查索引状态"},"export_key":{"type":"string","description":"按会话键导出(如 codex:id，设此项走导出)"},"format":{"type":"string","enum":["handoff","md","json"],"description":"导出格式(缺省 handoff)"},"redact":{"type":"boolean","description":"导出脱敏(缺省 false)"},"recent":{"type":"integer","description":"handoff 最近轮数(1-40，缺省 12)"}},"example":{"q":"ERR_RESET","scope":"conversation","limit":10}}"#),
 ];
 
 // ═══ MCP 工具档位——core 档面向轻量宿主/小上下文模型 ═══
@@ -259,7 +259,7 @@ fn tool_description(name: &str) -> String {
         "scan_sessions" =>
             "书童工具：扫描本机会话目录列最新会话文件（按 mtime；身份作用域内 file 脱敏只留文件名，不暴露宿主目录；tool 过滤语义保持）".into(),
         "search_sessions" =>
-            "书童工具：按关键词检索已归档原始会话正文与代码标识符（FTS5 + 中文分词，支持 scope=all/conversation/user 与翻页游标；status=true 查索引状态；严格按授权空间过滤）".into(),
+            "书童工具：按关键词检索已归档原始会话正文与代码标识符（FTS5 + 中文分词，支持 scope=all/conversation/user 与翻页游标；status=true 查索引状态；export_key 导出 handoff/md/json；严格按授权空间过滤）".into(),
         // 列举/全局层收口后的身份语义如实声明
         "wiki_list" =>
             "书童工具：wiki 页清单（根页+topics 主题页索引；跨空间全局层，身份 key 不可用）".into(),
@@ -2982,14 +2982,15 @@ mod u2_profile_slim_tests {
     const CAP_SEARCH_WORK_MEMORY: usize = 1400;
     const CAP_FS_FIND: usize = 800;
     const CAP_REMEMBER: usize = 800;
-    const CAP_SEARCH_SESSIONS: usize = 800;
+    const CAP_SEARCH_SESSIONS: usize = 1050;
     const CAP_DEFAULT: usize = 650;
     /// upload_session 新增可选 cwd（+59 字，合计 13,528），
     /// 按 U2「语义优先、超限调整上限不砍语义」原则上调至 13,600。
     /// impact_scan 入表（484 字）
     /// 与 remember 新增可选 valid_until（76 字），合计 14,092，按同原则上调至 14,100。
     /// Session V2 Phase 2A：search_sessions 入表，总量上限上调至 14,900。
-    const CAP_TOTAL: usize = 14_900;
+    /// T1.1: expose export_key/format/redact/recent on search_sessions, raising cap to 15,200.
+    const CAP_TOTAL: usize = 15_200;
 
     /// 去掉所有 description 键后的 schema 全量 canonical 串（工具名+\u{1}+JSON+\n 逐工具拼接）。
     /// serde_json Map=BTreeMap：to_string 键序稳定，哈希跨平台可复现。
@@ -3154,7 +3155,8 @@ mod u2 {
     /// （0xcc96a0497ad0fd13）。
     /// Session V2 Phase 2A更新：search_sessions 入表（0x791feefbdff9ce19）。
     /// OSS 开源示例脱敏更新：example ticket 与 note 改用通用占位（0x2e3768e3de9744f0）。
-    pub const STRUCT_HASH: u64 = 0x2e3768e3de9744f0;
+    /// T1.1: search_sessions exposes export_key/format/redact/recent (0x6cf0f899dd668ed7).
+    pub const STRUCT_HASH: u64 = 0x6cf0f899dd668ed7;
 }
 
 // ═══ ：scope_caller 纯函数 + 分发链注入测试 ═══
@@ -3471,5 +3473,19 @@ mod session_route_upload_cwd_tests {
         )
         .unwrap();
         assert!(err_res["result"]["isError"].as_bool().unwrap_or(false), "{err_res}");
+    }
+
+    #[test]
+    fn search_sessions_schema_exposes_export_params() {
+        let (_, _, raw) = TOOLS
+            .iter()
+            .find(|(name, _, _)| *name == "search_sessions")
+            .expect("search_sessions must exist in TOOLS");
+        let v: Value = serde_json::from_str(raw).expect("valid JSON schema");
+        let props = v["properties"].as_object().expect("properties object");
+        for key in ["export_key", "format", "redact", "recent"] {
+            assert!(props.contains_key(key), "search_sessions schema must expose {key}");
+        }
+        assert_eq!(props["format"]["enum"], json!(["handoff", "md", "json"]));
     }
 }
