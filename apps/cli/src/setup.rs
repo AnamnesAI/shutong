@@ -272,7 +272,10 @@ fn codex_env_kv(local_server: &str, token: &str, profile: &str) -> String {
 
 pub(crate) fn setup_cmd(a: &Args) {
     let tool = a.opt("tool").unwrap_or("all");
-    const HOSTS: &[&str] = &["zcode", "codex", "claude_code", "cursor", "gemini_cli", "openclaw"];
+    const HOSTS: &[&str] = &[
+        "zcode", "codex", "claude_code", "cursor", "gemini_cli", "openclaw",
+        "opencode", "windsurf", "antigravity",
+    ];
     if !HOSTS.contains(&tool) && tool != "all" && tool != "none" {
         die(&format!("usage: st-cli setup --tool {}|none [--profile core|full] [--server URL] [--token T] [--agents PATH]", HOSTS.join("|")));
     }
@@ -349,6 +352,9 @@ pub(crate) fn setup_cmd(a: &Args) {
             "claude_code" => setup_claude_code(&server, &token, profile),
             "cursor" => setup_cursor(&server, &token, profile),
             "gemini_cli" => setup_gemini(&server, &token, profile),
+            "opencode" => setup_opencode(&server, &token, profile),
+            "windsurf" => setup_windsurf(&server, &token, profile),
+            "antigravity" => setup_antigravity(&server, &token, profile),
             _ => setup_openclaw(&server),
         };
         println!("── {t} ──");
@@ -679,6 +685,113 @@ fn setup_openclaw(_server: &str) -> Vec<String> {
     vec![format!("✅ 指令区块 → {}（MCP 走 OpenClaw 已有注册）", md.display())]
 }
 
+/// Shared idempotent helper for JSON `mcpServers` hosts + managed instruction file.
+fn setup_mcp_json_and_md(
+    host_dir: &std::path::Path,
+    missing_msg: &str,
+    mcp_filename: &str,
+    md_path: &std::path::Path,
+    server: &str,
+    token: &str,
+    profile: &str,
+) -> Vec<String> {
+    if !host_dir.exists() {
+        return vec![missing_msg.to_string()];
+    }
+    let mut steps = vec![];
+    if let Some(bin) = st_mcp_path() {
+        let mcp = host_dir.join(mcp_filename);
+        if mcp.exists() { backup_file(&mcp); }
+        let mut v: Value = std::fs::read_to_string(&mcp)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or(json!({"mcpServers": {}}));
+        expect_object(&v["mcpServers"], &format!("{mcp_filename}「mcpServers」键"));
+        let mut env = json!({
+            "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
+            "ST_SHUTONG_TOKEN": token
+        });
+        apply_profile_env(&mut env, profile);
+        v["mcpServers"]["shutong"] = json!({"command": bin, "args": [], "env": env});
+        write_secret_0600(&mcp, &pretty(&v))
+            .unwrap_or_else(|e| die(&format!("write {mcp_filename} failed: {e}")));
+        steps.push(format!("✅ MCP(stdio) → {}", mcp.display()));
+    }
+    let old = std::fs::read_to_string(md_path).unwrap_or_default();
+    if md_path.exists() { backup_file(md_path); }
+    std::fs::write(md_path, inject_managed_block(&old, SKILLS_MD))
+        .unwrap_or_else(|e| die(&format!("write {} failed: {e}", md_path.display())));
+    steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    steps
+}
+
+fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::path::Path::new(&home).join(".config").join("opencode");
+    if !dir.exists() {
+        return vec!["⚠️ ~/.config/opencode 不存在（OpenCode 未安装？）".to_string()];
+    }
+    let mut steps = vec![];
+    if let Some(bin) = st_mcp_path() {
+        let mcp = dir.join("opencode.json");
+        if mcp.exists() { backup_file(&mcp); }
+        let mut v: Value = std::fs::read_to_string(&mcp)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or(json!({"mcp": {}}));
+        expect_object(&v["mcp"], "opencode.json「mcp」键");
+        let mut env = json!({
+            "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
+            "ST_SHUTONG_TOKEN": token
+        });
+        apply_profile_env(&mut env, profile);
+        v["mcp"]["shutong"] = json!({
+            "type": "local",
+            "command": [bin],
+            "environment": env
+        });
+        write_secret_0600(&mcp, &pretty(&v))
+            .unwrap_or_else(|e| die(&format!("write opencode.json failed: {e}")));
+        steps.push(format!("✅ MCP(local) → {}", mcp.display()));
+    }
+    let md_path = dir.join("AGENTS.md");
+    let old = std::fs::read_to_string(&md_path).unwrap_or_default();
+    if md_path.exists() { backup_file(&md_path); }
+    std::fs::write(&md_path, inject_managed_block(&old, SKILLS_MD))
+        .unwrap_or_else(|e| die(&format!("write {} failed: {e}", md_path.display())));
+    steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    steps
+}
+
+fn setup_windsurf(server: &str, token: &str, profile: &str) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::path::Path::new(&home).join(".codeium").join("windsurf");
+    let rules = std::path::Path::new(&home).join(".windsurfrules");
+    setup_mcp_json_and_md(
+        &dir,
+        "⚠️ ~/.codeium/windsurf 不存在（Windsurf 未安装？）",
+        "mcp_config.json",
+        &rules,
+        server,
+        token,
+        profile,
+    )
+}
+
+fn setup_antigravity(server: &str, token: &str, profile: &str) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::path::Path::new(&home).join(".gemini").join("antigravity");
+    setup_mcp_json_and_md(
+        &dir,
+        "⚠️ ~/.gemini/antigravity 不存在（Antigravity 未安装？）",
+        "mcp_config.json",
+        &dir.join("AGENTS.md"),
+        server,
+        token,
+        profile,
+    )
+}
+
 // 原 r13_21_setup_tests 中测本模块接线原语的三条（钩子格式化四条随函数移入 hook.rs）
 #[cfg(test)]
 mod r13_21_setup_tests {
@@ -934,5 +1047,36 @@ mod u2_profile_tests {
         assert_eq!(mcp_tools::profile_norm(Some("core")), "core");
         assert_eq!(mcp_tools::profile_norm(Some("full")), "full");
         assert_eq!(mcp_tools::profile_norm(Some("Core")), "full", "大小写敏感，非法→full");
+    }
+
+    #[test]
+    fn t41_setup_opencode_windsurf_antigravity_idempotent() {
+        let tmp = std::env::temp_dir().join(format!("st_t41_{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".config").join("opencode")).unwrap();
+        std::fs::create_dir_all(tmp.join(".codeium").join("windsurf")).unwrap();
+        std::fs::create_dir_all(tmp.join(".gemini").join("antigravity")).unwrap();
+
+        let _guard = crate::test_env::EnvGuard::lock(&["HOME"]);
+        std::env::set_var("HOME", &tmp);
+
+        for f in [
+            setup_opencode,
+            setup_windsurf,
+            setup_antigravity,
+        ] {
+            let r1 = f("http://127.0.0.1:8431", "tok123", "full");
+            let r2 = f("http://127.0.0.1:8431", "tok123", "full");
+            assert!(r1.iter().any(|s| s.contains("指令区块")), "{r1:?}");
+            assert!(r2.iter().any(|s| s.contains("指令区块")), "{r2:?}");
+        }
+
+        let oc_md = std::fs::read_to_string(tmp.join(".config").join("opencode").join("AGENTS.md")).unwrap();
+        assert_eq!(oc_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {oc_md}");
+        let ws_md = std::fs::read_to_string(tmp.join(".windsurfrules")).unwrap();
+        assert_eq!(ws_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {ws_md}");
+        let ag_md = std::fs::read_to_string(tmp.join(".gemini").join("antigravity").join("AGENTS.md")).unwrap();
+        assert_eq!(ag_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {ag_md}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
