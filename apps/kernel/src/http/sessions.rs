@@ -95,7 +95,7 @@ pub(crate) async fn session_autoimport_api(headers: axum::http::HeaderMap, uri: 
         .map(str::to_string);
     let t = tool.clone();
     let r = tokio::task::spawn_blocking(
-        move || -> Result<(String, usize, usize, Vec<String>), serde_json::Value> {
+        move || -> Result<(String, usize, usize, Vec<String>, String), serde_json::Value> {
             let latest = scan_tool_sessions(&home, &t, 1).into_iter().next().ok_or_else(|| {
                 serde_json::json!({"ok": false, "error": "no sessions found"})
             })?;
@@ -117,20 +117,21 @@ pub(crate) async fn session_autoimport_api(headers: axum::http::HeaderMap, uri: 
             let cwd = req_cwd.or(parsed_cwd);
             let space = resolve_session_route_space(cwd.as_deref(), None)
                 .unwrap_or_else(|| "default".to_string());
+            let s_key = format!("{t}:{session_id}");
             match ingest_session_markdown(&t, &session_id, &meta, &messages, &space) {
-                Ok((file, chunks)) => Ok((file, n_msgs, chunks, cited)),
+                Ok((file, chunks)) => Ok((file, n_msgs, chunks, cited, s_key)),
                 Err(e) => Err(serde_json::json!({"ok": false, "error": e})),
             }
         },
     )
     .await;
     match r {
-        Ok(Ok((file, n_msgs, chunks, cited))) => {
+        Ok(Ok((file, n_msgs, chunks, cited, s_key))) => {
             // Ok(Ok) 才落（Ok(Err)/Err 不扫）；autoimport 本就拒身份，守卫恒真仍走
             // 同一收口（session_cites_log_for_request），三 handler 口径一致
             session_cites_log_for_request(&headers, &uri, &cited);
             axum::Json(serde_json::json!(
-            {"ok": true, "file": file, "messages": n_msgs, "chunks": chunks,
+            {"ok": true, "file": file, "session_key": s_key, "messages": n_msgs, "chunks": chunks,
              "extraction": "deferred"}))
         }
         Ok(Err(err_json)) => axum::Json(err_json),
@@ -464,6 +465,359 @@ fn session_cites_log_for_request(headers: &axum::http::HeaderMap, uri: &axum::ht
     cited: &[String]) {
     if identity_principal_of(headers, uri).is_none() {
         crate::related::log_session_cites(cited);
+    }
+}
+
+/// Normalize path separators and strip trailing slashes for cwd boundary matching.
+fn normalize_cwd_path(raw: &str) -> String {
+    let s = raw.trim().replace('\\', "/");
+    if s == "/" {
+        return s;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// Check whether `baton_cwd` and `req_cwd` share a directory boundary (exact, parent, or child).
+/// Ensures `/repo` matches `/repo/api` without matching `/repo2`.
+pub(crate) fn cwd_boundary_matches(baton_cwd: &str, req_cwd: &str) -> bool {
+    let a = normalize_cwd_path(baton_cwd);
+    let b = normalize_cwd_path(req_cwd);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let is_prefix = |parent: &str, child: &str| -> bool {
+        if parent == "/" || (parent.len() == 2 && parent.ends_with(':')) {
+            return false;
+        }
+        child.strip_prefix(parent)
+            .map(|rest| rest.starts_with('/'))
+            .unwrap_or(false)
+    };
+    is_prefix(&a, &b) || is_prefix(&b, &a)
+}
+
+/// Idempotently ensure `session_handoffs` table exists in `memory.db`.
+pub(crate) fn ensure_handoffs_schema(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_handoffs(
+           id TEXT PRIMARY KEY,
+           space_id TEXT NOT NULL DEFAULT 'default',
+           cwd TEXT NOT NULL DEFAULT '',
+           from_tool TEXT NOT NULL DEFAULT '',
+           session_key TEXT NOT NULL DEFAULT '',
+           title TEXT NOT NULL DEFAULT '',
+           payload_md TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'pending',
+           created_at TEXT NOT NULL,
+           claimed_at TEXT NOT NULL DEFAULT '',
+           claimed_by TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_handoffs_lookup
+           ON session_handoffs(status, space_id, created_at DESC);",
+    )
+    .map_err(|e| format!("session_handoffs schema init failed: {e}"))
+}
+
+/// Persist a new pending handoff baton on `conn`, superseding prior pending batons for the same `(space_id, cwd)`.
+pub(crate) fn emit_handoff_on(
+    conn: &mut rusqlite::Connection,
+    space_id: &str,
+    cwd: &str,
+    from_tool: &str,
+    session_key: &str,
+    title: &str,
+    payload_md: &str,
+) -> Result<serde_json::Value, String> {
+    let payload = payload_md.trim();
+    if payload.is_empty() {
+        return Err("payload_md is required and cannot be empty".to_string());
+    }
+    let norm_cwd = normalize_cwd_path(cwd);
+    if norm_cwd.is_empty() {
+        return Err("cwd is required for handoff baton".to_string());
+    }
+    ensure_handoffs_schema(conn)?;
+    let id = format!("hoff_{}", &crate::obs::uuid_v4()[..16]);
+    let now = crate::now_utc();
+    let tx = conn.transaction().map_err(|e| format!("handoff tx begin failed: {e}"))?;
+    tx.execute(
+        "UPDATE session_handoffs SET status='superseded' WHERE status='pending' AND space_id=?1 AND cwd=?2",
+        rusqlite::params![space_id, norm_cwd],
+    )
+    .map_err(|e| format!("supersede prior handoffs failed: {e}"))?;
+    tx.execute(
+        "INSERT INTO session_handoffs(id, space_id, cwd, from_tool, session_key, title, payload_md, status, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+        rusqlite::params![
+            id,
+            space_id,
+            norm_cwd,
+            from_tool.trim(),
+            session_key.trim(),
+            title.trim(),
+            payload,
+            now
+        ],
+    )
+    .map_err(|e| format!("insert handoff failed: {e}"))?;
+    tx.commit().map_err(|e| format!("handoff tx commit failed: {e}"))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "space_id": space_id,
+        "cwd": norm_cwd,
+        "status": "pending",
+    }))
+}
+
+/// Atomically claim the newest pending handoff baton matching `cwd` within `allowed_spaces`.
+pub(crate) fn claim_handoff_on(
+    conn: &mut rusqlite::Connection,
+    allowed_spaces: Option<&[String]>,
+    cwd: &str,
+    to_tool: &str,
+) -> Result<serde_json::Value, String> {
+    let norm_cwd = normalize_cwd_path(cwd);
+    if norm_cwd.is_empty() {
+        return Ok(serde_json::json!({"ok": true, "claimed": false}));
+    }
+    ensure_handoffs_schema(conn)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("claim tx begin failed: {e}"))?;
+
+    let candidates: Vec<(String, String, String, String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, space_id, cwd, from_tool, session_key, title, payload_md, created_at
+                 FROM session_handoffs
+                 WHERE status = 'pending'
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 64",
+            )
+            .map_err(|e| format!("query pending handoffs failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(|e| format!("map pending handoffs failed: {e}"))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    let matched = candidates.into_iter().find(|(_, sp, b_cwd, _, _, _, _, _)| {
+        let space_ok = allowed_spaces.map_or(true, |allow| allow.iter().any(|a| a == sp));
+        space_ok && cwd_boundary_matches(b_cwd, &norm_cwd)
+    });
+
+    let Some((id, space_id, baton_cwd, from_tool, session_key, title, payload_md, created_at)) = matched else {
+        tx.commit().map_err(|e| format!("claim tx commit failed: {e}"))?;
+        return Ok(serde_json::json!({"ok": true, "claimed": false}));
+    };
+
+    let now = crate::now_utc();
+    let claimer = if to_tool.trim().is_empty() { "unknown" } else { to_tool.trim() };
+    let changed = tx
+        .execute(
+            "UPDATE session_handoffs SET status='claimed', claimed_at=?1, claimed_by=?2
+             WHERE id=?3 AND status='pending'",
+            rusqlite::params![now, claimer, id],
+        )
+        .map_err(|e| format!("claim update failed: {e}"))?;
+    tx.commit().map_err(|e| format!("claim tx commit failed: {e}"))?;
+
+    if changed != 1 {
+        return Ok(serde_json::json!({"ok": true, "claimed": false}));
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "claimed": true,
+        "handoff": {
+            "id": id,
+            "space_id": space_id,
+            "cwd": baton_cwd,
+            "from_tool": from_tool,
+            "session_key": session_key,
+            "title": title,
+            "payload_md": payload_md,
+            "created_at": created_at,
+            "claimed_at": now,
+            "claimed_by": claimer,
+        }
+    }))
+}
+
+/// `POST /api/v2/handoffs/emit`: Emit a cross-agent handoff baton scoped by `cwd` and authorized space.
+pub(crate) async fn handoff_emit_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let space = match session_write_space(&headers, &uri, &body) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+    };
+    let cwd = body["cwd"].as_str().unwrap_or_default().to_string();
+    let from_tool = body["from_tool"].as_str().unwrap_or("unknown").to_string();
+    let session_key = body["session_key"].as_str().unwrap_or_default().to_string();
+    let title = body["title"].as_str().unwrap_or_default().to_string();
+    let explicit_payload = body["payload_md"].as_str().unwrap_or_default().to_string();
+
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+            let mut payload = explicit_payload;
+            if payload.trim().is_empty() && !session_key.trim().is_empty() {
+                let mut kconn = rusqlite::Connection::open(crate::conn::kernel_db())
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("open kernel.db failed: {e}")))?;
+                kconn
+                    .execute_batch("PRAGMA busy_timeout=5000;")
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("busy_timeout failed: {e}")))?;
+                let inbox = crate::memhealth::corpus_inbox_dir();
+                crate::session_index::sync_session_index_from_inbox(&mut kconn, &inbox, false)
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                let (st, detail) = crate::session_index::query_session_detail(
+                    &kconn,
+                    &inbox,
+                    session_key.trim(),
+                    Some(&[space.clone()]),
+                )
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if st != 200 {
+                    let status = axum::http::StatusCode::from_u16(st)
+                        .unwrap_or(axum::http::StatusCode::BAD_REQUEST);
+                    let msg = detail["error"]
+                        .as_str()
+                        .unwrap_or("session lookup failed")
+                        .to_string();
+                    return Err((status, msg));
+                }
+                let exp = crate::session_index::build_session_export(&detail, "handoff", true, 12)
+                    .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+                payload = exp["content"].as_str().unwrap_or_default().to_string();
+            }
+            let mut mconn = mem_db();
+            emit_handoff_on(&mut mconn, &space, &cwd, &from_tool, &session_key, &title, &payload)
+                .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))
+        },
+    )
+    .await;
+
+    match res {
+        Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(Err((st, e))) => (st, axum::Json(serde_json::json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": format!("handoff emit worker error: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v2/handoffs/claim`: Atomically claim the newest pending handoff baton for `cwd`.
+pub(crate) async fn handoff_claim_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let allowed = write_scope_spaces(&headers, &uri, &body);
+    let cwd = body["cwd"].as_str().unwrap_or_default().to_string();
+    let to_tool = body["to_tool"].as_str().unwrap_or("unknown").to_string();
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let mut mconn = mem_db();
+        claim_handoff_on(&mut mconn, allowed.as_deref(), &cwd, &to_tool)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": format!("handoff claim worker error: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod t12_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn cwd_boundary_matching_respects_directory_segments() {
+        assert!(cwd_boundary_matches("/Users/dev/repo", "/Users/dev/repo"));
+        assert!(cwd_boundary_matches("/Users/dev/repo/", "/Users/dev/repo/api"));
+        assert!(cwd_boundary_matches("/Users/dev/repo/api", "/Users/dev/repo"));
+        assert!(!cwd_boundary_matches("/Users/dev/repo", "/Users/dev/repo2"));
+        assert!(!cwd_boundary_matches("/", "/Users/dev/repo"));
+        assert!(cwd_boundary_matches("/", "/"));
+        assert!(!cwd_boundary_matches("", "/Users/dev/repo"));
+    }
+
+    #[test]
+    fn emit_and_claim_handoff_is_atomic_once_and_space_scoped() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let e1 = emit_handoff_on(
+            &mut conn,
+            "work",
+            "/repo/app",
+            "claude_code",
+            "claude_code:s1",
+            "First",
+            "Initial baton",
+        )
+        .unwrap();
+        assert_eq!(e1["ok"], true);
+
+        let e2 = emit_handoff_on(
+            &mut conn,
+            "work",
+            "/repo/app",
+            "codex",
+            "codex:s2",
+            "Second",
+            "Latest baton",
+        )
+        .unwrap();
+        assert_eq!(e2["ok"], true);
+
+        // Unauthorized space cannot claim
+        let denied = claim_handoff_on(&mut conn, Some(&["personal".to_string()]), "/repo/app", "cursor").unwrap();
+        assert_eq!(denied["claimed"], false);
+
+        // Authorized space claims latest baton once
+        let claimed = claim_handoff_on(&mut conn, Some(&["work".to_string()]), "/repo/app/sub", "cursor").unwrap();
+        assert_eq!(claimed["claimed"], true);
+        assert_eq!(claimed["handoff"]["payload_md"], "Latest baton");
+        assert_eq!(claimed["handoff"]["claimed_by"], "cursor");
+
+        // Second claim sees nothing (prior baton superseded, latest already claimed)
+        let second = claim_handoff_on(&mut conn, Some(&["work".to_string()]), "/repo/app", "zcode").unwrap();
+        assert_eq!(second["claimed"], false);
     }
 }
 

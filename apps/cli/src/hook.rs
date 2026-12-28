@@ -17,19 +17,99 @@ const HOOK_CONTEXT_CAP: usize = 6000;
 
 /// UserPromptSubmit 召回触发词（旧版仅英文，团队中文场景扩充双语）
 /// 英文词按词界匹配——子串判定会把 asynchronous 误触 sync、prehistory 误触 history
+#[cfg_attr(not(test), allow(dead_code))]
 fn recall_triggered(prompt: &str) -> bool {
+    recall_triggered_with_entities(prompt, &[])
+}
+
+/// Smart hook recall trigger: combines bilingual keywords with deterministic code/error/entity signals.
+fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
     const EN: &[&str] = &["previous", "prior", "history", "remember", "decision", "regression",
         "release", "connector", "sync", "hook", "thread", "memory", "context", "incident", "review"];
     const ZH: &[&str] = &["记得", "记忆", "以前", "之前", "历史", "上次", "上回", "早先", "先前",
         "老规矩", "规则", "事故", "复盘", "评审", "回顾", "教训", "踩过", "惯例", "约定"];
-    let lp = prompt.to_lowercase();
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if ZH.iter().any(|k| trimmed.contains(k)) {
+        return true;
+    }
+    if trimmed.chars().count() < 4 {
+        return false;
+    }
+    let lp = trimmed.to_lowercase();
     let word_at = |i: usize, len: usize| -> bool {
         let before_ok = lp[..i].chars().next_back().map_or(true, |c| !c.is_ascii_alphanumeric());
         let after_ok = lp[i + len..].chars().next().map_or(true, |c| !c.is_ascii_alphanumeric());
         before_ok && after_ok
     };
-    EN.iter().any(|k| lp.match_indices(k).any(|(i, _)| word_at(i, k.len())))
-        || ZH.iter().any(|k| prompt.contains(k))
+    if EN.iter().any(|k| lp.match_indices(k).any(|(i, _)| word_at(i, k.len()))) {
+        return true;
+    }
+    // Engineering & diagnostic signals: file paths/extensions, error prefixes, tickets, snake_case/CamelCase.
+    const FILE_EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".java",
+        ".sql", ".toml", ".yml", ".yaml", ".json", ".sh", ".md",
+    ];
+    let has_file_ext = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`'))
+        .any(|tok| {
+            let clean = tok.trim_end_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')).to_ascii_lowercase();
+            if clean.contains("://") || clean.starts_with("www.") || clean == "docs.rs" {
+                return false;
+            }
+            FILE_EXTS.iter().any(|ext| {
+                clean.ends_with(ext)
+                    && clean.len() > ext.len()
+                    && clean[..clean.len() - ext.len()]
+                        .chars()
+                        .next_back()
+                        .map_or(false, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+        });
+    if has_file_ext {
+        return true;
+    }
+    const ERR_SIGNALS: &[&str] = &[
+        "err_", "sqlite_", "panic", "traceback", "exception", "timeout",
+        "exit code", "http 4", "http 5", "ticket-", "mem_", "pr #",
+    ];
+    if ERR_SIGNALS.iter().any(|sig| lp.contains(sig)) {
+        return true;
+    }
+    for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`')) {
+        if tok.len() < 5 {
+            continue;
+        }
+        // snake_case identifier (e.g. session_index, kg_relations)
+        if tok.contains('_')
+            && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && tok.split('_').filter(|seg| !seg.is_empty()).count() >= 2
+        {
+            return true;
+        }
+        // Multi-hump CamelCase identifier (e.g. FlatIndex, SessionStart)
+        let bytes = tok.as_bytes();
+        if bytes.first().map_or(false, |b| b.is_ascii_uppercase())
+            && bytes.iter().filter(|b| b.is_ascii_uppercase()).count() >= 2
+            && bytes.iter().any(|b| b.is_ascii_lowercase())
+            && tok.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    entities.iter().any(|e| !e.trim().is_empty() && lp.contains(&e.trim().to_lowercase()))
+}
+
+fn format_handoff_banner(handoff: &Value) -> String {
+    let payload = handoff["payload_md"].as_str().unwrap_or("").trim();
+    if payload.is_empty() {
+        return String::new();
+    }
+    let from_tool = handoff["from_tool"].as_str().unwrap_or("unknown");
+    let clipped: String = payload.chars().take(1800).collect();
+    format!("🤝 自动交接上下文（来自 `{from_tool}`，已一次性认领）：\n{clipped}")
 }
 
 fn clamp_chars(text: &str, n: usize) -> String { text.chars().take(n).collect() }
@@ -408,18 +488,36 @@ pub(crate) fn hook_cmd(a: &Args) {
             // cwd（别的宿主没给就维持现状）。本机 GET 参数值经 client urlencode；远端走
             // /mcp 工具面（cwd 进 query 串，同一编码）。
             let cwd = hook_stdin_cwd(&v);
+            let tool = a.opt("tool").unwrap_or("zcode");
             let b = if remote { mcp_call("context_bundle", hook_bundle_args_remote(cwd.as_deref())) }
                 else { get("/api/v2/context/bundle", &hook_bundle_params_local(cwd.as_deref())) };
             // 渲染（简报 → 基础组 → 路由组）+ 总闸：路由段在场时 6000+路由段预算
             // （预算 0=不设闸）；无路由段闸值仍是 6000（ 锚）
-            let (ctx, route) =
+            let (mut ctx, route) =
                 format_session_start_with_sp(&b, hook_rules_budget(), hook_space_rules_budget());
+            if !remote && std::env::var("ST_HOOK_HANDOFF").ok().as_deref() != Some("0") {
+                if let Some(c) = cwd.as_deref() {
+                    let claimed = post("/api/v2/handoffs/claim", json!({"cwd": c, "to_tool": tool}));
+                    if claimed["claimed"].as_bool() == Some(true) {
+                        let banner = format_handoff_banner(&claimed["handoff"]);
+                        if !banner.is_empty() {
+                            ctx = if ctx.trim().is_empty() { banner } else { format!("{banner}\n\n{ctx}") };
+                        }
+                    }
+                }
+            }
             hook_context_output_cap("SessionStart", &ctx,
                 session_start_cap(route, hook_space_rules_budget()))
         }
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or_default();
-            if !recall_triggered(prompt) { None } else {
+            let env_entities: Vec<String> = std::env::var("ST_HOOK_ENTITIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !recall_triggered_with_entities(prompt, &env_entities) { None } else {
                 // kind=all 记忆+语料都召回，命中带 related 联想
                 //（search_work_memory 即 POST /api/search，同端点同形状——远端经 /mcp 同义）
                 // 本机路径盖 x-st-caller 调用方标签（请求体不变，post_with_headers
@@ -459,7 +557,16 @@ pub(crate) fn hook_cmd(a: &Args) {
                         }
                     }
                 } else {
-                    let _ = post(&stop_autoimport_path(&tool, cwd.as_deref()), json!({}));
+                    let resp = post(&stop_autoimport_path(&tool, cwd.as_deref()), json!({}));
+                    if std::env::var("ST_HOOK_HANDOFF").ok().as_deref() != Some("0") {
+                        if let (Some(c), Some(s_key)) = (cwd.as_deref(), resp["session_key"].as_str()) {
+                            let _ = post("/api/v2/handoffs/emit", json!({
+                                "cwd": c,
+                                "from_tool": tool,
+                                "session_key": s_key,
+                            }));
+                        }
+                    }
                 }
             }
             None
@@ -488,6 +595,19 @@ mod r13_21_setup_tests {
         assert!(!recall_triggered("remeber typo"), "子串+词界外不触发");
         assert!(recall_triggered("please sync the config"), "词界内命中");
         assert!(recall_triggered("history"), "整词即命中");
+        // T1.3 smart triggers
+        assert!(recall_triggered("Check apps/kernel/src/session_index.rs for bugs"));
+        assert!(recall_triggered("Why did ERR_CONNECTION_RESET happen?"));
+        assert!(recall_triggered("FlatIndex panics on reload"));
+        assert!(recall_triggered("Inspect kg_relations table"));
+        assert!(recall_triggered_with_entities("如何排查动态加价超时", &["动态加价".to_string()]));
+        assert!(recall_triggered("复盘"));
+        assert!(recall_triggered("记得吗"));
+        assert!(recall_triggered("老规矩"));
+        assert!(!recall_triggered("Check https://www.google.com and docs.google.com"));
+        assert!(!recall_triggered("visit https://docs.rs"));
+        assert!(recall_triggered("visit https://docs.rs and fix apps/cli/src/hook.rs"));
+        assert!(!recall_triggered("ok"));
     }
 
     #[test]

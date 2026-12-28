@@ -53,8 +53,8 @@
 
 `crates/shutong-client/src/mcp_tools.rs` 内的单测 `u2_schema_structure_hash_anchor` 对去除了 `description` 文本后的 53 个工具 JSON Schema（`required`、参数名、枚举值、类型、`example`）计算确定性哈希，用于防止无意破坏工具调用契约：
 
-- 当前 `u2::STRUCT_HASH`：**`0x2e3768e3de9744f0`**
-- 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,400、`fs_find` ≤ 800、`remember` ≤ 800、`search_sessions` ≤ 900），53 个工具总计不超过预设预算上限。
+- 当前 `u2::STRUCT_HASH`：**`0x6cf0f899dd668ed7`**
+- 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,400、`fs_find` ≤ 800、`remember` ≤ 800、`search_sessions` ≤ 1,050），53 个工具总计不超过预设预算上限。
 
 ---
 
@@ -120,7 +120,7 @@
 | `scan_sessions` | `GET /api/session_scan` | `EXEMPT` | 扫描主机本地各 AI 工具会话文件清单（受限身份下仅返回文件名） |
 | `session_search` | `GET /api/session_scan` | `EXEMPT` | `scan_sessions` 的兼容别名 |
 | `import_session` | `POST /api/session_import` | `SCOPED` | 从本机落盘会话文件直接解析导入 |
-| `search_sessions` | `GET /api/v2/sessions/search` | `SCOPED` | 基于 FTS5 与中文分词的会话消息级全文检索与覆盖率查询 |
+| `search_sessions` | `GET /api/v2/sessions/search` | `SCOPED` | 基于 FTS5 与中文分词的会话消息级全文检索、覆盖率查询与会话导出（`export_key` 支持 `handoff`/`md`/`json`） |
 
 ### 队列、图谱统计与运维工具（11）
 

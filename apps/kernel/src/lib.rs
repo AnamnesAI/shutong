@@ -1680,6 +1680,8 @@ pub(crate) async fn serve() {
         .route("/api/v2/sessions/rename", post(session_index::session_v2_rename_api))
         .route("/api/v2/sessions/delete", post(session_index::session_v2_delete_api))
         .route("/api/v2/sessions/sync_meta", post(session_index::sessions_v2_sync_meta_api))
+        .route("/api/v2/handoffs/emit", post(http::sessions::handoff_emit_api))
+        .route("/api/v2/handoffs/claim", post(http::sessions::handoff_claim_api))
         .route("/api/v2/sessions/{key}", get(session_index::session_v2_detail_api))
         .route("/api/v2/thread-messages/distill/preview", post(thread_distill_preview_api))
         .route("/api/v2/thread-messages/distill/apply", post(thread_distill_apply_api))
