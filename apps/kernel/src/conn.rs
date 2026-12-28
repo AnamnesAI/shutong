@@ -1875,6 +1875,8 @@ pub(crate) fn init_empty_storage() {
         ("hit_count", "ALTER TABLE memories ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0;"),
         ("last_accessed_at", "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT NOT NULL DEFAULT '';"),
         ("scope", "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT '';"),
+        ("source_kind", "ALTER TABLE memories ADD COLUMN source_kind TEXT NOT NULL DEFAULT '';"),
+        ("corroborated_count", "ALTER TABLE memories ADD COLUMN corroborated_count INTEGER NOT NULL DEFAULT 0;"),
     ] {
         let has: i64 = memory.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name=?1",

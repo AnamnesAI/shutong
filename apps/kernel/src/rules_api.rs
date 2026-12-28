@@ -252,6 +252,88 @@ pub(crate) fn remote_identities(agent_id: &str) -> (serde_json::Value, serde_jso
 /// 多空间版上下文包——spaces 支持多空间（规则栈/简报预览并集）；
 /// 单空间切片保持原有行为（"space" 锚字段=首空间；>1 时另附 "spaces" 数组——仅多空间
 /// 新增键，单空间/root 键集零变化）。
+/// Extract up to `max` verbatim code anchors (paths, snake_case, CamelCase, tickets) for L0 index cards.
+pub(crate) fn extract_code_anchors(text: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`' | '：' | '，' | '。')) {
+        let t = tok.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if t.len() < 4 || t.len() > 64 {
+            continue;
+        }
+        let is_path = (t.contains('/') || t.contains('.')) && t.chars().any(|c| c.is_ascii_alphabetic());
+        let is_snake = t.contains('_') && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && t.split('_').filter(|s| !s.is_empty()).count() >= 2;
+        let bytes = t.as_bytes();
+        let is_camel = bytes.first().map_or(false, |b| b.is_ascii_uppercase())
+            && bytes.iter().filter(|b| b.is_ascii_uppercase()).count() >= 2
+            && bytes.iter().any(|b| b.is_ascii_lowercase())
+            && t.chars().all(|c| c.is_ascii_alphanumeric());
+        if (is_path || is_snake || is_camel) && seen.insert(t.to_string()) {
+            out.push(t.to_string());
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Build compact, recomputable L0 index cards across authorized `spaces` for progressive disclosure.
+pub(crate) fn build_l0_index(mconn: &Connection, spaces: &[String], limit: usize) -> Vec<serde_json::Value> {
+    if spaces.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let has_valid_until: bool = mconn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name='valid_until'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    let ph = std::iter::repeat("?").take(spaces.len()).collect::<Vec<_>>().join(",");
+    let validity_clause = if has_valid_until {
+        " AND (COALESCE(valid_until,'')='' OR valid_until >= ?)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT id, type, title, content, COALESCE(created_at,''), COALESCE(space_id,'default') \
+         FROM memories WHERE status='active' AND COALESCE(is_latest,1)=1 \
+         AND COALESCE(space_id,'default') IN ({ph}){validity_clause} \
+         ORDER BY importance DESC, rowid DESC LIMIT ?"
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = spaces
+        .iter()
+        .map(|s| Box::new(s.clone()) as Box<dyn rusqlite::ToSql>)
+        .collect();
+    if has_valid_until {
+        params.push(Box::new(now_utc()));
+    }
+    params.push(Box::new(limit as i64));
+    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+    let Ok(mut st) = mconn.prepare(&sql) else { return vec![]; };
+    st.query_map(refs.as_slice(), |r| {
+        let id: String = r.get(0)?;
+        let mtype: String = r.get(1)?;
+        let title: String = r.get(2)?;
+        let content: String = r.get(3)?;
+        let created_at: String = r.get(4)?;
+        let space_id: String = r.get(5)?;
+        let anchors = extract_code_anchors(&format!("{title} {content}"), 4);
+        Ok(serde_json::json!({
+            "uri": format!("mem://memory/{id}"),
+            "kind": mtype,
+            "title": title,
+            "anchors": anchors,
+            "updated_at": created_at,
+            "space_id": space_id,
+        }))
+    })
+    .map(|it| it.filter_map(row_ok).collect())
+    .unwrap_or_default()
+}
+
 pub(crate) fn context_bundle(spaces: &[String], agent_id: &str, scope: Option<&[String]>) -> serde_json::Value {
     let conn = mem_db(); guidance_ensure(&conn);
     let (owner, agent) = remote_identities(agent_id);
@@ -297,6 +379,20 @@ pub(crate) fn context_bundle(spaces: &[String], agent_id: &str, scope: Option<&[
     let sp = spaces_field(&conn);
     if !sp.is_null() {
         if let Some(obj) = base.as_object_mut() { obj.insert("spaces".into(), sp); }
+    }
+    let effective_l0_spaces: Vec<String> = match scope {
+        Some(allowed) => spaces
+            .iter()
+            .filter(|s| allowed.iter().any(|a| a == *s))
+            .cloned()
+            .collect(),
+        None => spaces.to_vec(),
+    };
+    let l0 = build_l0_index(&conn, &effective_l0_spaces, 12);
+    if !l0.is_empty() {
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("l0_index".into(), serde_json::Value::Array(l0));
+        }
     }
     base
 }
@@ -1829,10 +1925,23 @@ pub(crate) fn rollback_memory_revision_in(
 }
 
 /// find 谓词——type×label×时间窗×mentions 组合筛选，返回 mem_fs 路径形态
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fs_find(m: &Connection, k: &Connection, ftype: &str, label: &str,
            since: &str, until: &str, mentions: &str, limit: usize) -> Vec<serde_json::Value> {
+    fs_find_with_prefix(m, k, ftype, label, since, until, mentions, "", limit)
+}
+
+/// Subtree-scoped `fs_find` supporting optional `prefix` filter on path/label/space_id.
+pub(crate) fn fs_find_with_prefix(m: &Connection, k: &Connection, ftype: &str, label: &str,
+           since: &str, until: &str, mentions: &str, prefix: &str, limit: usize) -> Vec<serde_json::Value> {
     let mut out: Vec<serde_json::Value> = vec![];
     let want = |t: &str| ftype.is_empty() || ftype == t;
+    let pfx = prefix.trim();
+    let pfx_escaped = pfx
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pfx_like = format!("{pfx_escaped}%");
     if want("memory") {
         let mut sql = "SELECT id,title,COALESCE(labels,''),COALESCE(created_at,'') FROM memories WHERE status='active'".to_string();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![];
@@ -1840,6 +1949,11 @@ pub(crate) fn fs_find(m: &Connection, k: &Connection, ftype: &str, label: &str,
         if !since.is_empty() { sql.push_str(" AND datetime(created_at)>=datetime(?)"); params.push(Box::new(since.to_string())); }
         if !until.is_empty() { sql.push_str(" AND datetime(created_at)<=datetime(?)"); params.push(Box::new(until.to_string())); }
         if !mentions.is_empty() { sql.push_str(" AND content LIKE ?"); params.push(Box::new(format!("%{mentions}%"))); }
+        if !pfx.is_empty() {
+            sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR COALESCE(space_id,'') LIKE ? ESCAPE '\\')");
+            params.push(Box::new(pfx_like.clone()));
+            params.push(Box::new(pfx_like.clone()));
+        }
         sql.push_str(&format!(" ORDER BY rowid DESC LIMIT {limit}"));
         if let Ok(rows) = m.prepare(&sql).and_then(|mut st| {
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -1858,6 +1972,11 @@ pub(crate) fn fs_find(m: &Connection, k: &Connection, ftype: &str, label: &str,
         if !since.is_empty() { sql.push_str(" AND datetime(updated_at)>=datetime(?)"); params.push(Box::new(since.to_string())); }
         if !until.is_empty() { sql.push_str(" AND datetime(updated_at)<=datetime(?)"); params.push(Box::new(until.to_string())); }
         if !mentions.is_empty() { sql.push_str(" AND content LIKE ?"); params.push(Box::new(format!("%{mentions}%"))); }
+        if !pfx.is_empty() {
+            sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')");
+            params.push(Box::new(pfx_like.clone()));
+            params.push(Box::new(pfx_like.clone()));
+        }
         sql.push_str(&format!(" ORDER BY rowid DESC LIMIT {limit}"));
         if let Ok(rows) = m.prepare(&sql).and_then(|mut st| {
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
@@ -1870,13 +1989,25 @@ pub(crate) fn fs_find(m: &Connection, k: &Connection, ftype: &str, label: &str,
     }
     if want("entity") && !mentions.is_empty() {
         let like = format!("%{mentions}%");
-        if let Ok(rows) = k.prepare(
-            "SELECT name,count FROM entities WHERE name LIKE ?1 ORDER BY count DESC LIMIT ?2")
-            .and_then(|mut st| st.query_map(rusqlite::params![like, limit as i64], |r| Ok(serde_json::json!({
+        let (sql, params): (&str, Vec<Box<dyn rusqlite::ToSql>>) = if pfx.is_empty() {
+            (
+                "SELECT name,count FROM entities WHERE name LIKE ?1 ORDER BY count DESC LIMIT ?2",
+                vec![Box::new(like), Box::new(limit as i64)],
+            )
+        } else {
+            (
+                "SELECT name,count FROM entities WHERE name LIKE ?1 AND name LIKE ?2 ESCAPE '\\' ORDER BY count DESC LIMIT ?3",
+                vec![Box::new(like), Box::new(pfx_like), Box::new(limit as i64)],
+            )
+        };
+        if let Ok(rows) = k.prepare(sql).and_then(|mut st| {
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+            st.query_map(refs.as_slice(), |r| Ok(serde_json::json!({
                 "path": format!("/entities/{}", mem_uri_encode(&r.get::<_,String>(0)?)),
                 "label": r.get::<_,String>(0)?, "count": r.get::<_,i64>(1)?, "bucket": "entities",
                 "uri": format!("mem://entity/{}", mem_uri_encode(&r.get::<_,String>(0)?)),
-            }))).map(|it| it.filter_map(row_ok).collect::<Vec<_>>())) { out.extend(rows); }
+            }))).map(|it| it.filter_map(row_ok).collect::<Vec<_>>())
+        }) { out.extend(rows); }
     }
     out
 }
@@ -4240,5 +4371,49 @@ mod e2_memory_revision_tests {
         assert_eq!(combo["scope"], "project:shutong");
         let saved_scope: String = m.query_row("SELECT scope FROM memories WHERE id='mem_rev'", [], |r| r.get(0)).unwrap();
         assert_eq!(saved_scope, "project:shutong");
+    }
+
+    #[test]
+    fn t21_l0_index_and_prefix_find_respect_spaces() {
+        let m = Connection::open_in_memory().unwrap();
+        let k = Connection::open_in_memory().unwrap();
+        m.execute_batch(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT,
+             importance REAL, labels TEXT, created_at TEXT, status TEXT, is_latest INTEGER, space_id TEXT, valid_until TEXT);
+             CREATE TABLE crystals(id TEXT PRIMARY KEY, title TEXT, content TEXT, updated_at TEXT, archived INTEGER DEFAULT 0);
+             INSERT INTO memories VALUES ('m1', 'FlatIndex ADR', 'Use resident_flat.rs for SIMD scan', 'decision', 0.9, 'arch', '2026-12-27', 'active', 1, 'work', '');
+             INSERT INTO memories VALUES ('m2', 'Personal note', 'Buy coffee', 'fact', 0.5, 'life', '2026-12-27', 'active', 1, 'personal', '');
+             INSERT INTO memories VALUES ('m3', 'Expired ADR', 'Old decision', 'decision', 0.95, 'arch', '2020-01-01', 'active', 1, 'work', '2021-01-01T00:00:00Z');
+             INSERT INTO crystals VALUES ('c1', 'Auth crystal', 'body', '2026-12-27', 0);
+             INSERT INTO crystals VALUES ('c2', 'Other crystal', 'body', '2026-12-27', 0);",
+        ).unwrap();
+        k.execute_batch(
+            "CREATE TABLE entities(name TEXT PRIMARY KEY, count INTEGER);
+             INSERT INTO entities VALUES ('svc_auth', 5), ('svc_billing', 3);"
+        ).unwrap();
+
+        let l0 = build_l0_index(&m, &["work".to_string()], 10);
+        assert_eq!(l0.len(), 1);
+        assert_eq!(l0[0]["uri"], "mem://memory/m1");
+        let anchors = l0[0]["anchors"].as_array().unwrap();
+        assert!(anchors.iter().any(|a| a == "FlatIndex"));
+        assert!(anchors.iter().any(|a| a == "resident_flat.rs"));
+
+        let prefixed = fs_find_with_prefix(&m, &k, "memory", "", "", "", "", "work", 10);
+        assert_eq!(prefixed.len(), 2);
+        assert!(prefixed.iter().any(|r| r["uri"] == "mem://memory/m1"));
+        assert!(!prefixed.iter().any(|r| r["uri"] == "mem://memory/m2"));
+
+        // Wildcard `%` / `_` in prefix must be escaped literally
+        let wildcard = fs_find_with_prefix(&m, &k, "memory", "", "", "", "", "work_%", 10);
+        assert!(wildcard.is_empty());
+
+        let crystals = fs_find_with_prefix(&m, &k, "crystal", "", "", "", "", "Auth", 10);
+        assert_eq!(crystals.len(), 1);
+        assert_eq!(crystals[0]["uri"], "mem://crystal/c1");
+
+        let entities = fs_find_with_prefix(&m, &k, "entity", "", "", "", "svc", "svc_auth", 10);
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0]["label"], "svc_auth");
     }
 }
