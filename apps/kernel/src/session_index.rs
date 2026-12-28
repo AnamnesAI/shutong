@@ -1922,6 +1922,106 @@ pub(crate) fn redact_session_text(input: &str) -> String {
     out
 }
 
+/// Symbolically offload bulky tool/build/JSON output (>1500 chars and >=25 lines or dense JSON/log)
+/// into a compact diagnostic skeleton while keeping the verbatim turn intact in `session_messages`.
+pub(crate) fn offload_bulky_tool_output(text: &str, msg_index: usize) -> Option<String> {
+    let char_count = text.chars().count();
+    if char_count <= 1500 {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let line_count = lines.len();
+    let lower = text.to_ascii_lowercase();
+    let looks_like_tool_log = line_count >= 25
+        || (text.trim_start().starts_with('{') && line_count >= 10)
+        || lower.contains("exit code")
+        || lower.contains("traceback")
+        || lower.contains("error[")
+        || lower.contains("compiling ");
+    if !looks_like_tool_log {
+        return None;
+    }
+
+    let non_empty: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, l.trim_end()))
+        .filter(|(_, l)| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+
+    let footer = format!(
+        "[Tool output offloaded: {line_count} lines / {char_count} chars; verbatim preserved in session turn #{msg_index}]"
+    );
+    let body_budget = 1150usize.saturating_sub(footer.chars().count() + 1);
+    let mut out: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut push_budgeted = |line: String| -> bool {
+        let len = line.chars().count();
+        let extra = if out.is_empty() { len } else { len + 1 };
+        if used_chars + extra > body_budget {
+            return false;
+        }
+        used_chars += extra;
+        out.push(line);
+        true
+    };
+
+    let mut seen_idx = std::collections::HashSet::new();
+    for &(i, l) in non_empty.iter().take(3) {
+        if seen_idx.insert(i) {
+            let line: String = l.chars().take(120).collect();
+            if !push_budgeted(line) {
+                break;
+            }
+        }
+    }
+
+    const DIAG_KEYS: &[&str] = &[
+        "error", "panic", "failed", "fatal", "exception", "exit code",
+        "warn", "assert", "status:", "报错", "失败", "异常",
+    ];
+    let mut diag_lines: Vec<(usize, String)> = Vec::new();
+    for &(i, l) in &non_empty {
+        if seen_idx.contains(&i) {
+            continue;
+        }
+        let ll = l.to_ascii_lowercase();
+        if DIAG_KEYS.iter().any(|k| ll.contains(k) || l.contains(k)) {
+            seen_idx.insert(i);
+            diag_lines.push((i, l.chars().take(140).collect()));
+            if diag_lines.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if !diag_lines.is_empty() && push_budgeted("... [key diagnostic lines] ...".to_string()) {
+        for (_, dl) in diag_lines {
+            if !push_budgeted(dl) {
+                break;
+            }
+        }
+    }
+
+    let tail_start = non_empty.len().saturating_sub(2);
+    if tail_start > 3 {
+        let _ = push_budgeted("... [tail] ...".to_string());
+    }
+    for &(i, l) in &non_empty[tail_start..] {
+        if seen_idx.insert(i) {
+            let line: String = l.chars().take(120).collect();
+            if !push_budgeted(line) {
+                break;
+            }
+        }
+    }
+
+    out.push(footer);
+    Some(out.join("\n"))
+}
+
 /// Extract referenced file paths prioritizing the most recent turns.
 /// Scans `texts[split..]` in reverse chronological order first, then backfills
 /// from `texts[..split]` in reverse order if fewer than `limit` paths were found.
@@ -2254,8 +2354,10 @@ pub(crate) fn build_session_export(
                 }
                 let tag = if role == "user" { "用户" } else { "助手" };
                 let body_raw = &clean_texts[idx];
-                let mut clipped: String = body_raw.chars().take(1200).collect();
-                if body_raw.chars().count() > 1200 {
+                let offloaded = offload_bulky_tool_output(body_raw, idx + 1);
+                let body_view = offloaded.as_deref().unwrap_or(body_raw);
+                let mut clipped: String = body_view.chars().take(1200).collect();
+                if body_view.chars().count() > 1200 {
                     clipped.push('…');
                 }
                 substantive_shown += 1;
@@ -5072,6 +5174,50 @@ mod session_index_tests {
         let left_fts: i64 = conn.query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0)).unwrap();
         let kept_mem: i64 = conn.query_row("SELECT COUNT(*) FROM memories WHERE id='mem_keep1'", [], |r| r.get(0)).unwrap();
         assert_eq!((left_chunks, left_ledger, left_ingest, left_idx, left_fts, kept_mem), (0, 0, 0, 0, 0, 1));
+    }
+
+    #[test]
+    fn t31_offload_bulky_tool_output_compresses_logs_and_keeps_verbatim_in_md() {
+        let mut log_lines = vec!["Compiling shutong-kernel v0.6.238".to_string()];
+        for i in 1..=30 {
+            if i == 15 {
+                log_lines.push("error[E0308]: mismatched types in session_index.rs".to_string());
+            } else if i > 15 && i <= 25 {
+                log_lines.push(format!("error[E0999]: secondary verbose diagnostic line {i} padded with extra context to verify strict 1150-char offload budget"));
+            } else {
+                log_lines.push(format!("   info line {i}: building module_{i:02} with verbose diagnostics padding text to exceed threshold"));
+            }
+        }
+        log_lines.push("exit code: 101".to_string());
+        let bulky = log_lines.join("\n");
+        assert!(bulky.chars().count() > 1500);
+
+        let detail = json!({
+            "session_key": "codex:t31",
+            "tool": "codex",
+            "base_sid": "t31",
+            "space": "default",
+            "latest_date": "2026-12-28",
+            "title": "Tool offload test",
+            "summary": "",
+            "msg_count": 2,
+            "part_count": 1,
+            "memories": [],
+            "messages": [
+                {"global_index": 1, "part_num": 1, "role": "user", "text": "Run cargo check"},
+                {"global_index": 2, "part_num": 1, "role": "assistant", "text": bulky}
+            ]
+        });
+
+        let handoff = build_session_export(&detail, "handoff", false, 12).unwrap();
+        let h_txt = handoff["content"].as_str().unwrap();
+        assert!(h_txt.contains("error[E0308]"), "diagnostic line must survive offload: {h_txt}");
+        assert!(h_txt.contains("Tool output offloaded:"), "pointer must be present: {h_txt}");
+        assert!(h_txt.contains("turn #2"));
+
+        let md = build_session_export(&detail, "md", false, 12).unwrap();
+        let md_txt = md["content"].as_str().unwrap();
+        assert!(md_txt.contains("info line 10"), "md export must stay verbatim");
     }
 
     #[test]
