@@ -1524,7 +1524,7 @@ fn load_session_row(conn: &Connection, session_key: &str) -> Option<SessionRow> 
     .ok()
 }
 
-fn query_session_detail(
+pub(crate) fn query_session_detail(
     conn: &Connection,
     inbox: &Path,
     key_or_file: &str,
@@ -1922,7 +1922,110 @@ pub(crate) fn redact_session_text(input: &str) -> String {
     out
 }
 
-fn extract_referenced_paths_from_texts(texts: &[String]) -> Vec<String> {
+/// Symbolically offload bulky tool/build/JSON output (>1500 chars and >=25 lines or dense JSON/log)
+/// into a compact diagnostic skeleton while keeping the verbatim turn intact in `session_messages`.
+pub(crate) fn offload_bulky_tool_output(text: &str, msg_index: usize) -> Option<String> {
+    let char_count = text.chars().count();
+    if char_count <= 1500 {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let line_count = lines.len();
+    let lower = text.to_ascii_lowercase();
+    let looks_like_tool_log = line_count >= 25
+        || (text.trim_start().starts_with('{') && line_count >= 10)
+        || lower.contains("exit code")
+        || lower.contains("traceback")
+        || lower.contains("error[")
+        || lower.contains("compiling ");
+    if !looks_like_tool_log {
+        return None;
+    }
+
+    let non_empty: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, l.trim_end()))
+        .filter(|(_, l)| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+
+    let footer = format!(
+        "[Tool output offloaded: {line_count} lines / {char_count} chars; verbatim preserved in session turn #{msg_index}]"
+    );
+    let body_budget = 1150usize.saturating_sub(footer.chars().count() + 1);
+    let mut out: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut push_budgeted = |line: String| -> bool {
+        let len = line.chars().count();
+        let extra = if out.is_empty() { len } else { len + 1 };
+        if used_chars + extra > body_budget {
+            return false;
+        }
+        used_chars += extra;
+        out.push(line);
+        true
+    };
+
+    let mut seen_idx = std::collections::HashSet::new();
+    for &(i, l) in non_empty.iter().take(3) {
+        if seen_idx.insert(i) {
+            let line: String = l.chars().take(120).collect();
+            if !push_budgeted(line) {
+                break;
+            }
+        }
+    }
+
+    const DIAG_KEYS: &[&str] = &[
+        "error", "panic", "failed", "fatal", "exception", "exit code",
+        "warn", "assert", "status:", "报错", "失败", "异常",
+    ];
+    let mut diag_lines: Vec<(usize, String)> = Vec::new();
+    for &(i, l) in &non_empty {
+        if seen_idx.contains(&i) {
+            continue;
+        }
+        let ll = l.to_ascii_lowercase();
+        if DIAG_KEYS.iter().any(|k| ll.contains(k) || l.contains(k)) {
+            seen_idx.insert(i);
+            diag_lines.push((i, l.chars().take(140).collect()));
+            if diag_lines.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if !diag_lines.is_empty() && push_budgeted("... [key diagnostic lines] ...".to_string()) {
+        for (_, dl) in diag_lines {
+            if !push_budgeted(dl) {
+                break;
+            }
+        }
+    }
+
+    let tail_start = non_empty.len().saturating_sub(2);
+    if tail_start > 3 {
+        let _ = push_budgeted("... [tail] ...".to_string());
+    }
+    for &(i, l) in &non_empty[tail_start..] {
+        if seen_idx.insert(i) {
+            let line: String = l.chars().take(120).collect();
+            if !push_budgeted(line) {
+                break;
+            }
+        }
+    }
+
+    out.push(footer);
+    Some(out.join("\n"))
+}
+
+/// Extract referenced file paths prioritizing the most recent turns.
+/// Scans `texts[split..]` in reverse chronological order first, then backfills
+/// from `texts[..split]` in reverse order if fewer than `limit` paths were found.
+fn extract_recent_referenced_paths(texts: &[String], recent_window: usize, limit: usize) -> Vec<String> {
     static PATH_RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = PATH_RE.get_or_init(|| {
         regex::Regex::new(
@@ -1932,18 +2035,84 @@ fn extract_referenced_paths_from_texts(texts: &[String]) -> Vec<String> {
     });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for src in texts {
-        for cap in re.find_iter(src) {
-            let p = cap.as_str().trim_end_matches(['.', ',', ';', ':']).to_string();
-            if seen.insert(p.clone()) {
-                out.push(p);
-                if out.len() >= 20 {
-                    return out;
+    let split = texts.len().saturating_sub(recent_window);
+    for slice in [&texts[split..], &texts[..split]] {
+        for src in slice.iter().rev() {
+            for cap in re.find_iter(src) {
+                let p = cap.as_str().trim_end_matches(['.', ',', ';', ':']).to_string();
+                if seen.insert(p.clone()) {
+                    out.push(p);
+                    if out.len() >= limit {
+                        return out;
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Detect pure assistant polling/waiting heartbeat messages that carry no milestone or error.
+fn is_polling_heartbeat_turn(role: &str, text: &str) -> bool {
+    if role != "assistant" {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 || trimmed.contains("```") || trimmed.lines().count() > 2 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SUBSTANTIVE_ZH: &[&str] = &[
+        "已完成", "已通过", "已发布", "已升级", "已触发", "已成功", "已上传", "已合并",
+        "修复", "结论", "失败", "报错", "错误", "异常",
+    ];
+    const SUBSTANTIVE_EN: &[&str] = &[
+        "completed", "succeeded", "passed", "published", "merged", "failed", "error", "exception",
+    ];
+    if SUBSTANTIVE_ZH.iter().any(|k| trimmed.contains(k))
+        || SUBSTANTIVE_EN.iter().any(|k| lower.contains(k))
+    {
+        return false;
+    }
+    const WAITING_ZH: &[&str] = &[
+        "仍在等待", "正在等待", "继续等待", "等待构建", "等待编译",
+        "等待部署", "等待发布", "等待流水线", "等待任务",
+        "仍在编译", "仍在运行", "仍在构建", "仍在排队",
+        "秒后复查", "分钟后复查", "定时任务唤醒", "轮询",
+    ];
+    const WAITING_EN: &[&str] = &[
+        "waiting for", "still running", "still building", "still compiling",
+        "still queued", "checking again", "re-check in", "polling",
+    ];
+    let wait_with_task_zh = trimmed.contains("等待")
+        && ["完成", "构建", "编译", "运行", "排队", "唤醒", "复查"]
+            .iter()
+            .any(|c| trimmed.contains(c));
+    wait_with_task_zh
+        || WAITING_ZH.iter().any(|k| trimmed.contains(k))
+        || WAITING_EN.iter().any(|k| lower.contains(k))
+}
+
+/// Select the starting turn index for handoff so polling heartbeats do not crowd out `keep_turns` substantive turns.
+fn select_handoff_start_index(msgs: &[Value], clean_texts: &[String], keep_turns: usize) -> usize {
+    if keep_turns == 0 {
+        return msgs.len();
+    }
+    let max_lookback = keep_turns.saturating_mul(4).max(keep_turns);
+    let floor = msgs.len().saturating_sub(max_lookback);
+    let mut substantive = 0usize;
+    let mut start = msgs.len();
+    for idx in (floor..msgs.len()).rev() {
+        start = idx;
+        let role = msgs[idx]["role"].as_str().unwrap_or("user");
+        if !is_polling_heartbeat_turn(role, &clean_texts[idx]) {
+            substantive += 1;
+            if substantive >= keep_turns {
+                break;
+            }
+        }
+    }
+    start
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2130,13 +2299,13 @@ pub(crate) fn build_session_export(
                 }
                 lines.push(String::new());
             }
-            let paths = extract_referenced_paths_from_texts(&clean_texts);
+            let paths = extract_recent_referenced_paths(&clean_texts, keep_turns.max(40), 20);
             if !paths.is_empty() {
                 lines.push("## 涉及文件与路径".to_string());
                 lines.push(paths.into_iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(" · "));
                 lines.push(String::new());
             }
-            let start_idx = msgs.len().saturating_sub(keep_turns);
+            let start_idx = select_handoff_start_index(msgs, &clean_texts, keep_turns);
             if let Some((first_idx, first_text)) = msgs
                 .iter()
                 .zip(clean_texts.iter())
@@ -2153,16 +2322,57 @@ pub(crate) fn build_session_export(
                     }
                 }
             }
-            lines.push(format!("## 最近 {} 轮对话", msgs.len().saturating_sub(start_idx)));
-            for (idx, (m, body_raw)) in msgs.iter().zip(clean_texts.iter()).enumerate().skip(start_idx) {
-                let role = m["role"].as_str().unwrap_or("user");
+            // Render tail turns while folding consecutive (>=2) assistant polling heartbeats.
+            let mut turn_blocks: Vec<String> = Vec::new();
+            let mut substantive_shown = 0usize;
+            let mut folded_count = 0usize;
+            let mut idx = start_idx;
+            while idx < msgs.len() {
+                let role = msgs[idx]["role"].as_str().unwrap_or("user");
+                if is_polling_heartbeat_turn(role, &clean_texts[idx]) {
+                    let run_start = idx;
+                    while idx < msgs.len()
+                        && is_polling_heartbeat_turn(
+                            msgs[idx]["role"].as_str().unwrap_or("user"),
+                            &clean_texts[idx],
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let run_len = idx - run_start;
+                    if run_len >= 2 {
+                        folded_count += run_len;
+                        turn_blocks.push(format!(
+                            "> ⏳ 已折叠 #{}–#{}（{} 条等待/轮询状态消息）\n",
+                            run_start + 1,
+                            idx,
+                            run_len
+                        ));
+                        continue;
+                    }
+                    idx = run_start;
+                }
                 let tag = if role == "user" { "用户" } else { "助手" };
-                let mut clipped: String = body_raw.chars().take(1200).collect();
-                if body_raw.chars().count() > 1200 {
+                let body_raw = &clean_texts[idx];
+                let offloaded = offload_bulky_tool_output(body_raw, idx + 1);
+                let body_view = offloaded.as_deref().unwrap_or(body_raw);
+                let mut clipped: String = body_view.chars().take(1200).collect();
+                if body_view.chars().count() > 1200 {
                     clipped.push('…');
                 }
-                lines.push(format!("### #{} [{tag}]\n{clipped}\n", idx + 1));
+                substantive_shown += 1;
+                turn_blocks.push(format!("### #{} [{tag}]\n{clipped}\n", idx + 1));
+                idx += 1;
             }
+            if folded_count > 0 {
+                lines.push(format!(
+                    "## 最近 {} 轮有效对话（已折叠 {} 条轮询状态）",
+                    substantive_shown, folded_count
+                ));
+            } else {
+                lines.push(format!("## 最近 {} 轮对话", msgs.len().saturating_sub(start_idx)));
+            }
+            lines.extend(turn_blocks);
             lines.push(format!(
                 "> 以上上下文由 Shutong（书童）归档导出，请直接基于此接手后续工作，无需在本地查找原 `{tool}` 会话文件；若需补充更早轮次或关联记忆，可回查书童（`st-cli sessions export \"{session_key}\" --format md` 或 MCP `search_sessions` / `search_work_memory`）。"
             ));
@@ -4964,6 +5174,138 @@ mod session_index_tests {
         let left_fts: i64 = conn.query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0)).unwrap();
         let kept_mem: i64 = conn.query_row("SELECT COUNT(*) FROM memories WHERE id='mem_keep1'", [], |r| r.get(0)).unwrap();
         assert_eq!((left_chunks, left_ledger, left_ingest, left_idx, left_fts, kept_mem), (0, 0, 0, 0, 0, 1));
+    }
+
+    #[test]
+    fn t31_offload_bulky_tool_output_compresses_logs_and_keeps_verbatim_in_md() {
+        let mut log_lines = vec!["Compiling shutong-kernel v0.6.238".to_string()];
+        for i in 1..=30 {
+            if i == 15 {
+                log_lines.push("error[E0308]: mismatched types in session_index.rs".to_string());
+            } else if i > 15 && i <= 25 {
+                log_lines.push(format!("error[E0999]: secondary verbose diagnostic line {i} padded with extra context to verify strict 1150-char offload budget"));
+            } else {
+                log_lines.push(format!("   info line {i}: building module_{i:02} with verbose diagnostics padding text to exceed threshold"));
+            }
+        }
+        log_lines.push("exit code: 101".to_string());
+        let bulky = log_lines.join("\n");
+        assert!(bulky.chars().count() > 1500);
+
+        let detail = json!({
+            "session_key": "codex:t31",
+            "tool": "codex",
+            "base_sid": "t31",
+            "space": "default",
+            "latest_date": "2026-12-28",
+            "title": "Tool offload test",
+            "summary": "",
+            "msg_count": 2,
+            "part_count": 1,
+            "memories": [],
+            "messages": [
+                {"global_index": 1, "part_num": 1, "role": "user", "text": "Run cargo check"},
+                {"global_index": 2, "part_num": 1, "role": "assistant", "text": bulky}
+            ]
+        });
+
+        let handoff = build_session_export(&detail, "handoff", false, 12).unwrap();
+        let h_txt = handoff["content"].as_str().unwrap();
+        assert!(h_txt.contains("error[E0308]"), "diagnostic line must survive offload: {h_txt}");
+        assert!(h_txt.contains("Tool output offloaded:"), "pointer must be present: {h_txt}");
+        assert!(h_txt.contains("turn #2"));
+
+        let md = build_session_export(&detail, "md", false, 12).unwrap();
+        let md_txt = md["content"].as_str().unwrap();
+        assert!(md_txt.contains("info line 10"), "md export must stay verbatim");
+    }
+
+    #[test]
+    fn t11_handoff_prioritizes_recent_paths_in_long_session() {
+        let mut messages = Vec::new();
+        for i in 1..=25 {
+            messages.push(json!({
+                "global_index": i,
+                "part_num": 1,
+                "role": "assistant",
+                "text": format!("Reviewed src/early_{i:02}.rs during initial exploration.")
+            }));
+        }
+        for i in 26..=32 {
+            messages.push(json!({
+                "global_index": i,
+                "part_num": 1,
+                "role": "user",
+                "text": format!("Continue step {i}")
+            }));
+        }
+        messages.push(json!({
+            "global_index": 33,
+            "part_num": 1,
+            "role": "assistant",
+            "text": "Updated apps/kernel/src/recent_fix.rs and apps/cli/src/new_hook.rs."
+        }));
+        let detail = json!({
+            "session_key": "codex:long_paths",
+            "tool": "codex",
+            "base_sid": "long_paths",
+            "space": "default",
+            "latest_date": "2026-12-28",
+            "title": "Long session path test",
+            "summary": "",
+            "msg_count": messages.len(),
+            "part_count": 1,
+            "memories": [],
+            "messages": messages,
+        });
+        let handoff = build_session_export(&detail, "handoff", false, 4).unwrap();
+        let txt = handoff["content"].as_str().unwrap();
+        assert!(txt.contains("apps/kernel/src/recent_fix.rs"), "recent path missing: {txt}");
+        assert!(txt.contains("apps/cli/src/new_hook.rs"), "recent path missing: {txt}");
+        assert!(!txt.contains("src/early_01.rs"), "oldest turn-1 path should be evicted once capped at 20: {txt}");
+    }
+
+    #[test]
+    fn t11_handoff_folds_consecutive_polling_heartbeats_and_preserves_substantive_turns() {
+        let messages = vec![
+            json!({"global_index": 1, "part_num": 1, "role": "user", "text": "开始发布 v0.6.238-beta.11"}),
+            json!({"global_index": 2, "part_num": 1, "role": "user", "text": "等待你确认后继续"}),
+            json!({"global_index": 3, "part_num": 1, "role": "assistant", "text": "已触发 publish-linux-draft，开始监控构建。"}),
+            json!({"global_index": 4, "part_num": 1, "role": "assistant", "text": "等待 `linux-only-draft` 完成。"}),
+            json!({"global_index": 5, "part_num": 1, "role": "assistant", "text": "仍在编译中，60 秒后复查。"}),
+            json!({"global_index": 6, "part_num": 1, "role": "assistant", "text": "正在等待定时任务唤醒以复查构建。"}),
+            json!({"global_index": 7, "part_num": 1, "role": "assistant", "text": "仍在排队中，继续轮询。"}),
+            json!({"global_index": 8, "part_num": 1, "role": "assistant", "text": "build-linux-x64 已通过，正在上传产物。"}),
+            json!({"global_index": 9, "part_num": 1, "role": "assistant", "text": "等待 finalize-draft 完成。"}),
+            json!({"global_index": 10, "part_num": 1, "role": "assistant", "text": "仍在运行中，60 秒后复查。"}),
+            json!({"global_index": 11, "part_num": 1, "role": "assistant", "text": "v0.6.238-beta.11 已正式发布并完成客户端升级。"}),
+        ];
+        let detail = json!({
+            "session_key": "antigravity:hb_test",
+            "tool": "antigravity",
+            "base_sid": "hb_test",
+            "space": "default",
+            "latest_date": "2026-12-28",
+            "title": "Heartbeat fold test",
+            "summary": "",
+            "msg_count": messages.len(),
+            "part_count": 1,
+            "memories": [],
+            "messages": messages,
+        });
+        let handoff = build_session_export(&detail, "handoff", false, 4).unwrap();
+        let txt = handoff["content"].as_str().unwrap();
+        assert!(txt.contains("已折叠 #4–#7（4 条等待/轮询状态消息）"), "expected first run folded: {txt}");
+        assert!(txt.contains("已折叠 #9–#10（2 条等待/轮询状态消息）"), "expected second run folded: {txt}");
+        assert!(txt.contains("已折叠 6 条轮询状态"), "expected folded count in heading: {txt}");
+        assert!(txt.contains("等待你确认后继续"), "user turns must never be folded: {txt}");
+        assert!(txt.contains("build-linux-x64 已通过"), "milestone turn must be preserved: {txt}");
+        assert!(txt.contains("v0.6.238-beta.11 已正式发布"), "final turn must be preserved: {txt}");
+        assert!(!is_polling_heartbeat_turn("assistant", "请确认，我等待你的反馈。"));
+        assert_eq!(select_handoff_start_index(&[], &[], 0), 0);
+        let one_msg = vec![json!({"role": "user"})];
+        let one_txt = vec!["hi".to_string()];
+        assert_eq!(select_handoff_start_index(&one_msg, &one_txt, 0), 1);
     }
 
     #[test]

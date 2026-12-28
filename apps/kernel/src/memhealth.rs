@@ -915,6 +915,7 @@ pub(crate) fn corroborate_unverified_on(
 
     let mut promoted = 0usize;
     let mut flags_cleared = 0usize;
+    let has_corr_count = conn.prepare("SELECT corroborated_count FROM memories WHERE 1=0").is_ok();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for p in &promos {
         let grounding = format!(
@@ -937,6 +938,12 @@ pub(crate) fn corroborate_unverified_on(
             )
             .map_err(|e| e.to_string())?
         };
+        if n > 0 && has_corr_count {
+            let _ = tx.execute(
+                "UPDATE memories SET corroborated_count = COALESCE(corroborated_count,0) + 1 WHERE id=?1",
+                [&p.mid],
+            );
+        }
         if n == 0 {
             continue;
         }
@@ -975,6 +982,64 @@ pub(crate) fn corroborate_unverified_on(
         "corroborated": promoted,
         "corroborated_flags_cleared": flags_cleared,
     }))
+}
+
+pub(crate) fn compute_task_metrics(kconn: &Connection) -> serde_json::Value {
+    let has_qlog = kconn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_log' LIMIT 1", [], |_| Ok(true))
+        .unwrap_or(false);
+    if !has_qlog {
+        return serde_json::json!({
+            "total_queries": 0,
+            "repeated_query_clusters": 0,
+            "drilldown_ratio": 0.0,
+        });
+    }
+    let has_col = |col: &str| -> bool {
+        kconn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('query_log') WHERE name=?1",
+                [col],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0
+    };
+    let total_queries: i64 = kconn
+        .query_row("SELECT COUNT(*) FROM query_log", [], |r| r.get(0))
+        .unwrap_or(0);
+    let repeated_query_clusters: i64 = if has_col("query") {
+        kconn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT LOWER(TRIM(COALESCE(query,''))) AS q FROM query_log WHERE TRIM(COALESCE(query,''))!='' GROUP BY q HAVING COUNT(*) >= 3)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let drilldown_queries: i64 = if has_col("kind") {
+        kconn
+            .query_row(
+                "SELECT COUNT(*) FROM query_log WHERE LOWER(COALESCE(kind,'')) IN ('recall_evidence','graph','deep','evidence','detail')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let drilldown_ratio = if total_queries > 0 {
+        ((drilldown_queries as f64 / total_queries as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    serde_json::json!({
+        "total_queries": total_queries,
+        "repeated_query_clusters": repeated_query_clusters,
+        "drilldown_ratio": drilldown_ratio,
+    })
 }
 
 pub(crate) fn memory_health_native() -> Result<serde_json::Value, String> {
@@ -1362,6 +1427,8 @@ pub(crate) fn kg_ensure_union_schema(conn: &Connection) -> Result<(), String> {
         ("src_file", "src_file TEXT DEFAULT ''"),
         ("desc", "desc TEXT DEFAULT ''"),
         ("invalid_at", "invalid_at TEXT NOT NULL DEFAULT ''"),
+        ("valid_from", "valid_from TEXT NOT NULL DEFAULT ''"),
+        ("invalidated_by", "invalidated_by TEXT NOT NULL DEFAULT ''"),
         ("created_by", "created_by TEXT NOT NULL DEFAULT ''"),
         ("updated_by", "updated_by TEXT NOT NULL DEFAULT ''"),
     ] { kg_ensure_column(conn, "kg_relations", col, decl)?; }
@@ -1747,14 +1814,29 @@ pub(crate) fn kg_upsert_relation(conn: &Connection, a: &str, b: &str, rtype: &st
     let rt: String = rtype.trim().to_lowercase().chars().take(32).collect();
     let d: String = desc.chars().take(500).collect();
     let sf: String = src_file.chars().take(120).collect();
-    // ON CONFLICT 而非 REPLACE：语料重抽证实边存在 ≠ 业务上重新生效，invalid_at 不被清
-    conn.execute(
-        "INSERT INTO kg_relations(a,b,type,desc,source,weight,confidence,src_file)
-         VALUES(?,?,?,?,?,?,?,?)
-         ON CONFLICT(a,b,type,source) DO UPDATE SET
-           desc=excluded.desc, weight=excluded.weight,
-           confidence=excluded.confidence, src_file=excluded.src_file",
-        rusqlite::params![a, b, rt, d, source, weight, confidence, sf]).inspect_err(|e| log_event("warn", "db-write", &e.to_string())).ok();
+    let has_valid_from: bool = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='valid_from'", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) > 0;
+    // ON CONFLICT 而非 REPLACE：语料重抽证实边存在 ≠ 业务上重新生效，invalid_at / valid_from 不被清
+    if has_valid_from {
+        conn.execute(
+            "INSERT INTO kg_relations(a,b,type,desc,source,weight,confidence,src_file,valid_from)
+             VALUES(?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(a,b,type,source) DO UPDATE SET
+               desc=excluded.desc, weight=excluded.weight,
+               confidence=excluded.confidence, src_file=excluded.src_file",
+            rusqlite::params![a, b, rt, d, source, weight, confidence, sf, now_utc()],
+        ).inspect_err(|e| log_event("warn", "db-write", &e.to_string())).ok();
+    } else {
+        conn.execute(
+            "INSERT INTO kg_relations(a,b,type,desc,source,weight,confidence,src_file)
+             VALUES(?,?,?,?,?,?,?,?)
+             ON CONFLICT(a,b,type,source) DO UPDATE SET
+               desc=excluded.desc, weight=excluded.weight,
+               confidence=excluded.confidence, src_file=excluded.src_file",
+            rusqlite::params![a, b, rt, d, source, weight, confidence, sf],
+        ).inspect_err(|e| log_event("warn", "db-write", &e.to_string())).ok();
+    }
 }
 
 /// v8 单库化：kg_relations 归一为 kernel.db 单表，失效一条 UPDATE 同时写 invalid_at+updated_by（协作留痕）。
@@ -1794,6 +1876,17 @@ pub(crate) fn kg_invalidate(a: &str, b: &str, rtype: &str, reason: &str, actor: 
         rusqlite::params![now_utc(), actor, a, b, rtype]).map_err(|e| {
             log_event("warn", "kg-invalidate", &format!("UPDATE 失败: {e}")); e }).unwrap_or(0);
     if n > 0 {
+        if !reason.trim().is_empty() {
+            let has_ib: bool = conn
+                .query_row("SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='invalidated_by'", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0) > 0;
+            if has_ib {
+                let _ = conn.execute(
+                    "UPDATE kg_relations SET invalidated_by=?1 WHERE a=?2 AND b=?3 AND type=?4 AND invalidated_by=''",
+                    rusqlite::params![reason.trim(), a, b, rtype],
+                );
+            }
+        }
         conn.execute("INSERT OR REPLACE INTO kg_meta(key,value) VALUES('graph_version',?)",
             [uuid_v4()]).inspect_err(|e| log_event("warn", "db-write", &e.to_string())).ok();
         let mc = mem_db();
@@ -1827,10 +1920,39 @@ fn kg_system_prompt(extra: &str) -> String {
     prompt
 }
 
+/// Build KG extraction system prompt constrained by `ontology.json` entity_types & relation keys.
+pub(crate) fn kg_system_prompt_with_ontology(extra: &str, onto: &serde_json::Value) -> String {
+    let mut prompt = kg_system_prompt(extra);
+    let etypes: Vec<&str> = onto["entity_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if !etypes.is_empty() {
+        prompt.push_str(&format!(" 优先使用本体实体类型：[{}]。", etypes.join("/")));
+    }
+    let rels: Vec<&str> = onto["relations"]
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if !rels.is_empty() {
+        prompt.push_str(&format!(" 优先使用本体关系词：[{}]。", rels.join("/")));
+    }
+    prompt
+}
+
 #[test]
 fn graph_prompt_extensions_are_optional() {
     assert_eq!(kg_system_prompt(" ,invalid,type!"), KG_EXTRACT_SYS);
     assert!(kg_system_prompt(" NOTE,DATA_SET ").ends_with(" 可选实体类型：NOTE。 可选实体类型：DATA_SET。"));
+    let onto = serde_json::json!({
+        "entity_types": ["SERVICE", "RULE"],
+        "relations": {"DEPENDS_ON": {}, "GUARDS": {}}
+    });
+    let p = kg_system_prompt_with_ontology("", &onto);
+    assert!(p.contains("SERVICE/RULE"));
+    assert!(p.contains("DEPENDS_ON"));
 }
 
 pub(crate) fn kg_extract_user(seg: &str) -> String {
@@ -1863,7 +1985,8 @@ pub(crate) fn kg_chat_extract(seg: &str) -> Result<serde_json::Value, LlmSendErr
 fn kg_chat_extract_with<F, G>(seg: &str, first: F, rescue: G) -> Result<serde_json::Value, LlmSendError>
 where F: Fn(&str, &str, i64) -> Result<String, LlmSendError>,
       G: Fn(&str, &str, i64) -> Option<serde_json::Value> {
-    let sys = kg_system_prompt(&std::env::var("ST_KG_EXTRA_TYPES").unwrap_or_default());
+    let onto = crate::kg::load_ontology();
+    let sys = kg_system_prompt_with_ontology(&std::env::var("ST_KG_EXTRA_TYPES").unwrap_or_default(), &onto);
     let instruction = format!("{sys}\n只输出 JSON，不要输出任何其他文字、注释或代码块标记。");
     let out = first(&instruction, &kg_extract_user(seg), KG_EXTRACT_MAX_TOKENS)?;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) {
@@ -6640,5 +6763,39 @@ mod exp_t8_crystal_bucket_tests {
         for path in ["/api/v2/crystals/buckets/rebuild", "/api/v2/crystals/legacy"] {
             assert!(!crate::auth::identity_api_allowed(&Method::POST, path), "{path} 不得对身份密钥开放");
         }
+    }
+
+    #[test]
+    fn t32_kg_upsert_populates_and_preserves_valid_from() {
+        let conn = Connection::open_in_memory().unwrap();
+        kg_ensure_union_schema(&conn).unwrap();
+        kg_upsert_relation(&conn, "svc_a", "svc_b", "DEPENDS_ON", "d1", "doc", 1.0, 1.0, "a.md");
+        let vf1: String = conn.query_row(
+            "SELECT valid_from FROM kg_relations WHERE a='svc_a' AND b='svc_b'", [], |r| r.get(0)
+        ).unwrap();
+        assert!(!vf1.is_empty(), "valid_from should be populated on insert");
+        conn.execute("UPDATE kg_relations SET valid_from='2025-01-01T00:00:00Z' WHERE a='svc_a'", []).unwrap();
+        kg_upsert_relation(&conn, "svc_a", "svc_b", "DEPENDS_ON", "d2", "doc", 2.0, 1.0, "a.md");
+        let vf2: String = conn.query_row(
+            "SELECT valid_from FROM kg_relations WHERE a='svc_a' AND b='svc_b'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(vf2, "2025-01-01T00:00:00Z", "valid_from must be preserved on re-extraction");
+    }
+
+    #[test]
+    fn t23_compute_task_metrics_uses_kind_column() {
+        let k = Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE query_log(id INTEGER PRIMARY KEY, ts TEXT, user TEXT, query TEXT, kind TEXT);
+             INSERT INTO query_log VALUES
+               (1, '2026-12-28T00:00:00Z', 'owner', 'flat index', 'memory'),
+               (2, '2026-12-28T00:01:00Z', 'owner', 'Flat Index', 'memory'),
+               (3, '2026-12-28T00:02:00Z', 'owner', 'flat index ', 'recall_evidence'),
+               (4, '2026-12-28T00:03:00Z', 'owner', 'kg path', 'graph');",
+        ).unwrap();
+        let m = compute_task_metrics(&k);
+        assert_eq!(m["total_queries"], 4);
+        assert_eq!(m["repeated_query_clusters"], 1);
+        assert_eq!(m["drilldown_ratio"], 0.5);
     }
 }

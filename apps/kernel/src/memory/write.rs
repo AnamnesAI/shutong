@@ -18,6 +18,28 @@ use crate::log::log_event;
 use crate::obs::{blob_to_vec, cosine, uuid_v4, vec_to_blob, Embedder};
 use crate::util::{mem_db_raw, row_ok};
 
+pub(crate) fn validate_source_kind(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "" => Ok(""),
+        "human_explicit" => Ok("human_explicit"),
+        "agent_experience" => Ok("agent_experience"),
+        "tool_trace" => Ok("tool_trace"),
+        "llm_inferred" => Ok("llm_inferred"),
+        other => Err(format!(
+            "invalid source_kind '{other}': expected human_explicit|agent_experience|tool_trace|llm_inferred"
+        )),
+    }
+}
+
+pub(crate) fn source_kind_trust_rank(kind: &str) -> u8 {
+    match kind.trim() {
+        "human_explicit" => 3,
+        "agent_experience" | "tool_trace" | "" => 2,
+        "llm_inferred" => 1,
+        _ => 1,
+    }
+}
+
 pub(crate) fn remember_core(
     emb: &mut Embedder,
     content: &str,
@@ -539,5 +561,15 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
             .unwrap();
         assert_eq!((km, ob), (1, 1), "kernel.db 镜像与 outbox 须完整保留");
+    }
+
+    #[test]
+    fn t22_source_kind_validation_and_trust_rank() {
+        assert_eq!(validate_source_kind("").unwrap(), "");
+        assert_eq!(validate_source_kind(" agent_experience ").unwrap(), "agent_experience");
+        assert_eq!(validate_source_kind("tool_trace").unwrap(), "tool_trace");
+        assert!(validate_source_kind("unknown_src").is_err());
+        assert!(source_kind_trust_rank("human_explicit") > source_kind_trust_rank("agent_experience"));
+        assert!(source_kind_trust_rank("agent_experience") > source_kind_trust_rank("llm_inferred"));
     }
 }

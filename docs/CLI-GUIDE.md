@@ -705,7 +705,7 @@ st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多�
 | doc-write | write_document | POST /api/write_document | 仅 lib 卷放行；远程写走此工具 |
 | doc-link / doc-unlink | doc_link_supplement | POST /api/doc_supplement | action=register/unregister 对应两命令 |
 | sessions scan | scan_sessions、session_search | GET /api/session_scan | 同端点两工具名；身份作用域内 file 脱敏只留文件名 |
-| sessions search / status | search_sessions | GET /api/v2/sessions/search、/status | 消息级 FTS5 + 中文分词全文检索与索引状态，严格按授权空间过滤 |
+| sessions search / status / export | search_sessions | GET /api/v2/sessions/search、/status、/export | 消息级 FTS5 + 中文分词全文检索、索引状态与会话导出（远程经 `export_key` 导出 `handoff`/`md`/`json`），严格按授权空间过滤 |
 | sessions import | import_session | POST /api/session_import | 身份作用域内会话块落授权空间（SCOPED） |
 | hook（远端形态） | context_bundle、search_work_memory、upload_session | 经 /mcp tools/call | 三钩子远端分流通道；SessionStart/Stop 均透传宿主 `cwd` 按路由表选空间 |
 | queue list | queue_jobs | GET /api/queue | 运维面无空间归属：身份作用域内 MCP 面拒（UNSUPPORTED） |

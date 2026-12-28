@@ -3249,9 +3249,23 @@ pub(crate) async fn briefing_api(headers: axum::http::HeaderMap, uri: axum::http
         .unwrap_or_else(|e| (format!("# 简报读取异常\n\n工作线程异常: {e}"), vec![]));
         return Json(serde_json::json!({"briefing": b, "briefing_notes": notes}));
     }
-    let b = tokio::task::spawn_blocking(latest_briefing).await
-        .unwrap_or_else(|e| format!("# 简报读取异常\n\n工作线程异常: {e}"));
-    Json(serde_json::json!({"briefing": b}))
+    let (b, metrics) = tokio::task::spawn_blocking(|| {
+        let txt = latest_briefing();
+        let kdb = crate::conn::kernel_db();
+        let tm = if Path::new(&kdb).exists() {
+            Connection::open_with_flags(
+                &kdb,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map(|c| crate::memhealth::compute_task_metrics(&c))
+            .unwrap_or_else(|_| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
+        (txt, tm)
+    }).await
+    .unwrap_or_else(|e| (format!("# 简报读取异常\n\n工作线程异常: {e}"), serde_json::json!({})));
+    Json(serde_json::json!({"briefing": b, "task_metrics": metrics}))
 }
 
 // ═══ 审计修复：pending_resolve 矛盾口径 + artifact source_refs 假值 ═══

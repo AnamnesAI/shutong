@@ -1819,7 +1819,22 @@ pub(crate) fn init_empty_storage() {
            id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, created_at TEXT DEFAULT '');
          CREATE TABLE IF NOT EXISTS adjudication_plans(
            plan_id TEXT PRIMARY KEY, mem_a TEXT, mem_b TEXT, action TEXT,
-           note TEXT, created_at TEXT);",
+           note TEXT, created_at TEXT);
+         CREATE TABLE IF NOT EXISTS session_handoffs(
+           id TEXT PRIMARY KEY,
+           space_id TEXT NOT NULL DEFAULT 'default',
+           cwd TEXT NOT NULL DEFAULT '',
+           from_tool TEXT NOT NULL DEFAULT '',
+           session_key TEXT NOT NULL DEFAULT '',
+           title TEXT NOT NULL DEFAULT '',
+           payload_md TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'pending',
+           created_at TEXT NOT NULL,
+           claimed_at TEXT NOT NULL DEFAULT '',
+           claimed_by TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_handoffs_lookup
+           ON session_handoffs(status, space_id, created_at DESC);",
     ).expect("初始化 memory schema");
 
     // v5（memory.db 侧）：spaces 表 + memories.space_id
@@ -1860,6 +1875,8 @@ pub(crate) fn init_empty_storage() {
         ("hit_count", "ALTER TABLE memories ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0;"),
         ("last_accessed_at", "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT NOT NULL DEFAULT '';"),
         ("scope", "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT '';"),
+        ("source_kind", "ALTER TABLE memories ADD COLUMN source_kind TEXT NOT NULL DEFAULT '';"),
+        ("corroborated_count", "ALTER TABLE memories ADD COLUMN corroborated_count INTEGER NOT NULL DEFAULT 0;"),
     ] {
         let has: i64 = memory.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name=?1",

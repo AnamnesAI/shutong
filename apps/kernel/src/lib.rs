@@ -1393,6 +1393,52 @@ pub(crate) async fn serve() {
         Json(v)
     }
 
+    /// Format a structured skill candidate JSON into Markdown with Triggers, Preconditions, Steps, and Verification.
+    pub(crate) fn format_structured_skill_md(cand: &serde_json::Value) -> Option<String> {
+        let name = cand["name"].as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let triggers = cand["triggers"]
+            .as_str()
+            .or_else(|| cand["trigger"].as_str())
+            .unwrap_or("")
+            .trim();
+        let preconditions = cand["preconditions"].as_str().unwrap_or("").trim();
+        let steps: Vec<&str> = cand["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .collect();
+        if steps.is_empty() {
+            return None;
+        }
+        let verification = cand["verification"].as_str().unwrap_or("").trim();
+        let mut lines = vec![format!("# {name}"), String::new()];
+        if !triggers.is_empty() {
+            lines.push("## Triggers".to_string());
+            lines.push(triggers.to_string());
+            lines.push(String::new());
+        }
+        if !preconditions.is_empty() {
+            lines.push("## Preconditions".to_string());
+            lines.push(preconditions.to_string());
+            lines.push(String::new());
+        }
+        lines.push("## Steps".to_string());
+        for (i, s) in steps.iter().enumerate() {
+            lines.push(format!("{}. {s}", i + 1));
+        }
+        lines.push(String::new());
+        if !verification.is_empty() {
+            lines.push("## Verification".to_string());
+            lines.push(verification.to_string());
+            lines.push(String::new());
+        }
+        Some(lines.join("\n"))
+    }
+
     // model_test_api 已迁至 apps/kernel/src/http/model_test.rs
     // ═══ skill_discover + wiki_gen（LLM 管线收尾）═══
     async fn skill_discover_api() -> Json<serde_json::Value> {
@@ -1436,7 +1482,7 @@ pub(crate) async fn serve() {
             "你是流程发现器。从工作记忆中识别出团队反复执行但从未写成文档的操作流程/方法论，\n\
              提炼为可复用技能候选。要求：①步骤化（3-8步）②有明确触发场景③是可教的流程而非一条知识点。\n\
              已有技能（不要重复）：{existing_str}\n\
-             输出JSON数组：[{{\"name\": \"技能名\", \"trigger\": \"什么时候用\", \"steps\": [\"步骤1\"], \"confidence\": 0.8}}]。\n\
+             输出JSON数组：[{{\"name\": \"技能名\", \"triggers\": \"什么时候用\", \"preconditions\": \"前置条件\", \"steps\": [\"步骤1\"], \"verification\": \"验收标准\", \"confidence\": 0.8}}]。\n\
              没有值得提炼的就返回空数组——宁缺毋滥。");
         let listing_t: String = listing.chars().take(3500).collect();
         let r = llm_chat("你是技能发现器，输出纯 JSON 数组。", &format!("近期工作记忆与知识结晶：\n{listing_t}\n\n{prompt}"), 1600).await;
@@ -1447,6 +1493,21 @@ pub(crate) async fn serve() {
                     .as_ref().and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 let out: Vec<serde_json::Value> = arr.into_iter()
                     .filter(|c| c["name"].as_str().map(|n| !existing.contains(&n.to_string())).unwrap_or(false))
+                    .map(|mut c| {
+                        if c.get("trigger").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                            if let Some(t) = c.get("triggers").cloned() {
+                                c["trigger"] = t;
+                            }
+                        } else if c.get("triggers").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                            if let Some(t) = c.get("trigger").cloned() {
+                                c["triggers"] = t;
+                            }
+                        }
+                        if let Some(md) = format_structured_skill_md(&c) {
+                            c["markdown"] = serde_json::json!(md);
+                        }
+                        c
+                    })
                     .collect();
                 Json(serde_json::Value::Array(out))
             }
@@ -1680,6 +1741,8 @@ pub(crate) async fn serve() {
         .route("/api/v2/sessions/rename", post(session_index::session_v2_rename_api))
         .route("/api/v2/sessions/delete", post(session_index::session_v2_delete_api))
         .route("/api/v2/sessions/sync_meta", post(session_index::sessions_v2_sync_meta_api))
+        .route("/api/v2/handoffs/emit", post(http::sessions::handoff_emit_api))
+        .route("/api/v2/handoffs/claim", post(http::sessions::handoff_claim_api))
         .route("/api/v2/sessions/{key}", get(session_index::session_v2_detail_api))
         .route("/api/v2/thread-messages/distill/preview", post(thread_distill_preview_api))
         .route("/api/v2/thread-messages/distill/apply", post(thread_distill_apply_api))
