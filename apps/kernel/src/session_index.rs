@@ -1524,7 +1524,7 @@ fn load_session_row(conn: &Connection, session_key: &str) -> Option<SessionRow> 
     .ok()
 }
 
-fn query_session_detail(
+pub(crate) fn query_session_detail(
     conn: &Connection,
     inbox: &Path,
     key_or_file: &str,
