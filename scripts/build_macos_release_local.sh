@@ -207,7 +207,7 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   echo "Shutong.app bundle missing after cargo tauri build (exit=$TAURI_BUILD_RC)" >&2
   exit 1
 fi
-DMG_SRC="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*${VERSION}*.dmg" 2>/dev/null | head -n 1 || true)"
+DMG_SRC="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -type f -name "*${VERSION}*.dmg" ! -name 'rw.*' 2>/dev/null | head -n 1 || true)"
 if [[ "$TAURI_BUILD_RC" -ne 0 ]]; then
   if [[ -z "$DMG_SRC" || ! -f "$DMG_SRC" ]] && grep -qE 'bundle_dmg\.sh|-1712|AppleEvent|osascript' "$TAURI_LOG"; then
     ARCH="$(uname -m)"
@@ -215,13 +215,25 @@ if [[ "$TAURI_BUILD_RC" -ne 0 ]]; then
       arm64) DMG_ARCH="aarch64" ;;
       *) DMG_ARCH="$ARCH" ;;
     esac
-    echo "WARN: cargo tauri dmg bundler failed in headless session (exit=$TAURI_BUILD_RC). Falling back to hdiutil create."
     mkdir -p "$BUNDLE_DIR/dmg"
     DMG_STAGE="$(mktemp -d "$OUT_DIR/dmg-stage.XXXXXX")"
     cp -R "$APP_BUNDLE" "$DMG_STAGE/Shutong.app"
     ln -s /Applications "$DMG_STAGE/Applications"
     DMG_SRC="$BUNDLE_DIR/dmg/Shutong_${VERSION}_${DMG_ARCH}.dmg"
-    hdiutil create -volname "Shutong" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_SRC"
+    if [[ -e "$DMG_SRC" || -L "$DMG_SRC" ]]; then
+      mv "$DMG_SRC" "$OUT_DIR/prev-dmg.$$.dmg"
+    fi
+    DISKUTIL_HELP=""
+    if command -v diskutil >/dev/null 2>&1; then
+      DISKUTIL_HELP="$(diskutil image create from --help 2>/dev/null || true)"
+    fi
+    if [[ "$DISKUTIL_HELP" == *"diskutil image create from"* && "$DISKUTIL_HELP" == *"--volumeName"* ]]; then
+      echo "WARN: cargo tauri dmg bundler failed in headless session (exit=$TAURI_BUILD_RC). Falling back to diskutil image create from."
+      diskutil image create from --format UDZO --volumeName "Shutong" "$DMG_STAGE" "$DMG_SRC"
+    else
+      echo "WARN: cargo tauri dmg bundler failed in headless session (exit=$TAURI_BUILD_RC). Falling back to hdiutil create."
+      hdiutil create -volname "Shutong" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_SRC"
+    fi
   else
     echo "cargo tauri build failed (exit=$TAURI_BUILD_RC); see $TAURI_LOG" >&2
     exit "$TAURI_BUILD_RC"
