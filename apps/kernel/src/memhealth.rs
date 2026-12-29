@@ -2061,18 +2061,32 @@ pub(crate) fn kg_extract_segments(path: &std::path::Path) -> Result<KgFileOut, S
     kg_extract_segments_until(path, None)
 }
 
+/// Prepare bounded KG extraction segments from raw file text, compacting bulky tool logs
+/// in-memory before slicing into <=3 segments of 8000 chars.
+pub(crate) fn kg_prepare_extract_segments(raw_file_text: &str) -> Vec<String> {
+    let (_, body) = parse_frontmatter(raw_file_text);
+    let body = body.trim();
+    if body.chars().count() < 80 {
+        return vec![];
+    }
+    let compacted = crate::session_index::offload_bulky_text_for_llm(body, 1);
+    let chars: Vec<char> = compacted.chars().collect();
+    let total = chars.len().min(8000 * 3);
+    (0..total)
+        .step_by(8000)
+        .map(|i| chars[i..(i + 8000).min(total)].iter().collect())
+        .collect()
+}
+
 /// 段间软时限版：deadline=Some 时每段开跑前判断，到点返回带
 /// KG_SOFT_DEADLINE_MARK 前缀的 Err（调用方据此 truncated 收尾、本文件不落账）；None 行为不变。
 pub(crate) fn kg_extract_segments_until(path: &std::path::Path,
     deadline: Option<std::time::Instant>) -> Result<KgFileOut, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败: {e}"))?;
-    let (_, body) = parse_frontmatter(&text);
-    let body = body.trim();
-    if body.chars().count() < 80 { return Ok(KgFileOut { entities: vec![], relations: vec![] }); }
-    let chars: Vec<char> = body.chars().collect();
-    let total = chars.len().min(8000 * 3);
-    let segs: Vec<String> = (0..total).step_by(8000)
-        .map(|i| chars[i..(i + 8000).min(total)].iter().collect()).collect();
+    let segs = kg_prepare_extract_segments(&text);
+    if segs.is_empty() {
+        return Ok(KgFileOut { entities: vec![], relations: vec![] });
+    }
     let mut entities: Vec<String> = vec![];
     let mut relations: Vec<(String, String)> = vec![];
     let mut llm_ok = 0usize;
@@ -5100,6 +5114,31 @@ mod t_fix7_kg_budget_reason_tests {
         assert!(err.contains("全段无响应"), "发出但失败须保留原死信文案: {err}");
         assert!(!err.contains("预算"), "HTTP 失败与预算无关，不得点名预算: {err}");
         assert!(!err.starts_with(KG_LLM_UNAVAILABLE_PREFIX), "HTTP 5xx 非供应商级，不得整轮中止: {err}");
+    }
+
+    #[test]
+    fn t51_kg_prepare_extract_segments_offloads_bulky_tool_logs() {
+        let mut lines = vec!["Compiling shutong-kernel v0.6.238".to_string()];
+        for i in 1..=130 {
+            if i == 55 {
+                lines.push("error[E0308]: mismatched types in memhealth.rs".to_string());
+            } else {
+                lines.push(format!("   info line {i}: verbose build output padding to exceed 10000 characters easily"));
+            }
+        }
+        lines.push("exit code: 101".to_string());
+        let raw = format!("---\ntype: session\n---\n\n## 🤖 Assistant\n{}\n", lines.join("\n"));
+        assert!(raw.chars().count() > 8000);
+        let segs = kg_prepare_extract_segments(&raw);
+        assert_eq!(segs.len(), 1, "compacted log should fit in a single segment: {}", segs.len());
+        assert!(segs[0].contains("[Tool output offloaded:"));
+        assert!(segs[0].contains("error[E0308]"));
+        assert!(segs[0].chars().count() < 1500);
+
+        let prose = "---\ntype: doc\n---\n\n".to_string() + &"This is normal architectural prose describing the memory kernel. ".repeat(3);
+        let prose_segs = kg_prepare_extract_segments(&prose);
+        assert_eq!(prose_segs.len(), 1);
+        assert!(!prose_segs[0].contains("[Tool output offloaded:"));
     }
 }
 
