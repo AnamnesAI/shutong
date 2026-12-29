@@ -31,7 +31,7 @@ fn bridge_client(timeout_secs: u64) -> &'static reqwest::blocking::Client {
 pub const TOOLS: &[(&str, &str, &str)] = &[
     ("search_work_memory", "POST /api/search", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"检索查询（必填，空串/纯空白 400；模型缺失降级 503）"},"top_n":{"type":"integer","description":"返回条数（缺省 5，钳制 1-100；kind=all 时两车道各至多 top_n，trim 时为总数上限）"},"mode":{"type":"string","enum":["hybrid","vector","bm25","deep"],"description":"检索模式（缺省 hybrid；deep=记忆管道深检索，chunks 车道按 hybrid）"},"kind":{"type":"string","enum":["chunk","memory","all"],"description":"检索面（缺省 chunk=只搜语料块；memory=记忆混合；all=记忆在前语料在后）"},"graph_lanes":{"type":"string","enum":["off"],"description":"关图谱扩展路（缺省开）"},"log":{"type":"boolean","description":"写访问日志（缺省 true；评测确定性传 false）"},"fresh":{"type":"boolean","description":"用 freshness 衰减（缺省 true；评测确定性传 false）"},"deep_rerank":{"type":"boolean","description":"deep 精排（缺省 false）"},"space":{"type":"string","description":"空间过滤（缺省全空间）"},"event_from":{"type":"string","description":"事件窗起点 YYYY-MM-DD"},"event_to":{"type":"string","description":"事件窗终点 YYYY-MM-DD"},"params":{"type":"object","description":"融合参数覆盖（如 lane_k；坏参 400）"},"trim":{"type":"boolean","description":"瘦身模式（缺省 false）：截正文 200 字并带 text_truncated:true；两车道各保底一半名额，余量双向互让——回填对方可占满 top_n；未命中≠库中无关——换关键词或去 trim 复核"},"timing":{"type":"boolean","description":"耗时对象（缺省 false）"},"mrl":{"type":"integer","description":"MRL 截断维实验参数（如 512）"}},"example":{"query":"检索词","top_n":5,"mode":"hybrid","kind":"all"}}"#),
     ("recall_memory", "GET /api/memories", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间过滤（缺省全空间）"}},"example":{}}"#),
-    ("remember", "POST /api/remember", r#"{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"记忆正文（必填，空串报错；cosine≥0.92 判重拒写 duplicate，重试无用——换措辞或加细节）"},"title":{"type":"string","description":"标题（缺省取正文前 40 字）"},"type":{"type":"string","enum":["fact","decision","lesson","procedure","preference","plan","context"],"description":"记忆类型（缺省 fact）"},"importance":{"type":"number","description":"重要性 0-1（缺省 0.5）"},"event_date":{"type":"string","description":"事件日期 YYYY-MM-DD（事件发生日；缺省不记）"},"valid_until":{"type":"string","description":"有效期至 YYYY-MM-DD（环境事实建议给，到期挂复核票）"},"space":{"type":"string","description":"目标空间（身份作用域内注入授权空间）"},"author":{"type":"string","description":"作者归因覆盖（声明性；缺省=通道身份，响应回显生效 owner）"}},"example":{"content":"结论文本","title":"标题","type":"fact","importance":0.5,"event_date":"2026-10-11"}}"#),
+    ("remember", "POST /api/remember", r#"{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"记忆正文（必填，空串报错；cosine≥0.92 判重拒写 duplicate，重试无用——换措辞或加细节）"},"title":{"type":"string","description":"标题（缺省取正文前 40 字）"},"type":{"type":"string","enum":["fact","decision","lesson","procedure","preference","plan","context"],"description":"记忆类型（缺省 fact）"},"importance":{"type":"number","description":"重要性 0-1（缺省 0.5）"},"event_date":{"type":"string","description":"事件日期 YYYY-MM-DD（事件发生日；缺省不记）"},"valid_until":{"type":"string","description":"有效期至 YYYY-MM-DD（环境事实建议给，到期挂复核票）"},"space":{"type":"string","description":"目标空间（身份作用域内注入授权空间）"},"author":{"type":"string","description":"作者归因覆盖（声明性；缺省=通道身份，响应回显生效 owner）"},"source_kind":{"type":"string","enum":["human_explicit","agent_experience","tool_trace","llm_inferred"],"description":"来源信任层（缺省空=中性；human_explicit 最高，llm_inferred 最低）"}},"example":{"content":"结论文本","title":"标题","type":"fact","importance":0.5,"event_date":"2026-10-11"}}"#),
     // C2 走查 F1 同步：title 描述声明 kb:true 必填门槛（内核 handler 已前置守卫）
     // 补 space 参数透传——身份作用域内分发层注入授权
     // 空间（缺省注入首个授权空间，非 default 硬编码），新卷 chunks.space_id 落注入
@@ -116,7 +116,7 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("claims_check", "POST /api/claims_check", r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"主张文本（必填，空串报错；缺省管道逐条候选记忆调 LLM 判定，消耗配额；句级单次 LLM 更省）"},"sentences":{"type":"boolean","description":"句级管道（缺省 false）；缺省=数组逐条裁定，句级={sentences,counts,verdict}"},"llm":{"type":"boolean","description":"句级用 LLM 判定（缺省 false）"},"space":{"type":"string","description":"候选记忆空间过滤（两条管道均支持 space）"}},"example":{"text":"主张文本","sentences":true}}"#),
     ("memory_relation_suggest", "POST /api/v2/links/suggest", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"记忆 id（须有向量镜像，否则报记忆不存在）"},"top":{"type":"integer","description":"建议条数（缺省 3，钳 1-10）"}},"example":{"id":"记忆id","top":3}}"#),
     ("ingest_corpus", "POST /api/ingest", r#"{"type":"object","properties":{"dir":{"type":"string","description":"摄取目录路径（缺省 inbox；目录不存在报错）"}},"example":{"dir":"inbox"}}"#),
-    ("fs_find", "GET /api/v2/fs", r#"{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":["ls","cat","grep","recall","find"],"description":"ls/cat=读写路径；grep/recall=查询；find=按类型/日期过滤"},"path":{"type":"string","description":"ls/cat 的记忆树路径，如 /memories/{id}"},"q":{"type":"string","description":"grep/recall 查询词（必填；recall=结构化子串检索）"},"limit":{"type":"integer","description":"条数（缺省 20，钳 1-50）"},"type":{"type":"string","enum":["memory","crystal","entity"],"description":"类型过滤（entity 须配 mentions）"},"label":{"type":"string","description":"过滤词（按类型匹配标签/标题）"},"since":{"type":"string","description":"起始 YYYY-MM-DD"},"until":{"type":"string","description":"截止 YYYY-MM-DD"},"mentions":{"type":"string","description":"提及过滤（type=entity 必填）"}},"example":{"op":"find","type":"memory","label":"","since":"2026-09-01","limit":20}}"#),
+    ("fs_find", "GET /api/v2/fs", r#"{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":["ls","cat","grep","recall","find"],"description":"ls/cat=读写路径；grep/recall=查询；find=按类型/日期过滤"},"path":{"type":"string","description":"ls/cat 的记忆树路径，如 /memories/{id}"},"q":{"type":"string","description":"grep/recall 查询词（必填；recall=结构化子串检索）"},"limit":{"type":"integer","description":"条数（缺省 20，钳 1-50）"},"type":{"type":"string","enum":["memory","crystal","entity"],"description":"类型过滤（entity 须配 mentions）"},"label":{"type":"string","description":"过滤词（按类型匹配标签/标题）"},"since":{"type":"string","description":"起始 YYYY-MM-DD"},"until":{"type":"string","description":"截止 YYYY-MM-DD"},"mentions":{"type":"string","description":"提及过滤（type=entity 必填）"},"prefix":{"type":"string","description":"find 字面量前缀过滤（按空间/标题/实体名匹配，% 与 _ 按字面转义）"}},"example":{"op":"find","type":"memory","label":"","since":"2026-09-01","limit":20}}"#),
     ("fs_write", "POST /api/v2/fs", r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"白名单路径 /memories/{id}（写闸默认关，须 ST_FS_WRITE=1 开启）"},"body":{"type":"string","description":"新正文（body/title/labels 至少一项）"},"title":{"type":"string","description":"新标题（缺省沿用）"},"labels":{"type":"string","description":"新标签（缺省沿用）"}},"example":{"path":"/memories/{id}","body":"新正文","title":"标题","labels":"标签"}}"#),
     // 远端 SessionStart 钩子上下文通道（GET → viewer 只读自动放行）。
     // （审计 ）：space 缺省如实声明 default（端点 缺省即 default 非「全空间」，
@@ -2980,8 +2980,8 @@ mod u2_profile_slim_tests {
     /// 红线与双时间轴语义）；其余 ≤650。总量 ≤13,500（改前基线 15,874）。
     /// 原则：description 必保参数含义/缺省值/条件必填/格式/一条关键约束，只删机制注记。
     const CAP_SEARCH_WORK_MEMORY: usize = 1400;
-    const CAP_FS_FIND: usize = 800;
-    const CAP_REMEMBER: usize = 800;
+    const CAP_FS_FIND: usize = 900;
+    const CAP_REMEMBER: usize = 1000;
     const CAP_SEARCH_SESSIONS: usize = 1050;
     const CAP_DEFAULT: usize = 650;
     /// upload_session 新增可选 cwd（+59 字，合计 13,528），
@@ -2990,7 +2990,8 @@ mod u2_profile_slim_tests {
     /// 与 remember 新增可选 valid_until（76 字），合计 14,092，按同原则上调至 14,100。
     /// Session V2 Phase 2A：search_sessions 入表，总量上限上调至 14,900。
     /// T1.1: expose export_key/format/redact/recent on search_sessions, raising cap to 15,200.
-    const CAP_TOTAL: usize = 15_200;
+    /// T5.2: expose source_kind on remember and prefix on fs_find, raising cap to 15,600.
+    const CAP_TOTAL: usize = 15_600;
 
     /// 去掉所有 description 键后的 schema 全量 canonical 串（工具名+\u{1}+JSON+\n 逐工具拼接）。
     /// serde_json Map=BTreeMap：to_string 键序稳定，哈希跨平台可复现。
@@ -3057,6 +3058,21 @@ mod u2_profile_slim_tests {
         assert!(total <= CAP_TOTAL,
             "53 工具 inputSchema 合计 {total} 字符超上限（U2 总量锚；Session V2 2A 因新增 \
              search_sessions 上调，见 CAP_TOTAL 注释）");
+    }
+
+    #[test]
+    fn t52_remember_source_kind_and_fs_find_prefix_declared() {
+        let (_, _, rem_raw) = TOOLS.iter().find(|t| t.0 == "remember").unwrap();
+        let rem: Value = serde_json::from_str(rem_raw).unwrap();
+        let sk_enum = rem["properties"]["source_kind"]["enum"].as_array().unwrap();
+        assert_eq!(
+            sk_enum.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>(),
+            ["human_explicit", "agent_experience", "tool_trace", "llm_inferred"]
+        );
+
+        let (_, _, fs_raw) = TOOLS.iter().find(|t| t.0 == "fs_find").unwrap();
+        let fs: Value = serde_json::from_str(fs_raw).unwrap();
+        assert_eq!(fs["properties"]["prefix"]["type"], "string");
     }
 
     /// core 档恰含约定 8 工具、顺序同 TOOLS；CORE_PROFILE_TOOLS 常量与清单一致
@@ -3156,7 +3172,7 @@ mod u2 {
     /// Session V2 Phase 2A更新：search_sessions 入表（0x791feefbdff9ce19）。
     /// OSS 开源示例脱敏更新：example ticket 与 note 改用通用占位（0x2e3768e3de9744f0）。
     /// T1.1: search_sessions exposes export_key/format/redact/recent (0x6cf0f899dd668ed7).
-    pub const STRUCT_HASH: u64 = 0x6cf0f899dd668ed7;
+    pub const STRUCT_HASH: u64 = 0x86242248bd2eac38;
 }
 
 // ═══ ：scope_caller 纯函数 + 分发链注入测试 ═══

@@ -53,8 +53,8 @@
 
 `crates/shutong-client/src/mcp_tools.rs` 内的单测 `u2_schema_structure_hash_anchor` 对去除了 `description` 文本后的 53 个工具 JSON Schema（`required`、参数名、枚举值、类型、`example`）计算确定性哈希，用于防止无意破坏工具调用契约：
 
-- 当前 `u2::STRUCT_HASH`：**`0x6cf0f899dd668ed7`**
-- 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,400、`fs_find` ≤ 800、`remember` ≤ 800、`search_sessions` ≤ 1,050），53 个工具总计不超过预设预算上限。
+- 当前 `u2::STRUCT_HASH`：**`0x86242248bd2eac38`**
+- 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,400、`fs_find` ≤ 900、`remember` ≤ 1,000、`search_sessions` ≤ 1,050），53 个工具总计不超过预设预算上限。
 
 ---
 
@@ -71,7 +71,7 @@
 | `context_pack` | `POST /api/v2/context/pack` | `SCOPED` | 按查询、diff 文本或工单号打包相关规则、记忆与图谱邻域 |
 | `context_bundle` | `GET /api/v2/context/bundle` | `SCOPED` | 会话启动上下文包（支持按 `cwd` 命中项目规则路由与简报预览） |
 | `impact_scan` | `POST /api/v2/impact/scan` | `SCOPED` | 从代码 diff 抽取标识符锚点，反查可能受影响的记忆并可选挂复核标记 |
-| `fs_find` | `GET /api/v2/fs` | `UNSUPPORTED` | 虚拟记忆文件系统检索（`ls` / `cat` / `grep` / `recall` / `find`） |
+| `fs_find` | `GET /api/v2/fs` | `UNSUPPORTED` | 虚拟记忆文件系统检索（`ls` / `cat` / `grep` / `recall` / `find`，支持 `prefix` 字面量前缀过滤） |
 | `fs_write` | `POST /api/v2/fs` | `UNSUPPORTED` | 覆写指定 `/memories/{id}`（默认关闭，需开启 `ST_FS_WRITE=1`） |
 | `wiki_list` | `GET /api/wiki_list` | `UNSUPPORTED` | 列出已生成的实体 Wiki 页面及体积 |
 | `wiki_read` | `POST /api/wiki_read` | `UNSUPPORTED` | 读取指定实体的 Wiki 页面全文 |
@@ -85,7 +85,7 @@
 
 | 工具名 | 后端端点 | 身份作用域分类 | 职责概述 |
 |---|---|---|---|
-| `remember` | `POST /api/remember` | `SCOPED` | 写入 7 类结构化记忆（含余弦去重、`event_date`、`valid_until` 与 `author` 归因） |
+| `remember` | `POST /api/remember` | `SCOPED` | 写入 7 类结构化记忆（含余弦去重、`event_date`、`valid_until`、`source_kind` 与 `author` 归因） |
 | `recall_memory` | `GET /api/memories` | `SCOPED` | 按空间列出记忆条目（按重要度与时间倒序） |
 | `memories_recent` | `GET /api/memories` | `SCOPED` | 读取近期活跃记忆列表 |
 | `improve_memory` | `POST /api/improve` | `SCOPED` | 对记忆进行正/负评分及反馈（连续差评触发 `outdated` 标记） |
