@@ -888,7 +888,7 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
             });
             let mut reordered: Vec<(MemPick, f64, f64)> = Vec::with_capacity(n);
             for (k, jac) in order {
-                let mut row = scored[k as usize].clone();
+                let row = scored[k as usize].clone();
                 if let Some(d) = combo_diag.get_mut(&rows[row.0.idx].id) {
                     d["jac"] = serde_json::json!(jac);
                 }

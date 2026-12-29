@@ -1605,6 +1605,7 @@ pub(crate) enum IdxHandle {
     /// Arc 天然保证并发换入下检索要么全旧要么全新（无撕裂）。
     Resident(std::sync::Arc<FlatIndex>, (i64, i64)),
     /// space 检索即弃实例（保持原有行为：可变、不经常驻锁）
+    #[allow(dead_code)]
     Owned(FlatIndex),
 }
 impl IdxHandle {
