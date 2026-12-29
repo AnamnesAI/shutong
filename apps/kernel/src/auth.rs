@@ -970,6 +970,8 @@ pub(crate) fn identity_api_allowed(method: &axum::http::Method, path: &str) -> b
             "/api/v2/sessions/status",
             "/api/v2/sessions/detail",
             "/api/v2/sessions/export",
+            "/api/v2/handoffs", // Read-only, space-scoped recent handoff batons
+            "/api/v2/wiki/overview", // Read-only, space-scoped recomputable L1 overview
             "/docs", // 0.6.119：文档站（自包含静态页）——远程身份可读接入提示词/skill 契约指引；0.6.58 防的是匿名外部，过身份验证的 viewer 读文档在产品意图内
             "/api/v2/context/bundle", // 0.6.123：SessionStart 钩子简报+规则栈——与 /api/briefing 同类只读聚合（既有先例）
         ];

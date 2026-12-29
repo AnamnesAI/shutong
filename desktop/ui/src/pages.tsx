@@ -11,7 +11,7 @@ import { Input, Textarea } from '@/components/ui/input'
 import { FlushRow, PageToolbar, SectionBlock, SplitWorkbench } from '@/components/layout/PageShell'
 import { Sel } from './sel'
 import { cn } from '@/lib/utils'
-import { useI18n } from './i18n'
+import { useI18n, type MessageKey } from './i18n'
 
 interface ChainStep {
   id: string; title: string; status: string; created_at: string; is_current?: boolean; step: number
@@ -70,6 +70,17 @@ interface Mem {
   id: string; title: string; content: string; type: string; importance: number
   claim_status: string; status: string; links?: number; labels?: string; owner?: string
   source_ref?: string; source_grounding?: string; scope?: string
+  source_kind?: string; source_trust_rank?: number
+}
+
+function sourceKindLabelKey(kind?: string): MessageKey | null {
+  switch (kind) {
+    case 'human_explicit': return 'mem.sourceKindHuman'
+    case 'agent_experience': return 'mem.sourceKindAgent'
+    case 'tool_trace': return 'mem.sourceKindTool'
+    case 'llm_inferred': return 'mem.sourceKindLlm'
+    default: return null
+  }
 }
 
 export function Timeline() {
@@ -274,7 +285,7 @@ export function Memories() {
   const [revisions, setRevisions] = useState<RevisionItem[]>([])
   const [detailTick, setDetailTick] = useState(0)
   const [evidence, setEvidence] = useState<EvidenceItem[]>([])
-  const [detailMeta, setDetailMeta] = useState<{ source_ref?: string; source_grounding?: string; scope?: string; source_trust?: string }>({})
+  const [detailMeta, setDetailMeta] = useState<{ source_ref?: string; source_grounding?: string; scope?: string; source_trust?: string; source_kind?: string; source_trust_rank?: number }>({})
   const [showEvidence, setShowEvidence] = useState(true)
   const [showHistory, setShowHistory] = useState(true)
   const [expandedCtx, setExpandedCtx] = useState<Record<number, boolean>>({})
@@ -343,7 +354,7 @@ export function Memories() {
       chain?: ChainStep[]
       revisions?: RevisionItem[]
       evidence?: EvidenceItem[]
-      memory?: { source_ref?: string; source_grounding?: string; scope?: string; source_trust?: string }
+      memory?: { source_ref?: string; source_grounding?: string; scope?: string; source_trust?: string; source_kind?: string; source_trust_rank?: number }
     }>(`/api/memory_detail?id=${encodeURIComponent(selectedId)}`)
       .then(d => {
         if (!alive) return
@@ -356,6 +367,8 @@ export function Memories() {
             source_grounding: d.memory.source_grounding ?? '',
             scope: d.memory.scope ?? '',
             source_trust: d.memory.source_trust ?? '',
+            source_kind: d.memory.source_kind ?? '',
+            source_trust_rank: d.memory.source_trust_rank,
           })
         }
       })
@@ -555,6 +568,14 @@ export function Memories() {
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-subtle">
                         <span className="rounded-[4px] bg-card2 px-1 py-px text-ink2">{m.type}</span>
                         <ClaimBadge cs={m.claim_status} compact />
+                        {(() => {
+                          const skKey = sourceKindLabelKey(m.source_kind)
+                          return skKey ? (
+                            <span className="rounded-sm border border-border bg-card2/70 px-1 py-px text-ink2">
+                              {t(skKey)}
+                            </span>
+                          ) : null
+                        })()}
                         {m.scope && (
                           <span className="max-w-full truncate rounded-[4px] border border-primary/30 bg-primary/5 px-1 py-px text-primary">
                             scope: {m.scope}
@@ -596,6 +617,14 @@ export function Memories() {
                     {detailMeta.source_trust === 'restricted' && (
                       <Badge variant="warning">{t('mem.restrictedSource')}</Badge>
                     )}
+                    {(() => {
+                      const skKey = sourceKindLabelKey(detailMeta.source_kind || sel.source_kind)
+                      return skKey ? (
+                        <Badge variant="outline" className="font-mono text-[10.5px]">
+                          {t(skKey)}
+                        </Badge>
+                      ) : null
+                    })()}
                     <span className="font-mono text-[11px] text-subtle">imp {sel.importance?.toFixed?.(2) ?? '—'}</span>
                   </div>
                   <h2 className="mt-1.5 mb-0 text-[15px] font-semibold tracking-tight text-ink [overflow-wrap:anywhere]">{sel.title}</h2>

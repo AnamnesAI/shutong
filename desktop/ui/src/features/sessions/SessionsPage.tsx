@@ -1,4 +1,5 @@
 import { FlushRow, SplitWorkbench } from '@/components/layout/PageShell'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
@@ -7,14 +8,27 @@ import { useI18n } from '../../i18n'
 import { Search, RefreshCw, Upload, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Sel } from '../../sel'
-import { SlideOver, States } from '../../shared'
+import { SlideOver, States, useApi } from '../../shared'
 import { ExternalSessionsImporter } from './ExternalSessionsImporter'
 import { SessionConversationView } from './SessionConversationView'
 import { renderHighlightSegments } from './highlight'
 import { HARNESS_TOOLS, formatMtime, toolLabel, type OpenSessionTarget, type SessionCursor, type SessionIndexingStatus, type SessionListItem, type SessionListPayload, type SessionSearchItem, type SessionSearchPayload } from './types'
 
+type HandoffItem = {
+  id: string
+  space_id: string
+  cwd: string
+  from_tool: string
+  title: string
+  status: string
+  created_at: string
+  claimed_by: string
+}
+
 export function SessionsPage({ initialTarget = null }: { initialTarget?: OpenSessionTarget | null }) {
   const { t } = useI18n()
+  const handoffsApi = useApi<{ handoffs?: HandoffItem[] }>('/api/v2/handoffs?limit=10')
+  const handoffs = handoffsApi.data?.handoffs ?? []
   const [importerOpen, setImporterOpen] = useState(false)
   const [toolFilter, setToolFilter] = useState('all')
   const [spaceFilter, setSpaceFilter] = useState('all')
@@ -460,6 +474,34 @@ export function SessionsPage({ initialTarget = null }: { initialTarget?: OpenSes
                       {loadingMore ? t('common.loading') : t('sessions.loadMore', { rem: Math.max(0, total - shownCount) })}
                     </Button>
                   </div>
+                )}
+                {(handoffs.length > 0 || handoffsApi.err) && (
+                  <details className="border-t border-border bg-card/30 px-3 py-2 text-xs">
+                    <summary className="cursor-pointer font-medium text-ink2">
+                      {t('sessions.handoffsTitle', { n: handoffs.length })}
+                    </summary>
+                    <div className="mt-2 space-y-1.5">
+                      {handoffsApi.err ? (
+                        <div className="text-[11px] text-subtle">{handoffsApi.err}</div>
+                      ) : handoffs.length === 0 ? (
+                        <div className="text-[11px] text-subtle">{t('sessions.handoffsEmpty')}</div>
+                      ) : handoffs.map(h => (
+                        <div key={h.id} className="rounded-[6px] border border-border bg-card/60 px-2.5 py-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium text-ink">{h.title || h.cwd || h.id}</span>
+                            <Badge variant={h.status === 'pending' ? 'secondary' : 'outline'} className="font-mono text-[10px]">
+                              {h.status}
+                            </Badge>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-subtle">
+                            <span>{toolLabel(h.from_tool)}</span>
+                            {h.claimed_by && <span>· {t('sessions.handoffClaimedBy', { tool: toolLabel(h.claimed_by) })}</span>}
+                            {h.space_id && h.space_id !== 'default' && <span>· {h.space_id}</span>}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
                 )}
               </States>
             </div>

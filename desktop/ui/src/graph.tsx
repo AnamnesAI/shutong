@@ -799,13 +799,17 @@ function SigmaGraph({ nodes, edges, prMap, pathKeys, onSelect, onZoom, resetSig,
 }
 
 // 实体事实边面板（kg_relations；失效边划线置灰，两段式失效确认）
-type FactEdge = { a: string; b: string; type: string; source: string; invalid_at: string; desc: string }
+type FactEdge = { a: string; b: string; type: string; source: string; invalid_at: string; desc: string; valid_from?: string; invalidated_by?: string }
 // 尾项：AI 解读回放（Agent 执行器跑 kg_neighbors 归纳，run 归因+轨迹可回放）
 type InterpState = { runId: string; status: string; finish: string; steps: number; tokens: number; calls: { step?: number; tool?: string; finish?: string; result_head?: string; invalid?: string }[] }
 function EntityFacts({ entity, onClose }: { entity: string; onClose: () => void }) {
   const { t } = useI18n()
   const entityUri = `mem://entity/${encodeURIComponent(entity)}`
-  const { data, err, loading, reload } = useApi<FactEdge[]>(`/api/kg/edges?entity=${encodeURIComponent(entity)}`)
+  const [asOf, setAsOf] = useState('')
+  const edgesUrl = asOf.trim()
+    ? `/api/kg/edges?entity=${encodeURIComponent(entity)}&as_of=${encodeURIComponent(asOf.trim())}`
+    : `/api/kg/edges?entity=${encodeURIComponent(entity)}`
+  const { data, err, loading, reload } = useApi<FactEdge[]>(edgesUrl)
   const [arm, armIt, disarm] = useArm()
   const [msg, setMsg] = useState(''), [bad, setBad] = useState(false)
   const [delPrev, setDelPrev] = useState<{ cooccur: number; kg: number } | null>(null), [delMsg, setDelMsg] = useState(''), [delBad, setDelBad] = useState(false)
@@ -883,6 +887,21 @@ function EntityFacts({ entity, onClose }: { entity: string; onClose: () => void 
 
       {msg && <InlineAlert variant={bad ? 'error' : 'info'} onDismiss={() => setMsg('')}>{msg}</InlineAlert>}
 
+      <div className="flex items-center gap-2 text-xs">
+        <span className="shrink-0 text-subtle">{t('graph.asOfLabel')}</span>
+        <Input
+          uiSize="sm"
+          type="date"
+          className="h-7 w-40 font-mono text-[11px]"
+          placeholder={t('graph.asOfPh')}
+          value={asOf}
+          onChange={ev => setAsOf(ev.target.value)}
+        />
+        {asOf && (
+          <Button size="xs" variant="ghost" onClick={() => setAsOf('')}>{t('common.clear')}</Button>
+        )}
+      </div>
+
       <States loading={loading} err={err} empty={!edges.length} emptyText={t('graph.noFactEdges')}>
         <div className="divide-y divide-border overflow-hidden rounded-[6px] border border-border bg-card/50 text-xs">
           {edges.map(e => {
@@ -896,9 +915,12 @@ function EntityFacts({ entity, onClose }: { entity: string; onClose: () => void 
                     <span className="mx-1 font-mono text-[11px] text-subtle">-{e.type}-</span>
                     <span>{e.b}</span>
                   </div>
-                  {(e.desc || e.source || e.invalid_at) && (
+                  {(e.desc || e.source || e.valid_from || e.invalid_at || e.invalidated_by) && (
                     <div className="truncate font-mono text-[10.5px] text-subtle">
-                      {e.desc || e.source}{e.invalid_at ? t('graph.invalidatedAt', { d: e.invalid_at.slice(0, 10) }) : ''}
+                      {e.desc || e.source}
+                      {e.valid_from ? ` · ${t('graph.validFrom', { d: e.valid_from.slice(0, 10) })}` : ''}
+                      {e.invalid_at ? t('graph.invalidatedAt', { d: e.invalid_at.slice(0, 10) }) : ''}
+                      {e.invalidated_by ? t('graph.invalidatedBy', { reason: e.invalidated_by }) : ''}
                     </div>
                   )}
                 </div>

@@ -3490,37 +3490,38 @@ pub(crate) async fn memories_list(axum::extract::Query(q): axum::extract::Query<
         // created_at 硬编码空串、claim_status 硬编码 asserted 均为假值）。
         // 降级序：5 列（含 scope）→ 4 列（缺 scope 夹具）→ owner-only（最精简夹具），
         // memory.db 不可开时空映射（字段留占位值，不谎报）。
-        let truth: std::collections::HashMap<String, (String, String, String, String)> = mem_db_raw().ok()
-            .and_then(|m| m.prepare(
-                "SELECT id,COALESCE(created_at,''),COALESCE(owner,''),COALESCE(claim_status,''),COALESCE(scope,'') FROM memories").ok()
-                .and_then(|mut st| st.query_map([], |r| Ok((
-                    r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
-                    .map(|it| it.filter_map(row_ok)
-                        .map(|(id, c, o, cl, sc)| (id, (c, o, cl, sc))).collect::<std::collections::HashMap<_, _>>()).ok()))
-            .or_else(|| mem_db_raw().ok()
-                .and_then(|m| m.prepare(
-                    "SELECT id,COALESCE(created_at,''),COALESCE(owner,''),COALESCE(claim_status,''),'' FROM memories").ok()
+        let mem_conn_opt = mem_db_raw().ok();
+        let truth: std::collections::HashMap<String, (String, String, String, String)> = mem_conn_opt.as_ref()
+            .and_then(|m| {
+                m.prepare("SELECT id,COALESCE(created_at,''),COALESCE(owner,''),COALESCE(claim_status,''),COALESCE(scope,'') FROM memories").ok()
+                    .or_else(|| m.prepare("SELECT id,COALESCE(created_at,''),COALESCE(owner,''),COALESCE(claim_status,''),'' FROM memories").ok())
+                    .or_else(|| m.prepare("SELECT id,'',COALESCE(owner,''),'','' FROM memories").ok())
                     .and_then(|mut st| st.query_map([], |r| Ok((
                         r.get::<_, String>(0)?, r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
                         .map(|it| it.filter_map(row_ok)
-                            .map(|(id, c, o, cl, sc)| (id, (c, o, cl, sc))).collect::<std::collections::HashMap<_, _>>()).ok())))
-            .or_else(|| mem_db_raw().ok()
-                .and_then(|m| m.prepare("SELECT id,'',COALESCE(owner,''),'','' FROM memories").ok()
-                .and_then(|mut st| st.query_map([], |r| Ok((
-                    r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
-                    .map(|it| it.filter_map(row_ok)
-                        .map(|(id, c, o, cl, sc)| (id, (c, o, cl, sc))).collect::<std::collections::HashMap<_, _>>()).ok())))
+                            .map(|(id, c, o, cl, sc)| (id, (c, o, cl, sc))).collect::<std::collections::HashMap<_, _>>()).ok())
+            })
+            .unwrap_or_default();
+        let source_kinds: std::collections::HashMap<String, String> = mem_conn_opt.as_ref()
+            .filter(|m| m.prepare("SELECT source_kind FROM memories WHERE 1=0").is_ok())
+            .and_then(|m| {
+                m.prepare("SELECT id, COALESCE(source_kind,'') FROM memories WHERE COALESCE(source_kind,'')!=''").ok()
+                    .and_then(|mut st| st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map(|it| it.filter_map(row_ok).collect::<std::collections::HashMap<_, _>>()).ok())
+            })
             .unwrap_or_default();
         for r in rows.iter_mut() {
-            if let Some(id) = r.get("id").and_then(|v| v.as_str()) {
-                if let Some((created, owner, claim, scope)) = truth.get(id) {
+            if let Some(id) = r.get("id").and_then(|v| v.as_str()).map(String::from) {
+                if let Some((created, owner, claim, scope)) = truth.get(&id) {
                     if !created.is_empty() { r["created_at"] = serde_json::json!(created); }
                     r["owner"] = serde_json::json!(owner); // owner 注入语义与旧实现一致（含空串覆盖）
                     if !claim.is_empty() { r["claim_status"] = serde_json::json!(claim); }
                     if !scope.is_empty() { r["scope"] = serde_json::json!(scope); }
+                }
+                if let Some(sk) = source_kinds.get(&id) {
+                    r["source_kind"] = serde_json::json!(sk);
+                    r["source_trust_rank"] = serde_json::json!(crate::memory::write::source_kind_trust_rank(sk));
                 }
             }
         }

@@ -1019,16 +1019,49 @@ pub(crate) fn canonicalize_relation_type(onto: &serde_json::Value, raw: &str) ->
 
 pub(crate) fn validate_relation(onto: &serde_json::Value, ty: &str, a: &str, b: &str)
     -> Vec<serde_json::Value> {
+    validate_relation_typed(onto, ty, a, "", b, "")
+}
+
+/// Typed relation validator enforcing `ontology.json` `relations.<ty>.allow` pairs
+/// whenever both endpoint entity types are known.
+pub(crate) fn validate_relation_typed(
+    onto: &serde_json::Value,
+    ty: &str,
+    a: &str,
+    a_type: &str,
+    b: &str,
+    b_type: &str,
+) -> Vec<serde_json::Value> {
     let mut issues = vec![];
     let canon = canonicalize_relation_type(onto, ty);
-    let known = !canon.is_empty()
-        && onto["relations"]
-            .as_object()
-            .map(|r| r.contains_key(&canon))
-            .unwrap_or(false);
+    let rel_meta = onto["relations"]
+        .as_object()
+        .and_then(|r| r.get(&canon));
+    let known = !canon.is_empty() && rel_meta.is_some();
     if !known {
         issues.push(serde_json::json!({"level":"warn","code":"unmapped",
             "msg": format!("关系类型 {ty} 不在 ontology 词表，标记待映射")}));
+    } else if !a_type.trim().is_empty() && !b_type.trim().is_empty() {
+        let at = a_type.trim().to_lowercase();
+        let bt = b_type.trim().to_lowercase();
+        if let Some(allow_arr) = rel_meta.and_then(|m| m["allow"].as_array()) {
+            if !allow_arr.is_empty() {
+                let matched = allow_arr.iter().any(|pair| {
+                    let Some(p) = pair.as_array() else { return false; };
+                    if p.len() != 2 { return false; }
+                    let s = p[0].as_str().unwrap_or("").trim().to_lowercase();
+                    let d = p[1].as_str().unwrap_or("").trim().to_lowercase();
+                    (s == "*" || s == "any" || s == at) && (d == "*" || d == "any" || d == bt)
+                });
+                if !matched {
+                    issues.push(serde_json::json!({
+                        "level": "warn",
+                        "code": "allow-mismatch",
+                        "msg": format!("relation '{canon}' does not allow ({at} -> {bt})"),
+                    }));
+                }
+            }
+        }
     } else {
         issues.push(serde_json::json!({"level":"info","code":"untyped-entities",
             "msg": "实体尚未分型，allow 约束暂不强制"}));
@@ -1038,6 +1071,281 @@ pub(crate) fn validate_relation(onto: &serde_json::Value, ty: &str, a: &str, b: 
             "msg":"a/b/type 均必填"}));
     }
     issues
+}
+
+/// Normalize an entity name for conservative separator/case-folding duplicate grouping.
+fn slim_norm_key(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' ' | '.' | '\t'))
+        .collect()
+}
+
+/// Build a bounded, strictly same-space batch entity slimming plan (`from -> to`).
+pub(crate) fn kg_entity_slim_plan(
+    kconn: &Connection,
+    space: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let cap = limit.clamp(1, 200);
+    let cols: std::collections::HashSet<String> = kconn
+        .prepare("PRAGMA table_info(kg_entities)")
+        .and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, String>(1))
+                .map(|it| it.filter_map(row_ok).collect())
+        })
+        .unwrap_or_default();
+    if !cols.contains("name") || !cols.contains("space_id") {
+        return vec![];
+    }
+    let pr_expr = if cols.contains("pagerank") { "COALESCE(pagerank,0.0)" } else { "0.0" };
+    let fs_expr = if cols.contains("first_seen") { "COALESCE(first_seen,'')" } else { "''" };
+    let mut where_parts = vec!["1=1".to_string()];
+    if cols.contains("archived") {
+        where_parts.push("COALESCE(archived,0)=0".to_string());
+    }
+    if cols.contains("merged_into") {
+        where_parts.push("COALESCE(merged_into,'')=''".to_string());
+    }
+    let mut params: Vec<String> = vec![];
+    if let Some(sp) = space.map(str::trim).filter(|s| !s.is_empty()) {
+        where_parts.push("COALESCE(space_id,'default')=?1".to_string());
+        params.push(sp.to_string());
+    }
+    let sql = format!(
+        "SELECT name, COALESCE(space_id,'default'), {pr_expr}, {fs_expr} \
+         FROM kg_entities WHERE {}",
+        where_parts.join(" AND ")
+    );
+    let rows: Vec<(String, String, f64, String)> = kconn
+        .prepare(&sql)
+        .and_then(|mut st| {
+            let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            st.query_map(refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map(|it| it.filter_map(row_ok).collect())
+        })
+        .unwrap_or_default();
+
+    let mut groups: std::collections::BTreeMap<(String, String), Vec<(String, f64, String)>> =
+        std::collections::BTreeMap::new();
+    for (name, sp, pr, fs) in rows {
+        let key = slim_norm_key(&name);
+        if key.chars().count() < 2 {
+            continue;
+        }
+        groups.entry((sp, key)).or_default().push((name, pr, fs));
+    }
+
+    let mut out = Vec::new();
+    for ((sp, _), mut items) in groups {
+        if items.len() < 2 {
+            continue;
+        }
+        items.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let target = items[0].0.clone();
+        for (from, _, _) in items.into_iter().skip(1) {
+            out.push(serde_json::json!({
+                "from": from,
+                "to": target,
+                "space_id": sp,
+                "reason": "casefold_sep_dup",
+            }));
+            if out.len() >= cap {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Apply same-space entity merges transactionally, preserving history edges without physical deletes.
+pub(crate) fn kg_entity_slim_apply(
+    kconn: &mut Connection,
+    mconn: &Connection,
+    candidates: &[(String, String, String)],
+    actor: &str,
+) -> Result<serde_json::Value, String> {
+    let mut merged = 0usize;
+    let mut skipped = 0usize;
+    let mut applied = Vec::new();
+    for (from, to, space_id) in candidates {
+        if from == to || from.is_empty() || to.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let tx = kconn.transaction().map_err(|e| format!("kg slim tx begin failed: {e}"))?;
+        let pair_ok: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM kg_entities WHERE name IN (?1,?2) AND COALESCE(space_id,'default')=?3 AND COALESCE(archived,0)=0 AND COALESCE(merged_into,'')=''",
+                rusqlite::params![from, to, space_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            == 2;
+        if !pair_ok {
+            skipped += 1;
+            continue;
+        }
+        // Preserve all historical relations via OR IGNORE rewrite; stamp remaining colliding
+        // active edges on archived `from` so they never stay active on a merged-away node.
+        for (sql, tag) in [
+            ("UPDATE OR IGNORE kg_relations SET a=?1 WHERE a=?2 AND b!=?1", "kg_relations.a"),
+            ("UPDATE OR IGNORE kg_relations SET b=?1 WHERE b=?2 AND a!=?1", "kg_relations.b"),
+            ("UPDATE OR IGNORE cooccur SET a=?1 WHERE a=?2 AND b!=?1", "cooccur.a"),
+            ("UPDATE OR IGNORE cooccur SET b=?1 WHERE b=?2 AND a!=?1", "cooccur.b"),
+        ] {
+            if let Err(e) = tx.execute(sql, rusqlite::params![to, from]) {
+                log_event("warn", "kg-slim", &format!("{tag} rewrite warning ({from}->{to}): {e}"));
+            }
+        }
+        let has_inv: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='invalid_at'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if has_inv {
+            let has_ib: bool = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='invalidated_by'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            let inv_sql = if has_ib {
+                "UPDATE kg_relations SET invalid_at=?1, invalidated_by=?2 WHERE (a=?3 OR b=?3) AND COALESCE(invalid_at,'')=''"
+            } else {
+                "UPDATE kg_relations SET invalid_at=?1 WHERE (a=?3 OR b=?3) AND COALESCE(invalid_at,'')=''"
+            };
+            let inv_res = if has_ib {
+                tx.execute(inv_sql, rusqlite::params![crate::now_utc(), format!("merged_into:{to}"), from])
+            } else {
+                tx.execute(inv_sql, rusqlite::params![crate::now_utc(), from])
+            };
+            if let Err(e) = inv_res {
+                log_event("warn", "kg-slim", &format!("invalidate colliding edges failed ({from}->{to}): {e}"));
+            }
+        }
+        tx.execute(
+            "UPDATE kg_entities SET archived=1, merged_into=?1 WHERE name=?2 AND COALESCE(space_id,'default')=?3",
+            rusqlite::params![to, from, space_id],
+        )
+        .map_err(|e| format!("archive merged entity failed: {e}"))?;
+        tx.commit().map_err(|e| format!("kg slim tx commit failed: {e}"))?;
+        if let Err(e) = mconn.execute(
+            "INSERT INTO audit_log(ts,user,action,target_id,details) VALUES(datetime('now'),?,'kg.entity_slim',?,?)",
+            rusqlite::params![
+                actor,
+                format!("{from}->{to}"),
+                serde_json::json!({"space_id": space_id, "from": from, "to": to}).to_string()
+            ],
+        ) {
+            log_event("warn", "kg-slim", &format!("audit_log write failed ({from}->{to}): {e}"));
+        }
+        merged += 1;
+        applied.push(serde_json::json!({"from": from, "to": to, "space_id": space_id}));
+    }
+    if merged > 0 {
+        let _ = kconn.execute(
+            "INSERT OR REPLACE INTO kg_meta(key,value) VALUES('graph_version',?)",
+            [crate::obs::uuid_v4()],
+        );
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "dry_run": false,
+        "merged": merged,
+        "skipped": skipped,
+        "applied": applied,
+    }))
+}
+
+/// Owner/root-only two-phase KG entity slimming endpoint (`POST /api/v2/kg/slim`).
+pub(crate) async fn kg_entity_slim_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if identity_principal_of(&headers, &uri).is_some() {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "KG entity slimming requires owner/root privileges"})),
+        )
+            .into_response();
+    }
+    let dry_run = body["dry_run"].as_bool().unwrap_or(true);
+    let confirm = body["confirm"].as_bool().unwrap_or(false);
+    let space = body["space"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let limit = body["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+    let res = tokio::task::spawn_blocking(move || -> (axum::http::StatusCode, serde_json::Value) {
+        let mut kconn = match Connection::open(&kernel_db()) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"ok": false, "error": format!("kernel.db unavailable: {e}")}),
+                )
+            }
+        };
+        let _ = kconn.busy_timeout(std::time::Duration::from_millis(5000));
+        let plan = kg_entity_slim_plan(&kconn, space.as_deref(), limit);
+        if dry_run || !confirm {
+            return (
+                axum::http::StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "requires_confirm": !dry_run && !confirm,
+                    "count": plan.len(),
+                    "candidates": plan,
+                }),
+            );
+        }
+        let pairs: Vec<(String, String, String)> = plan
+            .iter()
+            .filter_map(|v| {
+                Some((
+                    v["from"].as_str()?.to_string(),
+                    v["to"].as_str()?.to_string(),
+                    v["space_id"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        let mconn = match crate::mem_db_raw() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"ok": false, "error": format!("memory.db unavailable: {e}")}),
+                )
+            }
+        };
+        match kg_entity_slim_apply(&mut kconn, &mconn, &pairs, "owner") {
+            Ok(v) => (axum::http::StatusCode::OK, v),
+            Err(e) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"ok": false, "error": e}),
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"ok": false, "error": format!("kg slim worker failed: {e}")}),
+        )
+    });
+    (res.0, Json(res.1)).into_response()
 }
 
 // 本体词表为跨空间全局层（关系类型词表+全库映射统计）——身份
@@ -2294,5 +2602,49 @@ mod community_machine_exclusion_tests {
             "可读名/5 位短 hex/空串不在排除集");
         assert!(!community_node_excluded("a/b") && !community_node_excluded("___"),
             "路径分隔符/纯符号形态不可读但不属机器名——不在机器名排除集");
+    }
+
+    #[test]
+    fn t61_validate_relation_typed_and_entity_slim_respect_space() {
+        let onto = serde_json::json!({
+            "relations": {
+                "depends_on": {"allow": [["service", "service"], ["service", "db"]]}
+            }
+        });
+        let ok = validate_relation_typed(&onto, "depends_on", "api", "service", "pg", "db");
+        assert!(ok.is_empty(), "valid typed relation should have no issues: {ok:?}");
+        let bad = validate_relation_typed(&onto, "depends_on", "api", "service", "bob", "person");
+        assert!(bad.iter().any(|i| i["code"] == "allow-mismatch"), "{bad:?}");
+        let untyped = validate_relation_typed(&onto, "depends_on", "api", "", "pg", "");
+        assert!(untyped.iter().any(|i| i["code"] == "untyped-entities"), "{untyped:?}");
+
+        let mut k = Connection::open_in_memory().unwrap();
+        let m = Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE kg_entities(name TEXT PRIMARY KEY, space_id TEXT, pagerank REAL DEFAULT 0, first_seen TEXT DEFAULT '', archived INTEGER DEFAULT 0, merged_into TEXT DEFAULT '');
+             CREATE TABLE kg_relations(a TEXT, b TEXT, type TEXT, source TEXT, weight REAL, invalid_at TEXT DEFAULT '', valid_from TEXT DEFAULT '', invalidated_by TEXT DEFAULT '', PRIMARY KEY(a,b,type,source));
+             CREATE TABLE cooccur(a TEXT, b TEXT, n INTEGER, PRIMARY KEY(a,b));
+             CREATE TABLE kg_meta(key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO kg_entities VALUES ('AuthService', 'work', 0.9, '2026-01-01', 0, '');
+             INSERT INTO kg_entities VALUES ('auth_service', 'work', 0.2, '2026-01-02', 0, '');
+             INSERT INTO kg_entities VALUES ('auth-service', 'personal', 0.5, '2026-01-02', 0, '');
+             INSERT INTO kg_relations VALUES ('auth_service', 'pg', 'depends_on', 'self', 1.0, '', '', '');"
+        ).unwrap();
+        m.execute_batch(
+            "CREATE TABLE audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, user TEXT, action TEXT, target_id TEXT, details TEXT);"
+        ).unwrap();
+
+        let plan = kg_entity_slim_plan(&k, None, 20);
+        assert_eq!(plan.len(), 1, "must only merge within same space: {plan:?}");
+        assert_eq!(plan[0]["from"], "auth_service");
+        assert_eq!(plan[0]["to"], "AuthService");
+
+        let pairs = vec![("auth_service".into(), "AuthService".into(), "work".into())];
+        let res = kg_entity_slim_apply(&mut k, &m, &pairs, "owner").unwrap();
+        assert_eq!(res["merged"], 1);
+        let rel_a: String = k.query_row("SELECT a FROM kg_relations", [], |r| r.get(0)).unwrap();
+        assert_eq!(rel_a, "AuthService");
+        let arch: i64 = k.query_row("SELECT archived FROM kg_entities WHERE name='auth_service'", [], |r| r.get(0)).unwrap();
+        assert_eq!(arch, 1);
     }
 }

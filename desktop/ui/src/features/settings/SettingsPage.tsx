@@ -476,6 +476,7 @@ export function SettingsPage({ initialSection = 'intel', sectionKey = 0 }: { ini
           {cfg && section === 'account' && <AccountCard/>}
           {cfg && section === 'backup' && <div className="space-y-6">
             <BackupWizard />
+            <CapsuleExportCard />
             <NmemImport />
             <SettingsBackup />
           </div>}
@@ -494,4 +495,73 @@ export function SettingsPage({ initialSection = 'intel', sectionKey = 0 }: { ini
       </div>}
     </div>
   </div>
+}
+
+function CapsuleExportCard() {
+  const { t } = useI18n()
+  const [space, setSpace] = useState('default')
+  const [outPath, setOutPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [bad, setBad] = useState(false)
+  const runExport = async () => {
+    setBusy(true); setMsg(''); setBad(false)
+    try {
+      const payload: Record<string, string> = { space: space.trim() || 'default' }
+      if (outPath.trim()) payload.out = outPath.trim()
+      const r = await apiPost<{
+        ok?: boolean
+        space?: string
+        out?: string
+        counts?: { memories?: number; chunks?: number; entities?: number; relations?: number }
+        error?: string
+      }>('/api/v2/export/capsule', payload)
+      if (!r?.ok) {
+        setBad(true)
+        setMsg(t('settings.capsuleExportFail', { err: r?.error ?? 'unknown' }))
+      } else {
+        setMsg(t('settings.capsuleExportOk', {
+          space: r.space ?? payload.space,
+          out: r.out ?? '',
+          m: r.counts?.memories ?? 0,
+          c: r.counts?.chunks ?? 0,
+          e: r.counts?.entities ?? 0,
+          r: r.counts?.relations ?? 0,
+        }))
+      }
+    } catch (e) {
+      setBad(true)
+      setMsg(t('settings.capsuleExportFail', { err: String(e) }))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <SectionBlock title={t('settings.capsuleTitle')} description={t('settings.capsuleDesc')} padded>
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          uiSize="sm"
+          className="w-40 font-mono text-xs"
+          placeholder={t('settings.capsuleSpacePh')}
+          value={space}
+          onChange={e => setSpace(e.target.value)}
+        />
+        <Input
+          uiSize="sm"
+          className="min-w-0 flex-1 font-mono text-xs"
+          placeholder={t('settings.capsuleOutPh')}
+          value={outPath}
+          onChange={e => setOutPath(e.target.value)}
+        />
+        <Button size="sm" disabled={busy} onClick={() => void runExport()}>
+          {busy ? t('settings.capsuleExporting') : t('settings.capsuleExportBtn')}
+        </Button>
+      </div>
+      {msg && (
+        <div className="mt-2.5">
+          <InlineAlert variant={bad ? 'error' : 'success'} onDismiss={() => setMsg('')}>{msg}</InlineAlert>
+        </div>
+      )}
+    </SectionBlock>
+  )
 }

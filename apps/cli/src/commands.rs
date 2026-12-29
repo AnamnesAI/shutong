@@ -64,10 +64,21 @@ fn default_skill_sync_hosts(home: &str) -> Vec<std::path::PathBuf> {
     ]
 }
 
+/// Check whether a skill JSON entry is enabled (kernel emits integer 0/1; accept bool too).
+pub(crate) fn skill_is_enabled(s: &Value) -> bool {
+    if let Some(b) = s["enabled"].as_bool() {
+        return b;
+    }
+    if let Some(n) = s["enabled"].as_i64() {
+        return n != 0;
+    }
+    true
+}
+
 pub(crate) fn skill_sync_cmd(a: &Args) {
     let skills = get("/api/skill_list", &[]);
     let enabled: Vec<&Value> = skills.as_array().map(|arr|
-        arr.iter().filter(|s| s["enabled"].as_bool().unwrap_or(true)).collect()).unwrap_or_default();
+        arr.iter().filter(|s| skill_is_enabled(s)).collect()).unwrap_or_default();
     let body = enabled.iter().map(|s|
         format!("### 团队技能：{}\n{}\n", s["name"].as_str().unwrap_or(""), s["body"].as_str().unwrap_or("")))
         .collect::<Vec<_>>().join("\n");
@@ -101,6 +112,20 @@ pub(crate) fn skill_sync_cmd(a: &Args) {
         }
     }
     if written == 0 { println!("⚠️ 未写入任何宿主（目录不存在？--agents 指定路径）"); }
+}
+
+#[cfg(test)]
+mod t63_skill_enabled_tests {
+    use super::*;
+
+    #[test]
+    fn skill_is_enabled_handles_int_and_bool() {
+        assert!(!skill_is_enabled(&serde_json::json!({"enabled": 0})));
+        assert!(skill_is_enabled(&serde_json::json!({"enabled": 1})));
+        assert!(!skill_is_enabled(&serde_json::json!({"enabled": false})));
+        assert!(skill_is_enabled(&serde_json::json!({"enabled": true})));
+        assert!(skill_is_enabled(&serde_json::json!({})));
+    }
 }
 
 #[cfg(test)]

@@ -274,9 +274,9 @@ pub(crate) struct Args { pos: Vec<String>, opts: Vec<(String, Option<String>)> }
 /// （query 只剩空串 usage 报错），是吞值 bug 非有人依赖的行为；--trim 在全部消费点
 /// （search .flag("trim")）均为布尔语义，入列后解析行为修复（behavior fix）。
 const BOOL_FLAGS: &[&str] = &["admin", "allow-downgrade", "apply", "archived", "backlog", "deep", "delete",
-    "dry-run", "execute", "export", "export-questions", "force", "fresh", "frozen", "full", "json", "llm",
+    "dry-run", "enqueue", "execute", "export", "export-questions", "force", "fresh", "frozen", "full", "json", "llm",
     "local", "lock-model", "no-ghosts", "no-noise", "no-retitle", "once", "rebuild", "redact", "repin", "rerank", "run", "timing", "trim",
-    "trap-lenient", "trend", "verbose", "viewer", "yes", "zip"];
+    "trap-lenient", "trend", "verbose", "viewer", "wiki", "yes", "zip"];
 
 // ═══ ：全局 flag 注册表——未知 flag 运行时告警的事实源 ═══
 //
@@ -302,14 +302,14 @@ const BOOL_FLAGS: &[&str] = &["admin", "allow-downgrade", "apply", "archived", "
 // bug 并入列白名单（见 BOOL_FLAGS 注）。
 const KNOWN_FLAGS: &[&str] = &[
     "accept", "admin", "agents", "allow-downgrade", "apply", "archive", "archived", "backlog", "budget", "capsule", "channel", "confirm", "cursor",
-    "days", "deep", "delete", "dir", "dry-run", "event", "event-date", "execute", "export",
+    "days", "deep", "delete", "dir", "dry-run", "enqueue", "event", "event-date", "execute", "export",
     "export-questions", "feed", "feedback", "file", "force", "format", "fresh", "from-dir", "frozen", "full", "id", "ignore",
     "importance", "input", "interval", "json", "keep", "key", "kind", "labels", "limit", "llm", "local",
     "lock-model", "max-age-days", "max-tokens", "merge", "mode", "mrl", "n", "no-ghosts", "no-noise", "no-retitle", "note", "on-dup",
     "once", "out", "output", "params", "profile", "quiet", "rating", "rebuild", "recent", "redact",
     "register-expected", "reject", "repin", "resolve", "rerank", "restore", "run", "scope", "server", "set",
     "since", "sort", "source-ref", "space", "spaces", "text", "timing", "title", "token", "tool", "top-n",
-    "trap-lenient", "trend", "trim", "type", "verbose", "viewer", "yes", "zip",
+    "trap-lenient", "trend", "trim", "type", "verbose", "viewer", "wiki", "yes", "zip",
 ];
 
 /// 未知 flag 警告生成（纯函数便于测）——对收到的每个 flag 名（parse 收进 opts 的
@@ -572,8 +572,24 @@ fn main() {
         }
         "search" => {
             let q = a.pos(0);
-            if q.is_empty() { die("用法: st-cli search <query> [-n N] [--mode hybrid] [--json] [--rerank 深重排] [--timing] [--trim 瘦身]"); }
-            let n = a.opt("n").and_then(|v| v.parse().ok()).unwrap_or(5);
+            if q.is_empty() { die("用法: st-cli search <query> [-n N] [--mode hybrid] [--capsule <db>] [--kind all|memory|chunk|entity] [--json] [--rerank 深重排] [--timing] [--trim 瘦身]"); }
+            let n: i64 = a.opt("n").and_then(|v| v.parse().ok()).unwrap_or(5);
+            if let Some(cap_path) = a.opt("capsule") {
+                let kind = a.opt("kind").unwrap_or("all");
+                let v = shutong_session::search_capsule_db(std::path::Path::new(cap_path), &q, n.max(1) as usize, kind)
+                    .unwrap_or_else(|e| die(&format!("离线胶囊检索失败: {e}")));
+                if a.flag("json") { println!("{}", pretty(&v)); return; }
+                let arr = v["results"].as_array().cloned().unwrap_or_default();
+                if arr.is_empty() { println!("（无结果）"); return; }
+                for (i, r) in arr.iter().enumerate() {
+                    let score = r["score"].as_f64().unwrap_or(0.0);
+                    let kind_lbl = r["kind"].as_str().unwrap_or("");
+                    let title = r["title"].as_str().or_else(|| r["file"].as_str()).or_else(|| r["name"].as_str()).unwrap_or("");
+                    println!("[{}] {:.2} [{}] {}", i + 1, score, kind_lbl, title);
+                    println!("    {}", snip(r["text"].as_str().unwrap_or(""), 200));
+                }
+                return;
+            }
             let mode = a.opt("mode").unwrap_or("hybrid");
             // T0.1：--timing 取五段耗时（embed/load/scan/rerank/fuse）；响应为 {ok,results,timing}
             // rerank 发 deep_rerank（handler 真名，api_native 只读 deep_rerank——
@@ -759,8 +775,22 @@ fn main() {
                 let arr = v.as_array().cloned().unwrap_or_default();
                 if arr.is_empty() { println!("（无技能）"); return; }
                 for s in &arr {
-                    let on = s["enabled"].as_bool().unwrap_or(true);
+                    let on = commands::skill_is_enabled(s);
                     println!("{}  {} {}", s["id"].as_str().unwrap_or(""), if on { "✅" } else { "⛔" }, s["name"].as_str().unwrap_or(""));
+                }
+            }
+            "discover" => {
+                if a.flag("enqueue") {
+                    let v = post("/api/skill_discover", json!({}));
+                    if let Some(e) = kernel_error_note(&v) { die(&format!("技能发现入队失败: {e}")); }
+                    println!("{}", pretty(&v));
+                    if v["enqueued"].as_u64().unwrap_or(0) > 0 {
+                        println!("提示：用 st-cli pending 列队，st-cli pending resolve <id> --accept 转正");
+                    }
+                } else {
+                    let v = get("/api/skill_discover", &[]);
+                    if let Some(e) = kernel_error_note(&v) { die(&format!("技能发现失败: {e}")); }
+                    println!("{}", pretty(&v));
                 }
             }
             "add" => {
@@ -784,7 +814,7 @@ fn main() {
             }
             "sync" => skill_sync_cmd(&a),
 
-            other => die(&format!("未知 skill 子命令: {other}（add/list/drop/sync）")),
+            other => die(&format!("未知 skill 子命令: {other}（add/list/drop/sync/discover）")),
             }
         }
 
@@ -2910,9 +2940,158 @@ fn fetch_remote_lib_docs() -> std::collections::BTreeMap<String, String> {
     remote_docs
 }
 
+fn is_safe_wiki_filename(entity: &str) -> bool {
+    let e = entity.trim();
+    !e.is_empty()
+        && !e.starts_with('.')
+        && !e.contains('/')
+        && !e.contains('\\')
+        && !e.contains("..")
+        && !e.contains('\0')
+}
+
+/// Format a wiki Markdown page with escaped Obsidian-compatible YAML frontmatter and `[[WikiLinks]]`
+/// for referenced entities outside fenced code blocks.
+fn render_wiki_obsidian_md(entity: &str, content: &str, all_entities: &[String]) -> String {
+    let escaped_title = entity
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+        .replace('\r', " ");
+    let mut out = if content.trim_start().starts_with("---\n") {
+        content.to_string()
+    } else {
+        format!("---\ntitle: \"{escaped_title}\"\nsource: shutong-wiki\n---\n\n{content}")
+    };
+    // Scan only prose lines outside fenced code blocks.
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in content.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            prose_lines.push(line);
+        }
+    }
+    let prose_lower = prose_lines.join("\n").to_lowercase();
+    let mut related: Vec<String> = Vec::new();
+    for other in all_entities {
+        let ot = other.trim();
+        if ot.is_empty() || ot.eq_ignore_ascii_case(entity) || ot.chars().count() < 2 {
+            continue;
+        }
+        let link = format!("[[{ot}]]");
+        if out.contains(&link) {
+            continue;
+        }
+        if prose_lower.contains(&ot.to_lowercase()) && related.len() < 12 {
+            related.push(link);
+        }
+    }
+    let has_related_heading = out.lines().any(|l| l.trim() == "## Related");
+    if !related.is_empty() && !has_related_heading {
+        out.push_str("\n\n## Related\n");
+        for link in related {
+            out.push_str(&format!("- {link}\n"));
+        }
+    }
+    out
+}
+
+fn sync_wiki_dir(dir: &std::path::Path, dry_run: bool) -> Value {
+    let wiki_dir = dir.join("wiki");
+    if !dry_run {
+        if let Err(e) = std::fs::create_dir_all(&wiki_dir) {
+            die(&format!("create wiki sync dir failed: {e}"));
+        }
+    }
+    let state_path = dir.join(".shutong-wiki-sync-state.json");
+    let mut state: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+
+    let list_val = get("/api/wiki_list", &[]);
+    let entries = list_val.as_array().cloned().unwrap_or_default();
+    let all_entities: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e["entity"].as_str().map(str::to_string))
+        .filter(|e| is_safe_wiki_filename(e))
+        .collect();
+
+    let mut remote_docs = std::collections::BTreeMap::new();
+    for ent in &all_entities {
+        let detail = post("/api/wiki_read", json!({"entity": ent}));
+        if detail["found"].as_bool() == Some(true) {
+            if let Some(body) = detail["content"].as_str() {
+                let fname = format!("{ent}.md");
+                if is_safe_sync_filename(&fname) {
+                    remote_docs.insert(fname, render_wiki_obsidian_md(ent, body, &all_entities));
+                }
+            }
+        }
+    }
+
+    let mut local_docs = std::collections::BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(&wiki_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if is_safe_sync_filename(name) {
+                    if let Ok(body) = std::fs::read_to_string(&p) {
+                        local_docs.insert(name.to_string(), body);
+                    }
+                }
+            }
+        }
+    }
+
+    let plan = plan_doc_sync(&local_docs, &remote_docs, &state);
+    let mut pulled = 0usize;
+    let mut skipped_local = 0usize;
+    let mut conflicts = 0usize;
+    let mut failed = 0usize;
+    for (file, op) in &plan {
+        match op {
+            DocSyncOp::Unchanged => {}
+            DocSyncOp::PullFromServer => {
+                if let Some(body) = remote_docs.get(file) {
+                    if !dry_run {
+                        if let Err(e) = std::fs::write(wiki_dir.join(file), body) {
+                            eprintln!("❌ write wiki failed ({file}): {e}");
+                            failed += 1;
+                            continue;
+                        }
+                        state.insert(file.clone(), sha256_hex(body));
+                    }
+                    pulled += 1;
+                }
+            }
+            DocSyncOp::PushToServer => {
+                // Wiki pages are derived projections on the server; preserve local edits without overwriting.
+                skipped_local += 1;
+            }
+            DocSyncOp::Conflict => {
+                eprintln!("⚠️ wiki sync conflict (skipped, never overwritten): {file}");
+                conflicts += 1;
+            }
+        }
+    }
+    if !dry_run {
+        let state_json = serde_json::to_string_pretty(&state).unwrap_or_default();
+        if let Err(e) = std::fs::write(&state_path, state_json) {
+            die(&format!("save wiki sync state failed: {e}"));
+        }
+    }
+    json!({"pulled": pulled, "skipped_local": skipped_local, "conflicts": conflicts, "failed": failed})
+}
+
 fn doc_sync_cmd(a: &Args) {
     let dir = std::path::PathBuf::from(a.opt("dir").unwrap_or("./shutong-docs"));
     let dry_run = a.flag("dry-run");
+    let sync_wiki = a.flag("wiki");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         die(&format!("create sync dir failed: {e}"));
     }
@@ -2987,15 +3166,34 @@ fn doc_sync_cmd(a: &Args) {
             die(&format!("save sync state failed: {e}"));
         }
     }
-    println!(
-        "{}",
-        pretty(&json!({"ok": failed == 0, "dry_run": dry_run, "pulled": pulled, "pushed": pushed, "conflicts": conflicts, "failed": failed}))
-    );
+    let wiki_summary = if sync_wiki {
+        Some(sync_wiki_dir(&dir, dry_run))
+    } else {
+        None
+    };
+    let mut out = json!({"ok": failed == 0, "dry_run": dry_run, "pulled": pulled, "pushed": pushed, "conflicts": conflicts, "failed": failed});
+    if let Some(ws) = wiki_summary {
+        out["wiki"] = ws;
+    }
+    println!("{}", pretty(&out));
 }
 
 #[cfg(test)]
 mod t42_doc_sync_tests {
     use super::*;
+
+    #[test]
+    fn t71_render_wiki_obsidian_md_adds_frontmatter_and_wikilinks() {
+        let md = render_wiki_obsidian_md(
+            "Flat\"Index",
+            "Uses SqliteWal for storage and mentions FlatIndex.\n```\nHiddenEnt\n```",
+            &["Flat\"Index".to_string(), "SqliteWal".to_string(), "HiddenEnt".to_string()],
+        );
+        assert!(md.starts_with("---\ntitle: \"Flat\\\"Index\"\nsource: shutong-wiki\n---"), "{md}");
+        assert!(md.contains("[[SqliteWal]]"));
+        assert!(!md.contains("[[HiddenEnt]]"), "must ignore fenced code blocks: {md}");
+        assert!(!md.contains("[[Flat\"Index]]"), "should not self-link");
+    }
 
     #[test]
     fn sync_filename_guard_rejects_traversal_and_hidden_files() {

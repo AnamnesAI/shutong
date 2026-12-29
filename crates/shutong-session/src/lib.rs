@@ -1839,6 +1839,206 @@ pub fn split_session_batches(
     batches
 }
 
+/// Offline read-only search over an exported Shutong space capsule SQLite DB (`shutong-capsule-v1`).
+/// Opens strictly read-only with `query_only=ON` (and `immutable=1` fallback) so no `-wal`/`-shm` is created.
+pub fn search_capsule_db(
+    db_path: &Path,
+    query: &str,
+    top_n: usize,
+    kind: &str,
+) -> Result<serde_json::Value, String> {
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return Err("query cannot be empty".to_string());
+    }
+    if !db_path.exists() {
+        return Err(format!("capsule DB not found: {}", db_path.display()));
+    }
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut meta = serde_json::Map::new();
+    if sqlite_table_exists_scan(&conn, "capsule_meta") {
+        if let Ok(mut st) = conn.prepare("SELECT key, value FROM capsule_meta") {
+            if let Ok(it) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (k, v) in it.flatten() {
+                    meta.insert(k, json!(v));
+                }
+            }
+        }
+    }
+
+    let q_lower = q_trim.to_lowercase();
+    let mut terms: Vec<String> = q_lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'' | '/'))
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect();
+    // Add overlapping CJK bigrams so multi-word CJK queries match partial overlaps offline.
+    let mut cjk_bigrams: Vec<String> = Vec::new();
+    for term in &terms {
+        if !term.is_ascii() {
+            let chars: Vec<char> = term.chars().collect();
+            if chars.len() >= 3 {
+                for w in chars.windows(2) {
+                    let bg: String = w.iter().collect();
+                    if !terms.contains(&bg) && !cjk_bigrams.contains(&bg) {
+                        cjk_bigrams.push(bg);
+                    }
+                }
+            }
+        }
+    }
+    terms.extend(cjk_bigrams);
+    if !terms.contains(&q_lower) {
+        terms.push(q_lower.clone());
+    }
+    let score_text = |title: &str, body: &str, boost: f64| -> f64 {
+        let tl = title.to_lowercase();
+        let bl = body.to_lowercase();
+        let mut s = 0.0f64;
+        if tl.contains(&q_lower) {
+            s += 5.0;
+        }
+        if bl.contains(&q_lower) {
+            s += 3.0;
+        }
+        for term in &terms {
+            if term.chars().count() < 2 {
+                continue;
+            }
+            if tl.contains(term) {
+                s += 1.5;
+            }
+            if bl.contains(term) {
+                s += 0.7;
+            }
+        }
+        if s > 0.0 {
+            s + boost
+        } else {
+            0.0
+        }
+    };
+
+    let want_mem = matches!(kind, "all" | "memory");
+    let want_chunk = matches!(kind, "all" | "chunk");
+    let want_ent = matches!(kind, "all" | "entity");
+    if !want_mem && !want_chunk && !want_ent {
+        return Err(format!("invalid kind '{kind}': expected all|memory|chunk|entity"));
+    }
+
+    let mut scored: Vec<(f64, serde_json::Value)> = Vec::new();
+    if want_mem && sqlite_table_exists_scan(&conn, "memories") {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(type,'fact'), COALESCE(importance,0.5), COALESCE(created_at,'') FROM memories",
+        ) {
+            if let Ok(it) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (id, title, content, mtype, imp, date) in it.flatten() {
+                    let s = score_text(&title, &content, imp.clamp(0.0, 1.0) * 0.5);
+                    if s > 0.0 {
+                        scored.push((
+                            s,
+                            json!({
+                                "kind": "memory",
+                                "id": id,
+                                "title": title,
+                                "type": mtype,
+                                "date": date,
+                                "text": content,
+                                "score": s,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if want_chunk && sqlite_table_exists_scan(&conn, "chunks") {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT file, COALESCE(section,''), COALESCE(type,''), COALESCE(date,''), COALESCE(text,'') FROM chunks",
+        ) {
+            if let Ok(it) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (file, section, ctype, date, text) in it.flatten() {
+                    let s = score_text(&format!("{file} {section}"), &text, 0.0);
+                    if s > 0.0 {
+                        scored.push((
+                            s,
+                            json!({
+                                "kind": "chunk",
+                                "file": file,
+                                "section": section,
+                                "type": ctype,
+                                "date": date,
+                                "text": text,
+                                "score": s,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if want_ent && sqlite_table_exists_scan(&conn, "kg_entities") {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT name, COALESCE(type,''), COALESCE(desc,'') FROM kg_entities",
+        ) {
+            if let Ok(it) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (name, etype, desc) in it.flatten() {
+                    let s = score_text(&name, &desc, 0.0);
+                    if s > 0.0 {
+                        scored.push((
+                            s,
+                            json!({
+                                "kind": "entity",
+                                "name": name,
+                                "type": etype,
+                                "text": desc,
+                                "score": s,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let results: Vec<serde_json::Value> = scored
+        .into_iter()
+        .take(top_n.clamp(1, 100))
+        .map(|(_, v)| v)
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "capsule": serde_json::Value::Object(meta),
+        "results": results,
+    }))
+}
+
 #[cfg(test)]
 mod harness_scan_tests {
     use super::*;
@@ -2499,5 +2699,38 @@ mod harness_scan_tests {
         assert!(dels.contains(&format!("codex:rollout-2026-12-16T10-02-00-{u_bot}").as_str()), "{dels:?}");
         assert!(dels.contains(&"antigravity:ag-sub"), "{dels:?}");
         assert!(dels.contains(&"zcode:model-io-z_child_task"), "{dels:?}");
+    }
+
+    #[test]
+    fn t71_search_capsule_db_is_offline_readonly_and_ranks_matches() {
+        let tmp = TempDir::new("capsule_search");
+        let db = tmp.0.join("work.capsule.db");
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE capsule_meta(key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO capsule_meta VALUES ('space', 'work'), ('format', 'shutong-capsule-v1');
+                 CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT, importance REAL, labels TEXT, created_at TEXT, space_id TEXT);
+                 INSERT INTO memories VALUES ('m1', 'FlatIndex Tuning', 'Use SIMD scan for resident FlatIndex', 'decision', 0.9, '', '2026-12-20', 'work');
+                 INSERT INTO memories VALUES ('m2', 'Other Note', 'Unrelated coffee note', 'fact', 0.5, '', '2026-12-20', 'work');
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY, file TEXT, section TEXT, type TEXT, date TEXT, text TEXT, space_id TEXT);
+                 INSERT INTO chunks VALUES (1, 'arch.md', '检索', 'lib', '2026-12-21', '混合检索支持中文分词', 'work');
+                 CREATE TABLE kg_entities(name TEXT PRIMARY KEY, type TEXT, desc TEXT, space_id TEXT);
+                 INSERT INTO kg_entities VALUES ('FlatIndex', 'component', 'Resident SIMD vector index', 'work');"
+            ).unwrap();
+        }
+        let res = search_capsule_db(&db, "FlatIndex", 5, "all").unwrap();
+        assert_eq!(res["capsule"]["space"], "work");
+        let arr = res["results"].as_array().unwrap();
+        assert!(arr.len() >= 2);
+        assert!(arr.iter().any(|r| r["kind"] == "memory" && r["id"] == "m1"));
+        assert!(arr.iter().any(|r| r["kind"] == "entity" && r["name"] == "FlatIndex"));
+
+        let zh = search_capsule_db(&db, "中文分词", 5, "chunk").unwrap();
+        assert_eq!(zh["results"].as_array().unwrap().len(), 1);
+        assert_eq!(zh["results"][0]["file"], "arch.md");
+
+        assert!(!tmp.0.join("work.capsule.db-wal").exists());
+        assert!(!tmp.0.join("work.capsule.db-shm").exists());
     }
 }

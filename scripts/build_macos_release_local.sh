@@ -194,14 +194,39 @@ BUNDLE_DIR="$ROOT/desktop/src-tauri/target/release/bundle"
 if [[ -d "$BUNDLE_DIR" ]]; then
   mv "$BUNDLE_DIR" "$OUT_DIR/prev-bundle.$$"
 fi
+TAURI_BUILD_RC=0
+TAURI_LOG="$OUT_DIR/tauri-build.log"
 (
   cd "$ROOT/desktop/src-tauri"
   cargo tauri build --ci --bundles dmg,app --config tauri.macos.conf.json -- --locked
-)
+) 2>&1 | tee "$TAURI_LOG" || TAURI_BUILD_RC=$?
 
 echo "=== 5. Binary leak scan ==="
 APP_BUNDLE="$BUNDLE_DIR/macos/Shutong.app"
-DMG_SRC="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*${VERSION}*.dmg" | head -n 1)"
+if [[ ! -d "$APP_BUNDLE" ]]; then
+  echo "Shutong.app bundle missing after cargo tauri build (exit=$TAURI_BUILD_RC)" >&2
+  exit 1
+fi
+DMG_SRC="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*${VERSION}*.dmg" 2>/dev/null | head -n 1 || true)"
+if [[ "$TAURI_BUILD_RC" -ne 0 ]]; then
+  if [[ -z "$DMG_SRC" || ! -f "$DMG_SRC" ]] && grep -qE 'bundle_dmg\.sh|-1712|AppleEvent|osascript' "$TAURI_LOG"; then
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+      arm64) DMG_ARCH="aarch64" ;;
+      *) DMG_ARCH="$ARCH" ;;
+    esac
+    echo "WARN: cargo tauri dmg bundler failed in headless session (exit=$TAURI_BUILD_RC). Falling back to hdiutil create."
+    mkdir -p "$BUNDLE_DIR/dmg"
+    DMG_STAGE="$(mktemp -d "$OUT_DIR/dmg-stage.XXXXXX")"
+    cp -R "$APP_BUNDLE" "$DMG_STAGE/Shutong.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    DMG_SRC="$BUNDLE_DIR/dmg/Shutong_${VERSION}_${DMG_ARCH}.dmg"
+    hdiutil create -volname "Shutong" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_SRC"
+  else
+    echo "cargo tauri build failed (exit=$TAURI_BUILD_RC); see $TAURI_LOG" >&2
+    exit "$TAURI_BUILD_RC"
+  fi
+fi
 if [[ -z "$DMG_SRC" || ! -f "$DMG_SRC" ]]; then
   echo "Expected DMG for version $VERSION not found under $BUNDLE_DIR/dmg" >&2
   exit 1
@@ -276,7 +301,10 @@ if [[ -n "$UPLOAD_DRAFT_TAG" ]]; then
     echo "Refusing upload: release $UPLOAD_DRAFT_TAG is not a draft (isDraft=$IS_DRAFT)" >&2
     exit 1
   fi
-  gh release upload "$UPLOAD_DRAFT_TAG" "${UPLOAD_ASSETS[@]}" --repo "$REPO_SLUG" --clobber
+  for asset in "${UPLOAD_ASSETS[@]}"; do
+    echo "Uploading $(basename "$asset")..."
+    gh release upload "$UPLOAD_DRAFT_TAG" "$asset" --repo "$REPO_SLUG" --clobber
+  done
 fi
 
 ls -lh "${UPLOAD_ASSETS[@]}"

@@ -986,6 +986,17 @@ pub(crate) async fn pending_resolve_api(headers: axum::http::HeaderMap, uri: axu
             crate::agent::extraction_fp_write(&content, "rejected", &title, &pspace);
             return serde_json::json!({"ok": true, "action": "rejected"});
         }
+        // T6.3: Skill discovery candidates promoted directly to memory.db `skills` without requiring GGUF embedder.
+        if mtype == "skill" {
+            if scope.is_some() {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": "skill approval requires owner/root privileges"
+                });
+            }
+            let mconn = mem_db();
+            return promote_pending_skill_on(&conn, &mconn, &pid, &title, &content, &src);
+        }
         // 转正走 remember_core（重复检测/入库 kernel.db + memory.db 详单）；enriches 链接属 后续。
         // 模型缺失/转正失败时 pending 行必须保留（原 DELETE 在验模之前，
         // 失败即数据丢失——无模型机器上「采纳」一步踩中）——删行移到转正成功之后
@@ -1033,6 +1044,77 @@ pub(crate) async fn pending_resolve_api(headers: axum::http::HeaderMap, uri: axu
         return (axum::http::StatusCode::NOT_FOUND, Json(v)).into_response();
     }
     Json(v).into_response()
+}
+
+/// Promote an approved `type='skill'` row from `kernel.db:pending` into `memory.db:skills`
+/// and enqueue a sync outbox event without requiring the local GGUF embedder.
+pub(crate) fn promote_pending_skill_on(
+    kconn: &Connection,
+    mconn: &Connection,
+    pid: &str,
+    title: &str,
+    content: &str,
+    src: &str,
+) -> serde_json::Value {
+    let name: String = title.trim().chars().take(40).collect();
+    let body = content.trim();
+    if name.is_empty() || body.is_empty() {
+        return serde_json::json!({"ok": false, "error": "skill name/body cannot be empty"});
+    }
+    let _ = mconn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY, name TEXT, body TEXT, enabled INTEGER DEFAULT 1, created_at TEXT);"
+    );
+    let dup: i64 = mconn
+        .query_row("SELECT COUNT(*) FROM skills WHERE LOWER(name)=LOWER(?)", [&name], |r| r.get(0))
+        .unwrap_or(0);
+    if dup > 0 {
+        return serde_json::json!({
+            "ok": false,
+            "action": "duplicate",
+            "reason": "duplicate",
+            "error": format!("skill '{name}' already exists (pending row retained for explicit reject)"),
+        });
+    }
+    let sid = format!("skill_{}", &uuid_v4()[..8]);
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    if let Err(e) = mconn.execute(
+        "INSERT INTO skills(id,name,body,enabled,created_at) VALUES(?,?,?,1,?)",
+        rusqlite::params![sid, name, body, created],
+    ) {
+        return serde_json::json!({"ok": false, "error": format!("skill insert failed: {e}")});
+    }
+    let has_outbox: bool = kconn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_outbox {
+        crate::enqueue_outbox(
+            kconn,
+            "default",
+            "skill",
+            &sid,
+            "upsert",
+            0,
+            1,
+            &serde_json::json!({"name": name, "body": body, "enabled": 1}),
+        );
+    }
+    let pending_deleted = kconn.execute("DELETE FROM pending WHERE id=?", [pid]).is_ok();
+    let mut resp = serde_json::json!({
+        "ok": true,
+        "action": "accepted",
+        "kind": "skill",
+        "id": sid,
+        "name": name,
+        "source_ref": src,
+    });
+    if !pending_deleted {
+        resp["warning"] = serde_json::json!("skill inserted but pending row deletion failed");
+    }
+    resp
 }
 
 /// 审计修复【P2】：pending 采纳结果统一成形——ok:false 时 action 如实报
@@ -8608,5 +8690,42 @@ mod exp_t9_routes_tests {
         }
         let e = super::legacy_flags(&j(r#"{"restore": true, "sweep_archived": true}"#)).unwrap_err();
         assert!(e.contains("cannot be combined"), "{e}");
+    }
+
+    #[test]
+    fn t63_promote_pending_skill_without_embedder() {
+        let k = rusqlite::Connection::open_in_memory().unwrap();
+        let m = rusqlite::Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE pending(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT, importance REAL, confidence REAL, source_ref TEXT, created_at TEXT, space_id TEXT DEFAULT 'default');
+             CREATE TABLE outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT, obj_type TEXT, obj_id TEXT, op TEXT, base_rev INTEGER, new_rev INTEGER, payload TEXT, device_id TEXT, created_at TEXT, sent_at TEXT DEFAULT '');
+             INSERT INTO pending VALUES ('pend_sk_1', 'Release Checklist', '## Steps\n1. Check CI', 'skill', 0.7, 0.9, 'skill_discover', '2026-12-29', 'default');
+             INSERT INTO pending VALUES ('pend_sk_2', 'Release Checklist', '## Steps\n1. Duplicate', 'skill', 0.7, 0.9, 'skill_discover', '2026-12-29', 'default');"
+        ).unwrap();
+        let r1 = super::promote_pending_skill_on(
+            &k,
+            &m,
+            "pend_sk_1",
+            "Release Checklist",
+            "## Steps\n1. Check CI",
+            "skill_discover",
+        );
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["kind"], "skill");
+        let n_skills: i64 = m.query_row("SELECT COUNT(*) FROM skills WHERE name='Release Checklist' AND enabled=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_skills, 1);
+        let n_pend_left: i64 = k.query_row("SELECT COUNT(*) FROM pending WHERE id='pend_sk_1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_pend_left, 0);
+
+        let r2 = super::promote_pending_skill_on(
+            &k,
+            &m,
+            "pend_sk_2",
+            "Release Checklist",
+            "## Steps\n1. Duplicate",
+            "skill_discover",
+        );
+        assert_eq!(r2["ok"], false);
+        assert_eq!(r2["reason"], "duplicate");
     }
 }
