@@ -2051,7 +2051,105 @@ pub(crate) fn kg_llm_unavailable(e: LlmSendError) -> Option<String> {
 
 /// 单文件抽取的纯解析结果（LLM 调用在事务外）
 #[derive(Debug)]
-pub(crate) struct KgFileOut { entities: Vec<String>, relations: Vec<(String, String)> }
+pub(crate) struct KgFileOut {
+    entities: Vec<(String, String, String)>,
+    relations: Vec<(String, String, String, String)>,
+}
+
+/// Automatically invalidate active conflicting edges (never physically deleting history rows).
+/// For functional relations (`belongs_to`, `owned_by`, `deployed_on`, `uses_version`, `status_is`),
+/// any other active edge with the same `(a, rtype)` pointing to a different `b' != b` is stamped with
+/// `invalid_at` and `invalidated_by`. For `replaces`/`supersedes`, active prior `a->b` edges of other
+/// types are marked invalidated.
+pub(crate) fn kg_auto_invalidate_conflicting_edges(
+    conn: &Connection,
+    a: &str,
+    b: &str,
+    new_rtype: &str,
+    actor: &str,
+) -> usize {
+    let rt = new_rtype.trim().to_lowercase();
+    if a.is_empty() || b.is_empty() || rt.is_empty() {
+        return 0;
+    }
+    let cols: std::collections::HashSet<String> = conn
+        .prepare("PRAGMA table_info(kg_relations)")
+        .and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, String>(1))
+                .map(|it| it.filter_map(row_ok).collect())
+        })
+        .unwrap_or_default();
+    if !cols.contains("invalid_at") {
+        return 0;
+    }
+    let has_ib = cols.contains("invalidated_by");
+    let has_ub = cols.contains("updated_by");
+    let marker = format!("superseded_by:{a}->{b}:{rt}");
+    let now = now_utc();
+
+    const FUNCTIONAL_RELS: &[&str] = &[
+        "belongs_to", "owned_by", "deployed_on", "uses_version", "status_is",
+    ];
+    let has_ent_space: bool = conn
+        .prepare("SELECT space_id FROM kg_entities WHERE 1=0")
+        .is_ok();
+    let space_filter = if has_ent_space {
+        " AND COALESCE((SELECT e.space_id FROM kg_entities e WHERE e.name=kg_relations.a LIMIT 1),'default') = \
+          COALESCE((SELECT e.space_id FROM kg_entities e WHERE e.name=?6 LIMIT 1),'default')"
+    } else {
+        ""
+    };
+    let mut set_parts = vec!["invalid_at=?1"];
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&now];
+    if has_ib {
+        set_parts.push("invalidated_by=?2");
+        params.push(&marker);
+    }
+    if has_ub {
+        let idx = params.len() + 1;
+        set_parts.push(match idx {
+            2 => "updated_by=?2",
+            _ => "updated_by=?3",
+        });
+        params.push(&actor);
+    }
+    let a_idx = params.len() + 1;
+    let b_idx = params.len() + 2;
+    let rt_idx = params.len() + 3;
+    let mut invalidated = 0usize;
+    if FUNCTIONAL_RELS.contains(&rt.as_str()) {
+        params.push(&a);
+        params.push(&b);
+        params.push(&rt);
+        let sf = if has_ent_space {
+            format!(
+                " AND COALESCE((SELECT e.space_id FROM kg_entities e WHERE e.name=kg_relations.a LIMIT 1),'default') = \
+                  COALESCE((SELECT e.space_id FROM kg_entities e WHERE e.name=?{a_idx} LIMIT 1),'default')"
+            )
+        } else {
+            let _ = space_filter;
+            String::new()
+        };
+        let sql = format!(
+            "UPDATE kg_relations SET {} WHERE a=?{a_idx} AND type=?{rt_idx} AND b!=?{b_idx} AND COALESCE(invalid_at,'')=''{sf}",
+            set_parts.join(", ")
+        );
+        if let Ok(n) = conn.execute(&sql, params.as_slice()) {
+            invalidated += n;
+        }
+    } else if matches!(rt.as_str(), "replaces" | "supersedes") {
+        params.push(&a);
+        params.push(&b);
+        let sql = format!(
+            "UPDATE kg_relations SET {} WHERE a=?{a_idx} AND b=?{b_idx} AND type NOT IN ('replaces','supersedes') AND COALESCE(invalid_at,'')=''",
+            set_parts.join(", ")
+        );
+        if let Ok(n) = conn.execute(&sql, params.as_slice()) {
+            invalidated += n;
+        }
+    }
+    invalidated
+}
 
 /// 旧版实现 extract_file：分段（≤3 段×8000 字符）→ LLM 抽取 → 归一实体/关系收集。
 /// 正文 <80 字符返回空结果（仍记 ledger done）。失败返回 Err（调用方入死信）。
@@ -2073,8 +2171,20 @@ pub(crate) fn kg_extract_segments_until(path: &std::path::Path,
     let total = chars.len().min(8000 * 3);
     let segs: Vec<String> = (0..total).step_by(8000)
         .map(|i| chars[i..(i + 8000).min(total)].iter().collect()).collect();
-    let mut entities: Vec<String> = vec![];
-    let mut relations: Vec<(String, String)> = vec![];
+    let onto = crate::kg::load_ontology();
+    let known_entity_types: std::collections::HashSet<String> = onto["entity_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.as_str()
+                .or_else(|| v["name"].as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    let mut entities: Vec<(String, String, String)> = vec![];
+    let mut relations: Vec<(String, String, String, String)> = vec![];
     let mut llm_ok = 0usize;
     let seg_total = segs.len();
     for (i, seg) in segs.iter().enumerate() {
@@ -2102,15 +2212,26 @@ pub(crate) fn kg_extract_segments_until(path: &std::path::Path,
         for e in out["entities"].as_array().unwrap_or(&vec![]) {
             let name = e["name"].as_str().unwrap_or("");
             if name.is_empty() { continue; }
-            kg_upsert_entity_staged(&mut entities, name);
+            let raw_et = e["type"].as_str().unwrap_or("").trim().to_lowercase();
+            let etype = if !raw_et.is_empty()
+                && (known_entity_types.is_empty() || known_entity_types.contains(&raw_et))
+            {
+                raw_et
+            } else {
+                String::new()
+            };
+            let edesc: String = e["desc"].as_str().unwrap_or("").trim().chars().take(240).collect();
+            kg_upsert_entity_typed_staged(&mut entities, name, &etype, &edesc);
         }
         for r in out["relations"].as_array().unwrap_or(&vec![]) {
             let (a_raw, b_raw) = (r["a"].as_str().unwrap_or(""), r["b"].as_str().unwrap_or(""));
             if a_raw.is_empty() || b_raw.is_empty() { continue; }
             let (a, b) = (kg_norm_name(a_raw), kg_norm_name(b_raw));
             if a.is_empty() || b.is_empty() || a == b { continue; }
+            let rtype = crate::kg::canonicalize_relation_type(&onto, r["type"].as_str().unwrap_or(""));
+            let rdesc: String = r["desc"].as_str().unwrap_or("").trim().chars().take(300).collect();
             // 端点可能来自其他段落/文件：不存在则由统一落库阶段极简补齐
-            relations.push((a, b));
+            relations.push((a, b, rtype, rdesc));
         }
     }
     // 不做静默降级（ 红线）：正文达标但 LLM 全段无响应 → Err 走死信重试，
@@ -2121,11 +2242,25 @@ pub(crate) fn kg_extract_segments_until(path: &std::path::Path,
     Ok(KgFileOut { entities, relations })
 }
 
-/// 收集去重后的归一实体名（落库统一在事务内做，这里只暂存名单）
-pub(crate) fn kg_upsert_entity_staged(entities: &mut Vec<String>, name: &str) -> Option<String> {
+/// 收集去重后的归一实体名（含类型/描述，落库统一在事务内做）
+pub(crate) fn kg_upsert_entity_typed_staged(
+    entities: &mut Vec<(String, String, String)>,
+    name: &str,
+    etype: &str,
+    desc: &str,
+) -> Option<String> {
     let n = kg_norm_name(name);
     if n.chars().count() < 2 || n.chars().all(|c| c.is_ascii_digit()) { return None; }
-    if !entities.contains(&n) { entities.push(n.clone()); }
+    if let Some(existing) = entities.iter_mut().find(|(en, _, _)| en == &n) {
+        if existing.1.is_empty() && !etype.is_empty() {
+            existing.1 = etype.to_string();
+        }
+        if existing.2.is_empty() && !desc.is_empty() {
+            existing.2 = desc.to_string();
+        }
+    } else {
+        entities.push((n.clone(), etype.to_string(), desc.to_string()));
+    }
     Some(n)
 }
 
@@ -2216,13 +2351,33 @@ pub(crate) fn kg_extract_pending_with(limit: Option<usize>, reset: bool, soft_se
         let tx_res = conn.transaction().and_then(|tx| {
             let writes = match outcome {
                 Ok(out) => {
-                    for en in &out.entities {
-                        kg_upsert_entity(&tx, en, "", "", "self", &[], &name);
+                    let onto = crate::kg::load_ontology();
+                    let type_map: std::collections::HashMap<&str, &str> = out
+                        .entities
+                        .iter()
+                        .map(|(en, et, _)| (en.as_str(), et.as_str()))
+                        .collect();
+                    for (en, etype, edesc) in &out.entities {
+                        kg_upsert_entity(&tx, en, etype, edesc, "self", &[], &name);
                     }
-                    for (a, b) in &out.relations {
+                    for (a, b, rtype, rdesc) in &out.relations {
                         let _ = kg_upsert_entity(&tx, a, "", "", "self", &[], &name);
                         let _ = kg_upsert_entity(&tx, b, "", "", "self", &[], &name);
-                        kg_upsert_relation(&tx, a, b, "", "", "self", 1.0, 1.0, &name);
+                        if !rtype.is_empty() {
+                            let at = type_map.get(a.as_str()).copied().unwrap_or("");
+                            let bt = type_map.get(b.as_str()).copied().unwrap_or("");
+                            for issue in crate::kg::validate_relation_typed(&onto, rtype, a, at, b, bt) {
+                                if issue["code"] == "allow-mismatch" {
+                                    log_event(
+                                        "warn",
+                                        "kg-ontology",
+                                        &format!("{name}: {}", issue["msg"].as_str().unwrap_or("")),
+                                    );
+                                }
+                            }
+                            let _ = kg_auto_invalidate_conflicting_edges(&tx, a, b, rtype, &name);
+                        }
+                        kg_upsert_relation(&tx, a, b, rtype, rdesc, "self", 1.0, 1.0, &name);
                     }
                     let n_rel = out.relations.len() as i64;
                     let n_ent = out.entities.len() as i64;
@@ -6797,5 +6952,30 @@ mod exp_t8_crystal_bucket_tests {
         assert_eq!(m["total_queries"], 4);
         assert_eq!(m["repeated_query_clusters"], 1);
         assert_eq!(m["drilldown_ratio"], 0.5);
+    }
+
+    #[test]
+    fn t61_auto_invalidate_conflicting_edges_preserves_history() {
+        let conn = Connection::open_in_memory().unwrap();
+        kg_ensure_union_schema(&conn).unwrap();
+        kg_upsert_relation(&conn, "api", "node_a", "deployed_on", "old host", "doc", 1.0, 1.0, "a.md");
+        let n = kg_auto_invalidate_conflicting_edges(&conn, "api", "node_b", "deployed_on", "b.md");
+        assert_eq!(n, 1);
+        kg_upsert_relation(&conn, "api", "node_b", "deployed_on", "new host", "doc", 1.0, 1.0, "b.md");
+
+        let (inv_at, inv_by): (String, String) = conn.query_row(
+            "SELECT invalid_at, invalidated_by FROM kg_relations WHERE a='api' AND b='node_a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert!(!inv_at.is_empty(), "old edge must be stamped invalid_at, never deleted");
+        assert!(inv_by.contains("superseded_by:api->node_b:deployed_on"), "{inv_by}");
+
+        let new_inv: String = conn.query_row(
+            "SELECT invalid_at FROM kg_relations WHERE a='api' AND b='node_b'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(new_inv.is_empty(), "new edge must stay active");
     }
 }

@@ -1514,6 +1514,118 @@ pub(crate) async fn serve() {
         }
     }
 
+    /// Stage validated skill discovery candidates into `kernel.db:pending` with `type='skill'`.
+    /// Idempotent across both `memory.db:skills` and existing pending skill candidates.
+    fn enqueue_skill_candidates_on(
+        kconn: &Connection,
+        mconn: &Connection,
+        candidates: &[serde_json::Value],
+    ) -> serde_json::Value {
+        ensure_pending(kconn);
+        let existing_skills: std::collections::HashSet<String> = mconn
+            .prepare("SELECT name FROM skills")
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(0))
+                    .map(|it| it.filter_map(row_ok).map(|s| s.trim().to_lowercase()).collect())
+            })
+            .unwrap_or_default();
+        let mut existing_pending: std::collections::HashSet<String> = kconn
+            .prepare("SELECT title FROM pending WHERE type='skill'")
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(0))
+                    .map(|it| it.filter_map(row_ok).map(|s| s.trim().to_lowercase()).collect())
+            })
+            .unwrap_or_default();
+        let mut enqueued = Vec::new();
+        let mut skipped = 0usize;
+        for c in candidates.iter().take(20) {
+            let name: String = c["name"].as_str().unwrap_or("").trim().chars().take(40).collect();
+            if name.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let key = name.to_lowercase();
+            if existing_skills.contains(&key) || existing_pending.contains(&key) {
+                skipped += 1;
+                continue;
+            }
+            let md = c["markdown"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| format_structured_skill_md(c))
+                .or_else(|| c["body"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            if md.trim().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let conf = c["confidence"].as_f64().unwrap_or(0.8).clamp(0.0, 1.0);
+            let pid = format!("pend_sk_{}", &uuid_v4()[..10]);
+            if kconn
+                .execute(
+                    "INSERT INTO pending(id,title,content,type,importance,confidence,source_ref,created_at,space_id) \
+                     VALUES(?,?,?,'skill',0.7,?,'skill_discover',?,'default')",
+                    rusqlite::params![pid, name, md, conf, now_utc()],
+                )
+                .is_ok()
+            {
+                existing_pending.insert(key);
+                enqueued.push(serde_json::json!({"id": pid, "name": name}));
+            } else {
+                skipped += 1;
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "enqueued": enqueued.len(),
+            "skipped": skipped,
+            "items": enqueued,
+        })
+    }
+
+    async fn skill_discover_enqueue_api(
+        headers: axum::http::HeaderMap,
+        uri: axum::http::Uri,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if identity_principal_of(&headers, &uri).is_some() {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"ok": false, "error": "skill discovery enqueue requires owner/root privileges"})),
+            )
+                .into_response();
+        }
+        let candidates = match body.get("candidates").and_then(|v| v.as_array()).cloned() {
+            Some(list) => list,
+            None => {
+                let Json(discovered) = skill_discover_api().await;
+                if let Some(err) = discovered.get("error") {
+                    return (
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({"ok": false, "error": err})),
+                    )
+                        .into_response();
+                }
+                discovered.as_array().cloned().unwrap_or_default()
+            }
+        };
+        let res = tokio::task::spawn_blocking(move || -> serde_json::Value {
+            let Ok(kconn) = Connection::open(&kernel_db()) else {
+                return serde_json::json!({"ok": false, "error": "kernel.db unavailable"});
+            };
+            let _ = kconn.busy_timeout(std::time::Duration::from_millis(5000));
+            let mconn = match mem_db_raw() {
+                Ok(c) => c,
+                Err(e) => return serde_json::json!({"ok": false, "error": format!("memory.db unavailable: {e}")}),
+            };
+            enqueue_skill_candidates_on(&kconn, &mconn, &candidates)
+        })
+        .await
+        .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": format!("skill enqueue worker failed: {e}")}));
+        Json(res).into_response()
+    }
+
     // wiki_gen_api 已迁至 apps/kernel/src/http/wiki_gen.rs
     // ═══ / 配套：审裁计划列表（历史与状态可查询）═══
     // ═══ ：空间列表/创建 ═══
@@ -1741,6 +1853,7 @@ pub(crate) async fn serve() {
         .route("/api/v2/sessions/rename", post(session_index::session_v2_rename_api))
         .route("/api/v2/sessions/delete", post(session_index::session_v2_delete_api))
         .route("/api/v2/sessions/sync_meta", post(session_index::sessions_v2_sync_meta_api))
+        .route("/api/v2/handoffs", get(http::sessions::handoffs_list_api))
         .route("/api/v2/handoffs/emit", post(http::sessions::handoff_emit_api))
         .route("/api/v2/handoffs/claim", post(http::sessions::handoff_claim_api))
         .route("/api/v2/sessions/{key}", get(session_index::session_v2_detail_api))
@@ -1773,6 +1886,8 @@ pub(crate) async fn serve() {
         .route("/api/v2/tree", get(tree_api))
         .route("/api/v2/wiki/topics", get(wiki_topics_list_api).post(wiki_topics_rebuild_api))
         .route("/api/v2/wiki/topics/summarize", post(wiki_topics_summarize_api))
+        .route("/api/v2/wiki/overview", get(http::wiki_gen::wiki_overview_api))
+        .route("/api/v2/kg/slim", post(kg::kg_entity_slim_api))
         .route("/api/v2/labels", get(labels_list_api))
         .route("/api/v2/labels/rename", post(labels_rename_api))
         .route("/api/stats", get(stats_api))
@@ -1924,7 +2039,7 @@ pub(crate) async fn serve() {
         .route("/api/model_slots_save", post(model_slots_save_api))
         .route("/api/skill_add", post(skill_add_api))
         .route("/api/skill_drop", post(skill_drop_api))
-        .route("/api/skill_discover", get(skill_discover_api))
+        .route("/api/skill_discover", get(skill_discover_api).post(skill_discover_enqueue_api))
         .route("/api/v2/skills/proposals", get(skill_proposals_api))
         .route("/api/v2/skills/propose", post(skill_propose_api))
         .route("/api/v2/skills/bench", post(skill_bench_api))

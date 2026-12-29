@@ -725,6 +725,42 @@ fn setup_mcp_json_and_md(
     steps
 }
 
+/// Write Shutong's portable lifecycle `hooks.json` descriptor (matching the `claude_code`/`codex`
+/// schema used by `st-cli hook --event ... --tool ...`) idempotently for hook-compatible runners.
+fn wire_host_hooks_json(hooks_path: &std::path::Path, tool: &str) -> Result<String, String> {
+    let exe = st_cli_exe_path().unwrap_or_else(|| "st-cli".to_string());
+    let old_hooks = std::fs::read_to_string(hooks_path).unwrap_or_default();
+    if !old_hooks.trim().is_empty() {
+        backup_file(hooks_path);
+    }
+    let mut hv: Value = if old_hooks.trim().is_empty() {
+        json!({"hooks": {}})
+    } else {
+        serde_json::from_str(&old_hooks)
+            .map_err(|e| format!("{} parse failed: {e}", hooks_path.display()))?
+    };
+    expect_object(&hv["hooks"], "hooks.json「hooks」键");
+    for (ev, matcher, sec) in [
+        ("SessionStart", "startup|clear|compact", 15u64),
+        ("UserPromptSubmit", ".*", 15u64),
+        ("Stop", ".*", 25u64),
+    ] {
+        let g = json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": format!("\"{exe}\" hook --event {ev} --tool {tool}"),
+                "timeout": sec
+            }]
+        });
+        let marker = format!("--event {ev}");
+        upsert_event_group(&mut hv["hooks"], ev, g, &[&marker]);
+    }
+    std::fs::write(hooks_path, pretty(&hv))
+        .map_err(|e| format!("write {} failed: {e}", hooks_path.display()))?;
+    Ok(format!("✅ 三钩子 → {}", hooks_path.display()))
+}
+
 fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".config").join("opencode");
@@ -760,6 +796,10 @@ fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
     std::fs::write(&md_path, inject_managed_block(&old, SKILLS_MD))
         .unwrap_or_else(|e| die(&format!("write {} failed: {e}", md_path.display())));
     steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    match wire_host_hooks_json(&dir.join("hooks.json"), "opencode") {
+        Ok(msg) => steps.push(msg),
+        Err(e) => steps.push(format!("⚠️ {e}")),
+    }
     steps
 }
 
@@ -767,7 +807,7 @@ fn setup_windsurf(server: &str, token: &str, profile: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".codeium").join("windsurf");
     let rules = std::path::Path::new(&home).join(".windsurfrules");
-    setup_mcp_json_and_md(
+    let mut steps = setup_mcp_json_and_md(
         &dir,
         "⚠️ ~/.codeium/windsurf 不存在（Windsurf 未安装？）",
         "mcp_config.json",
@@ -775,13 +815,20 @@ fn setup_windsurf(server: &str, token: &str, profile: &str) -> Vec<String> {
         server,
         token,
         profile,
-    )
+    );
+    if dir.exists() {
+        match wire_host_hooks_json(&dir.join("hooks.json"), "windsurf") {
+            Ok(msg) => steps.push(msg),
+            Err(e) => steps.push(format!("⚠️ {e}")),
+        }
+    }
+    steps
 }
 
 fn setup_antigravity(server: &str, token: &str, profile: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".gemini").join("antigravity");
-    setup_mcp_json_and_md(
+    let mut steps = setup_mcp_json_and_md(
         &dir,
         "⚠️ ~/.gemini/antigravity 不存在（Antigravity 未安装？）",
         "mcp_config.json",
@@ -789,7 +836,14 @@ fn setup_antigravity(server: &str, token: &str, profile: &str) -> Vec<String> {
         server,
         token,
         profile,
-    )
+    );
+    if dir.exists() {
+        match wire_host_hooks_json(&dir.join("hooks.json"), "antigravity") {
+            Ok(msg) => steps.push(msg),
+            Err(e) => steps.push(format!("⚠️ {e}")),
+        }
+    }
+    steps
 }
 
 // 原 r13_21_setup_tests 中测本模块接线原语的三条（钩子格式化四条随函数移入 hook.rs）
@@ -1076,6 +1130,21 @@ mod u2_profile_tests {
         assert_eq!(ws_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {ws_md}");
         let ag_md = std::fs::read_to_string(tmp.join(".gemini").join("antigravity").join("AGENTS.md")).unwrap();
         assert_eq!(ag_md.matches("SHUTONG:INTEGRATION:START").count(), 1, "managed block must not duplicate: {ag_md}");
+
+        for (rel, tool) in [
+            (".config/opencode/hooks.json", "opencode"),
+            (".codeium/windsurf/hooks.json", "windsurf"),
+            (".gemini/antigravity/hooks.json", "antigravity"),
+        ] {
+            let hp = tmp.join(rel);
+            let hv: Value = serde_json::from_str(&std::fs::read_to_string(&hp).unwrap()).unwrap();
+            for ev in ["SessionStart", "UserPromptSubmit", "Stop"] {
+                let arr = hv["hooks"][ev].as_array().unwrap();
+                assert_eq!(arr.len(), 1, "{rel} {ev} must be idempotent: {arr:?}");
+                let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
+                assert!(cmd.contains(&format!("--event {ev} --tool {tool}")), "{cmd}");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1607,6 +1607,22 @@ pub(crate) fn fs_ls(m: &Connection, k: &Connection, path: &str) -> Result<Vec<se
 
 pub(crate) fn fs_cat(m: &Connection, k: &Connection, path: &str) -> Result<serde_json::Value, String> {
     let p = path.trim_end_matches('/');
+    if p == "/overview" {
+        let ov = crate::http::wiki_gen::build_space_l1_overview(
+            m,
+            Some(k),
+            &["default".to_string()],
+            8,
+        );
+        return Ok(serde_json::json!({
+            "path": "/overview",
+            "uri": "mem://overview/default",
+            "derived": true,
+            "recomputable": true,
+            "body": ov["overview_md"],
+            "topics": ov["topics"],
+        }));
+    }
     let segs: Vec<&str> = p.trim_start_matches('/').splitn(2, '/').collect();
     if segs.len() < 2 || segs[1].is_empty() { return Err("cat 需要叶路径，如 /memories/{id}".into()); }
     let (bucket, leaf) = (segs[0], segs[1]);

@@ -2,8 +2,8 @@
 
 > 本文档由 `scripts/gen_api_inventory.py` 自动从 `apps/kernel/src/lib.rs` 路由表与 `crates/shutong-client/src/mcp_tools.rs` 提取生成。
 
-- **`.route(...)` 注册数**：**293**
-- **方法 × 路径总行数**：**309**（同一路径支持多个 HTTP 方法时分列）
+- **`.route(...)` 注册数**：**296**
+- **方法 × 路径总行数**：**313**（同一路径支持多个 HTTP 方法时分列）
 - **MCP 工具映射数**：**53**（详见文末 MCP 映射表与 [MCP-RUST-DESIGN.md](MCP-RUST-DESIGN.md)）
 - **默认监听地址**：`http://127.0.0.1:8431`（可通过 `ST_KERNEL_PORT` / `ST_KERNEL_BIND` 覆盖）
 - **鉴权策略**：除前端静态壳（`/ui/*`）、登录初始化入口（`/api/auth/status`、`/api/auth/init`、`/api/auth/login`）、一次性配对兑换、`/updater/*` 与本地 `/docs` 外，全部接口默认校验 `x-shutong-key` / 会话凭据。
@@ -82,7 +82,7 @@
 | `GET` | `/api/review_queue` | `review_queue_api` | CLI |
 | `POST` | `/api/review_confirm` | `review_confirm_api` | CLI |
 
-## 知识图谱、Wiki 与结晶（37）
+## 知识图谱、Wiki 与结晶（38）
 
 | 方法 | 路径 | 处理函数 | 已知消费方 |
 |---|---|---|---|
@@ -94,6 +94,7 @@
 | `GET` | `/api/v2/wiki/topics` | `wiki_topics_list_api` | UI + MCP + CLI |
 | `POST` | `/api/v2/wiki/topics` | `wiki_topics_rebuild_api` | UI + CLI |
 | `POST` | `/api/v2/wiki/topics/summarize` | `wiki_topics_summarize_api` | UI |
+| `GET` | `/api/v2/wiki/overview` | `http::wiki_gen::wiki_overview_api` | 内部/预留 |
 | `GET` | `/api/ontology` | `ontology_api` | UI + MCP |
 | `POST` | `/api/ontology` | `ontology_save_api` | UI |
 | `POST` | `/api/entity_merge_restore` | `entity_merge_restore_api` | UI |
@@ -154,7 +155,7 @@
 | `POST` | `/api/write_document` | `write_document_api` | UI + MCP + CLI |
 | `GET` | `/api/doctor` | `doctor_api` | CLI |
 | `POST` | `/api/export` | `export_api` | CLI |
-| `POST` | `/api/v2/export/capsule` | `export_capsule_api` | CLI |
+| `POST` | `/api/v2/export/capsule` | `export_capsule_api` | UI + CLI |
 
 ## 会话采集与检索（16）
 
@@ -189,7 +190,7 @@
 | `POST` | `/api/v2/spaces/archive` | `spaces_archive_api` | UI |
 | `POST` | `/api/v2/spaces/delete` | `spaces_delete_api` | UI |
 
-## 队列、Agent、自动化与简报（40）
+## 队列、Agent、自动化与简报（41）
 
 | 方法 | 路径 | 处理函数 | 已知消费方 |
 |---|---|---|---|
@@ -227,7 +228,8 @@
 | `GET` | `/api/queue_status` | `queue_status_api` | MCP + CLI |
 | `POST` | `/api/skill_add` | `skill_add_api` | UI + CLI |
 | `POST` | `/api/skill_drop` | `skill_drop_api` | UI + CLI |
-| `GET` | `/api/skill_discover` | `skill_discover_api` | 内部/预留 |
+| `GET` | `/api/skill_discover` | `skill_discover_api` | CLI |
+| `POST` | `/api/skill_discover` | `skill_discover_enqueue_api` | CLI |
 | `GET` | `/api/v2/skills/proposals` | `skill_proposals_api` | UI |
 | `POST` | `/api/v2/skills/propose` | `skill_propose_api` | UI |
 | `POST` | `/api/v2/skills/bench` | `skill_bench_api` | UI |
@@ -276,7 +278,7 @@
 | `POST` | `/api/sync/blob/{id}/complete` | `sync_blob_complete_api` | 内部/预留 |
 | `GET` | `/api/sync/blob/{id}/status` | `sync_blob_status_api` | 内部/预留 |
 
-## 系统、认证、模型与基建（86）
+## 系统、认证、模型与基建（88）
 
 | 方法 | 路径 | 处理函数 | 已知消费方 |
 |---|---|---|---|
@@ -293,10 +295,12 @@
 | `GET` | `/api/v2/integrations` | `integrations_api` | UI |
 | `GET` | `/api/v2/threads/{file}/messages` | `thread_messages_api` | 内部/预留 |
 | `GET` | `/api/v2/threads/{file}/derivations` | `thread_derivations_api` | 内部/预留 |
+| `GET` | `/api/v2/handoffs` | `http::sessions::handoffs_list_api` | UI + CLI |
 | `POST` | `/api/v2/handoffs/emit` | `http::sessions::handoff_emit_api` | CLI |
 | `POST` | `/api/v2/handoffs/claim` | `http::sessions::handoff_claim_api` | CLI |
 | `POST` | `/api/v2/thread-messages/distill/apply` | `thread_distill_apply_api` | UI |
 | `GET` | `/api/v2/fs_write_status` | `fs_write_status_api` | UI |
+| `POST` | `/api/v2/kg/slim` | `kg::kg_entity_slim_api` | 内部/预留 |
 | `GET` | `/api/v2/labels` | `labels_list_api` | UI |
 | `POST` | `/api/v2/labels/rename` | `labels_rename_api` | 内部/预留 |
 | `GET` | `/api/stats` | `stats_api` | UI + MCP + CLI |

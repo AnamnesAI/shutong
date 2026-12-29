@@ -31,10 +31,17 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
         return Json(serde_json::json!({"error": "entity 必填（且不得含路径符号）"}));
     }
     let force = body["force"].as_bool().unwrap_or(false);
+    let topic_view = body["topic_view"].as_bool().unwrap_or(false);
     let cache_path = data_file(&format!("wiki/{entity}.md"));
     if !force {
         if let Ok(t) = std::fs::read_to_string(&cache_path) {
-            return Json(serde_json::json!({"cached": true, "content": t}));
+            let mut resp = serde_json::json!({"cached": true, "content": t});
+            if topic_view {
+                let cached_ids = parse_frontmatter_source_ids(&t);
+                resp["mental_model_md"] =
+                    serde_json::json!(build_topic_mental_model_markdown(&entity, &cached_ids, &t));
+            }
+            return Json(resp);
         }
     }
     // 素材收集段（嵌入向量计算 + kernel.db memories 全表扫描
@@ -64,7 +71,20 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
             scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             // 深度版：素材窗口 8→30 条（长文需要足量证据，卡片版 8 条只够摘要）
             scored.truncate(30);
-            mem_list = scored.into_iter().map(|(_, id, c, _content)| (id, c)).collect();
+            mem_list = scored
+                .into_iter()
+                .map(|(_, id, title, content)| {
+                    let snippet: String = content.chars().take(400).collect();
+                    let label = if title.trim().is_empty() {
+                        snippet
+                    } else if snippet.trim().is_empty() {
+                        title
+                    } else {
+                        format!("({title}): {snippet}")
+                    };
+                    (id, label)
+                })
+                .collect();
         }
         let mut chunk_list: Vec<(String, String)> = vec![];
         // 素材新鲜度修复（ 观测表明无 ORDER BY 恒按入库序取最旧块，历史语料引用
@@ -158,7 +178,6 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
     //（id=wiki:{entity}、kind=wiki_rev；与 agent wiki_generate 核心共调同一核心，
     // 快照钩子单点）。幂等缓存秒回路径（!force 且文件存在）函数头已 return 不触发；
     // 快照失败尽力而为（helper 内 warn 留痕不阻断落盘），落盘失败容忍口径不变。
-    let topic_view = body["topic_view"].as_bool().unwrap_or(false);
     let source_ids: Vec<String> = mem_list.iter().map(|(id, _)| id.clone()).collect();
     let (entity_w, out_w) = (entity.clone(), out.clone());
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -177,11 +196,302 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
 
 /// Build a strictly recomputable, read-only topic mental model Markdown projection.
 /// Never mutates underlying `memories` rows (enforces anti-degradation red line).
+fn parse_frontmatter_source_ids(md: &str) -> Vec<String> {
+    let Some(rest) = md.strip_prefix("---\n") else {
+        return vec![];
+    };
+    let Some((fm, _)) = rest.split_once("\n---") else {
+        return vec![];
+    };
+    for line in fm.lines() {
+        if let Some(raw) = line.trim().strip_prefix("source_ids:") {
+            let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            return trimmed
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    vec![]
+}
+
 pub(crate) fn build_topic_mental_model_markdown(topic: &str, source_ids: &[String], body: &str) -> String {
     let ids = source_ids.join(", ");
     format!(
         "---\ntopic: \"{topic}\"\nderived: true\nrecomputable: true\nsource_ids: [{ids}]\n---\n\n{body}"
     )
+}
+
+/// Build a strictly read-only, recomputable L1 `.overview` & cross-entity topic mental models view
+/// scoped to `spaces`. Never mutates `memories` or `kernel.db` (anti-degradation red line).
+pub(crate) fn build_space_l1_overview(
+    mconn: &Connection,
+    kconn: Option<&Connection>,
+    spaces: &[String],
+    max_topics: usize,
+) -> serde_json::Value {
+    if spaces.is_empty() {
+        return serde_json::json!({
+            "spaces": [],
+            "recomputable": true,
+            "overview_md": "# L1 Overview\n\nNo authorized spaces.\n",
+            "topics": [],
+        });
+    }
+    let ph = std::iter::repeat("?").take(spaces.len()).collect::<Vec<_>>().join(",");
+    let has_is_latest = mconn.prepare("SELECT is_latest FROM memories WHERE 1=0").is_ok();
+    let has_space_id = mconn.prepare("SELECT space_id FROM memories WHERE 1=0").is_ok();
+    if !has_space_id {
+        return serde_json::json!({
+            "spaces": spaces,
+            "recomputable": true,
+            "derived": true,
+            "overview_md": build_topic_mental_model_markdown(
+                &format!("overview:{}", spaces.join(",")),
+                &[],
+                &format!("# L1 Overview ({})\n\nNo space-scoped memories available.\n", spaces.join(", ")),
+            ),
+            "topics": [],
+        });
+    }
+    let latest_clause = if has_is_latest { " AND COALESCE(is_latest,1)=1" } else { "" };
+    let sql = format!(
+        "SELECT id, COALESCE(type,'fact'), COALESCE(title,''), COALESCE(content,''), COALESCE(importance,0.5) \
+         FROM memories WHERE status='active'{latest_clause} AND COALESCE(space_id,'default') IN ({ph}) \
+         ORDER BY importance DESC, rowid DESC LIMIT 60"
+    );
+    let params: Vec<&dyn rusqlite::ToSql> =
+        spaces.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let mem_rows: Vec<(String, String, String, String, f64)> = mconn
+        .prepare(&sql)
+        .and_then(|mut st| {
+            st.query_map(params.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map(|it| it.filter_map(row_ok).collect())
+        })
+        .unwrap_or_default();
+
+    let mut by_type: std::collections::BTreeMap<String, Vec<(String, String, String)>> =
+        std::collections::BTreeMap::new();
+    let mut all_source_ids: Vec<String> = Vec::new();
+    for (id, ty, title, content, _imp) in &mem_rows {
+        all_source_ids.push(id.clone());
+        let entry = by_type.entry(ty.clone()).or_default();
+        if entry.len() < 6 {
+            let short_title = if title.trim().is_empty() {
+                content.chars().take(48).collect()
+            } else {
+                title.chars().take(60).collect()
+            };
+            entry.push((id.clone(), short_title, content.chars().take(120).collect()));
+        }
+    }
+
+    let mut overview_lines = vec![
+        format!("# L1 Overview ({})", spaces.join(", ")),
+        String::new(),
+        format!("- Active memories sampled: {}", mem_rows.len()),
+        String::new(),
+    ];
+    for (ty, items) in &by_type {
+        overview_lines.push(format!("## {ty}"));
+        for (id, title, _) in items {
+            overview_lines.push(format!("- `{id}` {title}"));
+        }
+        overview_lines.push(String::new());
+    }
+
+    let mut topics_out: Vec<serde_json::Value> = Vec::new();
+    if let Some(kc) = kconn {
+        let has_topics: bool = kc
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='wiki_topics')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let has_members: bool = kc
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='wiki_topic_members')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let has_kg_space: bool = kc
+            .prepare("SELECT space_id FROM kg_entities WHERE 1=0")
+            .is_ok();
+        let has_kg_archived: bool = kc
+            .prepare("SELECT archived FROM kg_entities WHERE 1=0")
+            .is_ok();
+        let has_kg_merged: bool = kc
+            .prepare("SELECT merged_into FROM kg_entities WHERE 1=0")
+            .is_ok();
+        if has_topics && has_members && has_kg_space && max_topics > 0 {
+            let mut extra = String::new();
+            if has_kg_archived {
+                extra.push_str(" AND COALESCE(e.archived,0)=0");
+            }
+            if has_kg_merged {
+                extra.push_str(" AND COALESCE(e.merged_into,'')=''");
+            }
+            let t_sql = format!(
+                "SELECT t.id, t.label, m.entity_name \
+                 FROM wiki_topics t \
+                 JOIN wiki_topic_members m ON m.topic_id = t.id \
+                 JOIN kg_entities e ON e.name = m.entity_name \
+                 WHERE COALESCE(e.space_id,'default') IN ({ph}){extra} \
+                 ORDER BY t.size DESC, t.id ASC, m.entity_name ASC"
+            );
+            let t_params: Vec<&dyn rusqlite::ToSql> =
+                spaces.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let mut grouped: std::collections::BTreeMap<String, (String, Vec<String>)> =
+                std::collections::BTreeMap::new();
+            if let Ok(mut st) = kc.prepare(&t_sql) {
+                if let Ok(it) = st.query_map(t_params.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    for (tid, label, ent) in it.filter_map(row_ok) {
+                        let slot = grouped.entry(tid).or_insert_with(|| (label, vec![]));
+                        if !slot.1.contains(&ent) && slot.1.len() < 12 {
+                            slot.1.push(ent);
+                        }
+                    }
+                }
+            }
+            for (tid, (label, members)) in grouped.into_iter().take(max_topics) {
+                let mut src_ids: Vec<String> = Vec::new();
+                let mut body_lines = vec![
+                    format!("## Topic: {label}"),
+                    format!("- Entities: {}", members.join(", ")),
+                    String::new(),
+                    "### Supporting Memories".to_string(),
+                ];
+                for (id, _ty, title, content, _imp) in &mem_rows {
+                    let hay = format!("{title} {content}").to_lowercase();
+                    if members.iter().any(|m| hay.contains(&m.to_lowercase())) {
+                        src_ids.push(id.clone());
+                        body_lines.push(format!("- `{id}` {title}"));
+                        if src_ids.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+                let md = build_topic_mental_model_markdown(&label, &src_ids, &body_lines.join("\n"));
+                topics_out.push(serde_json::json!({
+                    "id": tid,
+                    "label": label,
+                    "members": members,
+                    "source_ids": src_ids,
+                    "mental_model_md": md,
+                }));
+            }
+        }
+    }
+
+    let overview_md = build_topic_mental_model_markdown(
+        &format!("overview:{}", spaces.join(",")),
+        &all_source_ids.iter().take(20).cloned().collect::<Vec<_>>(),
+        &overview_lines.join("\n"),
+    );
+    serde_json::json!({
+        "spaces": spaces,
+        "recomputable": true,
+        "derived": true,
+        "overview_md": overview_md,
+        "topics": topics_out,
+    })
+}
+
+/// Strictly read-only HTTP endpoint: `GET /api/v2/wiki/overview`.
+pub(crate) async fn wiki_overview_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let spaces = if let Some(p) = crate::identity_principal_of(&headers, &uri) {
+        let req = q.get("space").map(|s| s.trim()).unwrap_or("");
+        match crate::api_space_gate_multi(req, &p.spaces) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": e})),
+                )
+                    .into_response()
+            }
+        }
+    } else {
+        let req = q.get("space").map(|s| s.trim()).unwrap_or("");
+        let mut s: Vec<String> = req
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect();
+        if s.is_empty() {
+            s.push("default".to_string());
+        }
+        s
+    };
+    let max_topics = q
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 20);
+    let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let mdb = data_file("memory.db");
+        if !Path::new(&mdb).exists() {
+            return Ok(serde_json::json!({
+                "spaces": spaces,
+                "recomputable": true,
+                "derived": true,
+                "overview_md": build_topic_mental_model_markdown(
+                    &format!("overview:{}", spaces.join(",")),
+                    &[],
+                    "# L1 Overview\n\nNo memory database initialized yet.\n",
+                ),
+                "topics": [],
+            }));
+        }
+        let mconn = Connection::open_with_flags(
+            &mdb,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("memory.db read-only open failed: {e}"))?;
+        let _ = mconn.busy_timeout(std::time::Duration::from_millis(2000));
+        let kdb = kernel_db();
+        let kconn = if Path::new(&kdb).exists() {
+            Connection::open_with_flags(
+                &kdb,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .map(|c| {
+                let _ = c.busy_timeout(std::time::Duration::from_millis(2000));
+                c
+            })
+        } else {
+            None
+        };
+        Ok(build_space_l1_overview(&mconn, kconn.as_ref(), &spaces, max_topics))
+    })
+    .await;
+    match out {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": format!("wiki overview worker failed: {e}")})),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +509,42 @@ mod t33_wiki_mental_model_tests {
         assert!(md.contains("recomputable: true"));
         assert!(md.contains("source_ids: [mem_1, mem_2]"));
         assert!(md.contains("Hybrid release flow."));
+    }
+
+    #[test]
+    fn t62_build_space_l1_overview_is_readonly_and_space_scoped() {
+        let m = Connection::open_in_memory().unwrap();
+        let k = Connection::open_in_memory().unwrap();
+        m.execute_batch(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, type TEXT, title TEXT, content TEXT, importance REAL, status TEXT, is_latest INTEGER, space_id TEXT);
+             INSERT INTO memories VALUES ('m_w1', 'decision', 'Use FlatIndex', 'Keep FlatIndex resident for fast search', 0.9, 'active', 1, 'work');
+             INSERT INTO memories VALUES ('m_p1', 'fact', 'Personal Secret', 'Do not leak personal data', 0.95, 'active', 1, 'personal');
+             PRAGMA query_only = ON;"
+        ).unwrap();
+        k.execute_batch(
+            "CREATE TABLE wiki_topics(id TEXT PRIMARY KEY, label TEXT, size INTEGER, rebuilt_at TEXT, summary TEXT);
+             CREATE TABLE wiki_topic_members(topic_id TEXT, entity_name TEXT);
+             CREATE TABLE kg_entities(name TEXT PRIMARY KEY, space_id TEXT);
+             INSERT INTO wiki_topics VALUES ('t1', 'Retrieval Core', 2, '2026-12-29', '');
+             INSERT INTO wiki_topic_members VALUES ('t1', 'FlatIndex');
+             INSERT INTO kg_entities VALUES ('FlatIndex', 'work');
+             INSERT INTO kg_entities VALUES ('SecretEnt', 'personal');
+             INSERT INTO wiki_topics VALUES ('t2', 'Personal Topic', 2, '2026-12-29', '');
+             INSERT INTO wiki_topic_members VALUES ('t2', 'SecretEnt');
+             PRAGMA query_only = ON;"
+        ).unwrap();
+
+        let ov = build_space_l1_overview(&m, Some(&k), &["work".to_string()], 8);
+        assert_eq!(ov["recomputable"], true);
+        let ov_md = ov["overview_md"].as_str().unwrap();
+        assert!(ov_md.contains("derived: true"));
+        assert!(ov_md.contains("m_w1"));
+        assert!(!ov_md.contains("Personal Secret"));
+        let topics = ov["topics"].as_array().unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0]["label"], "Retrieval Core");
+        assert_eq!(topics[0]["source_ids"], serde_json::json!(["m_w1"]));
+        assert!(topics[0]["mental_model_md"].as_str().unwrap().contains("recomputable: true"));
     }
 }
 

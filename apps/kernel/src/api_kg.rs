@@ -1467,7 +1467,7 @@ pub(crate) async fn memory_detail_api(
     let detail_sql = format!(
         "SELECT id,title,content,type,importance,labels,status,created_at,follow_up_at,\
                 COALESCE(source_grounding,''),COALESCE(space_id,''),COALESCE(owner,''),\
-                {},{},{sel_latest},{},{},{},{} \
+                {},{},{sel_latest},{},{},{},{},{} \
          FROM memories WHERE id=?",
         sel_str("source_ref"),
         sel_str("supersedes"),
@@ -1475,6 +1475,7 @@ pub(crate) async fn memory_detail_api(
         sel_str("valid_to"),
         sel_str("relation"),
         sel_str("scope"),
+        sel_str("source_kind"),
     );
     let row = conn.query_row(
         &detail_sql, [&id],
@@ -1488,7 +1489,7 @@ pub(crate) async fn memory_detail_api(
             "source_ref": r.get::<_,String>(12)?, "supersedes": r.get::<_,String>(13)?,
             "is_latest": r.get::<_,i64>(14)?, "valid_from": r.get::<_,String>(15)?,
             "valid_to": r.get::<_,String>(16)?, "relation": r.get::<_,String>(17)?,
-            "scope": r.get::<_,String>(18)?
+            "scope": r.get::<_,String>(18)?, "source_kind": r.get::<_,String>(19)?
         }))).ok();
     // 记忆不存在改 404 + error（对齐 object_resolve 契约；原 200 {} 伪成功，
     // 前端 api.ts 对 error 体本就抛错、tree.tsx 两处消费均 try/catch 容错）
@@ -1500,6 +1501,9 @@ pub(crate) async fn memory_detail_api(
     m["source_trust"] = serde_json::json!(
         if crate::adjudicate::is_restricted_source(sref_for_trust) { "restricted" } else { "standard" }
     );
+    if let Some(sk) = m["source_kind"].as_str().filter(|s| !s.is_empty()) {
+        m["source_trust_rank"] = serde_json::json!(crate::memory::write::source_kind_trust_rank(sk));
+    }
     // 身份 key 详情按授权空间收口（shared 全员可读， 口径）
     let scope = identity_principal_of(&headers, &uri);
     // 身份授权空间压入检索空间栈——下方 related 联想四源

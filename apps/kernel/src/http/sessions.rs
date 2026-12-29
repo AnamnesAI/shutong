@@ -763,6 +763,112 @@ pub(crate) async fn handoff_claim_api(
     }
 }
 
+/// List recent handoff batons strictly read-only without creating `session_handoffs`.
+pub(crate) fn list_handoffs_on(
+    conn: &rusqlite::Connection,
+    allowed_spaces: Option<&[String]>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_handoffs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return vec![];
+    }
+    let cap = limit.clamp(1, 50) as i64;
+    let (sql, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = match allowed_spaces {
+        Some(spaces) if spaces.is_empty() => return vec![],
+        Some(spaces) => {
+            let ph = std::iter::repeat("?").take(spaces.len()).collect::<Vec<_>>().join(",");
+            let mut p: Vec<Box<dyn rusqlite::ToSql>> = spaces
+                .iter()
+                .map(|s| Box::new(s.clone()) as Box<dyn rusqlite::ToSql>)
+                .collect();
+            p.push(Box::new(cap));
+            (
+                format!(
+                    "SELECT id, space_id, cwd, from_tool, session_key, title, status, created_at, claimed_at, claimed_by \
+                     FROM session_handoffs WHERE space_id IN ({ph}) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+                ),
+                p,
+            )
+        }
+        None => (
+            "SELECT id, space_id, cwd, from_tool, session_key, title, status, created_at, claimed_at, claimed_by \
+             FROM session_handoffs ORDER BY created_at DESC, rowid DESC LIMIT ?"
+                .to_string(),
+            vec![Box::new(cap)],
+        ),
+    };
+    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+    let Ok(mut st) = conn.prepare(&sql) else {
+        return vec![];
+    };
+    st.query_map(refs.as_slice(), |r| {
+        Ok(serde_json::json!({
+            "id": r.get::<_, String>(0)?,
+            "space_id": r.get::<_, String>(1)?,
+            "cwd": r.get::<_, String>(2)?,
+            "from_tool": r.get::<_, String>(3)?,
+            "session_key": r.get::<_, String>(4)?,
+            "title": r.get::<_, String>(5)?,
+            "status": r.get::<_, String>(6)?,
+            "created_at": r.get::<_, String>(7)?,
+            "claimed_at": r.get::<_, String>(8)?,
+            "claimed_by": r.get::<_, String>(9)?,
+        }))
+    })
+    .map(|it| it.filter_map(|x| x.ok()).collect())
+    .unwrap_or_default()
+}
+
+/// Read-only `GET /api/v2/handoffs` endpoint respecting identity space scope.
+pub(crate) async fn handoffs_list_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let allowed: Option<Vec<String>> =
+        crate::identity_principal_of(&headers, &uri).map(|p| p.spaces);
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, 50);
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>, String> {
+        let mdb = crate::data_file("memory.db");
+        if !std::path::Path::new(&mdb).exists() {
+            return Ok(vec![]);
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &mdb,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("memory.db read-only open failed: {e}"))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+        Ok(list_handoffs_on(&conn, allowed.as_deref(), limit))
+    })
+    .await;
+    match res {
+        Ok(Ok(items)) => axum::Json(serde_json::json!({ "ok": true, "handoffs": items })).into_response(),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "ok": false, "error": format!("handoffs worker error: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod t12_handoff_tests {
     use super::*;
@@ -818,6 +924,13 @@ mod t12_handoff_tests {
         // Second claim sees nothing (prior baton superseded, latest already claimed)
         let second = claim_handoff_on(&mut conn, Some(&["work".to_string()]), "/repo/app", "zcode").unwrap();
         assert_eq!(second["claimed"], false);
+
+        // Read-only listing respects spaces and returns both claimed & superseded history
+        let work_list = list_handoffs_on(&conn, Some(&["work".to_string()]), 10);
+        assert_eq!(work_list.len(), 2);
+        assert!(list_handoffs_on(&conn, Some(&["other".to_string()]), 10).is_empty());
+        let empty_conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(list_handoffs_on(&empty_conn, None, 10).is_empty());
     }
 }
 
