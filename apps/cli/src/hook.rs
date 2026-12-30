@@ -24,10 +24,11 @@ fn recall_triggered(prompt: &str) -> bool {
 
 /// Smart hook recall trigger: combines bilingual keywords with deterministic code/error/entity signals.
 fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
-    const EN: &[&str] = &["previous", "prior", "history", "remember", "decision", "regression",
-        "release", "connector", "sync", "hook", "thread", "memory", "context", "incident", "review"];
+    const EN: &[&str] = &["previous", "prior", "history", "remember", "remind", "decision", "decided",
+        "regression", "release", "connector", "sync", "hook", "thread", "memory", "context", "incident", "review"];
     const ZH: &[&str] = &["记得", "记忆", "以前", "之前", "历史", "上次", "上回", "早先", "先前",
-        "老规矩", "规则", "事故", "复盘", "评审", "回顾", "教训", "踩过", "惯例", "约定"];
+        "老规矩", "规则", "事故", "复盘", "评审", "回顾", "教训", "踩过", "惯例", "约定",
+        "发版", "发布", "查一下", "查下", "架构"];
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return false;
@@ -73,7 +74,10 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
     }
     const ERR_SIGNALS: &[&str] = &[
         "err_", "sqlite_", "panic", "traceback", "exception", "timeout",
-        "exit code", "http 4", "http 5", "ticket-", "mem_", "pr #",
+        "exit code", "http error", "http 500", "http 502", "http 503", "http 504",
+        "400 bad request", "401 unauthorized", "403 forbidden", "404 not found",
+        "429 too many", "500 internal", "502 bad", "503 service", "504 gateway",
+        "ticket-", "mem_", "pr #",
     ];
     if ERR_SIGNALS.iter().any(|sig| lp.contains(sig)) {
         return true;
@@ -1300,6 +1304,15 @@ mod route_hook_tests {
         // CJK entity substring match still works (including 2-char CJK)
         assert!(recall_triggered_with_entities("如何排查动态加价", &merged));
         assert!(recall_triggered_with_entities("排查缓存穿透", &merged));
+
+        // Precision/recall tuning checks: generic HTTP concept Q&A should not false-trigger,
+        // while concrete HTTP failures and architectural/release/reminder queries should trigger.
+        assert!(!recall_triggered_with_entities("解释一下 HTTP 401 和 403 的区别", &merged));
+        assert!(recall_triggered_with_entities("API 返回 HTTP 502", &merged));
+        assert!(recall_triggered_with_entities("遇到 404 Not Found 报错", &merged));
+        assert!(recall_triggered_with_entities("查一下 Shutong 的 MCP 三档权限是怎么划分的？", &merged));
+        assert!(recall_triggered_with_entities("Remind me what we decided for remote /remote IPC isolation?", &merged));
+        assert!(recall_triggered_with_entities("发布 macOS 安装包时为什么用 diskutil image create from？", &merged));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

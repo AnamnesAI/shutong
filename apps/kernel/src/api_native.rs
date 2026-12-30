@@ -841,9 +841,62 @@ pub(crate) async fn remember_api(headers: axum::http::HeaderMap, uri: axum::http
         Err(e) => return Json(serde_json::json!({"ok": false, "error": e, "owner": owner})),
     };
     let source_ref = body["source_ref"].as_str().unwrap_or("").trim().to_string();
+    let supersedes = match body.get("supersedes") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(_) => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "error": "supersedes must be a string",
+                "owner": owner
+            }));
+        }
+    };
     // valid_until_applied 必须由闭包返回值带出——
     // bool 是 Copy，move 闭包按值捕获后改的是闭包内的副本，外层变量恒为初值 false
     let (mut v, applied_validity) = tokio::task::spawn_blocking(move || -> (serde_json::Value, bool) {
+        if !supersedes.is_empty() {
+            match crate::util::mem_db_raw() {
+                Ok(mconn) => {
+                    let has_space_col = mconn.prepare("SELECT space_id FROM memories WHERE 1=0").is_ok();
+                    let row_res: Result<(String, String), rusqlite::Error> = if has_space_col {
+                        mconn.query_row(
+                            "SELECT COALESCE(status, 'active'), COALESCE(space_id, 'default') FROM memories WHERE id = ?1",
+                            [&supersedes],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                    } else {
+                        mconn.query_row(
+                            "SELECT COALESCE(status, 'active'), 'default' FROM memories WHERE id = ?1",
+                            [&supersedes],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                    };
+                    match row_res {
+                        Ok((status, target_space)) => {
+                            if status.trim() != "active" {
+                                return (serde_json::json!({"ok": false, "error": "supersedes target is not active"}), false);
+                            }
+                            let norm_target = if target_space.trim().is_empty() { "default" } else { target_space.trim() };
+                            if norm_target != space {
+                                return (serde_json::json!({"ok": false, "error": "supersedes target does not belong to current space"}), false);
+                            }
+                        }
+                        Err(rusqlite::Error::QueryReturnedNoRows) => {
+                            return (serde_json::json!({"ok": false, "error": "supersedes target not found"}), false);
+                        }
+                        Err(e) => {
+                            log_event("warn", "db-read", &format!("remember_api supersedes precheck failed: {e}"));
+                            return (serde_json::json!({"ok": false, "error": "memory database unavailable"}), false);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log_event("warn", "db-read", &format!("remember_api memory.db open failed: {e}"));
+                    return (serde_json::json!({"ok": false, "error": "memory database unavailable"}), false);
+                }
+            }
+        }
         // 锁毒化容忍 + 装载移出锁外（obs.rs embed_query_shared 双检装载范式）——
         // Embedder:load 秒级装载持锁会让并发请求全体陪等；装载完回填一次，先写者为准
         // 装载 Result 化（shared_embedder_ensure 统一入口）——坏 gguf
@@ -857,12 +910,17 @@ pub(crate) async fn remember_api(headers: axum::http::HeaderMap, uri: axum::http
         let Some(emb) = guard.as_mut() else {
             return (serde_json::json!({"ok": false, "error": "嵌入器不可用，请重试"}), false);
         };
-        let mut out = crate::memory::write::remember_core_event_spaced(emb, &content, &title, &mtype, importance, 1.0, "", &event_date, &space, &owner_in_task);
+        let sup_opt = if supersedes.is_empty() { None } else { Some(supersedes.as_str()) };
+        let mut out = crate::memory::write::remember_core_event_spaced_superseding(emb, &content, &title, &mtype, importance, 1.0, "", &event_date, &space, &owner_in_task, sup_opt);
         // L2 操作审计：remember 成功（只记 id+标题，不存正文）
         if out["ok"].as_bool() == Some(true) {
             let t60: String = title.chars().take(60).collect();
             audit("memory.remember", out["id"].as_str().unwrap_or(""),
                   &serde_json::json!({"title": t60, "type": mtype}).to_string());
+            if out["superseded_applied"].as_bool() == Some(true) {
+                audit("memory.supersede", out["id"].as_str().unwrap_or(""),
+                      &serde_json::json!({"supersedes": supersedes}).to_string());
+            }
         }
         // 写入成功后按需落 valid_until / scope / source_ref(+受限来源信任上限)
         let mut applied_validity = false;
@@ -3503,14 +3561,13 @@ pub(crate) async fn memories_list(axum::extract::Query(q): axum::extract::Query<
                             .map(|(id, c, o, cl, sc)| (id, (c, o, cl, sc))).collect::<std::collections::HashMap<_, _>>()).ok())
             })
             .unwrap_or_default();
-        let source_kinds: std::collections::HashMap<String, String> = mem_conn_opt.as_ref()
+        let source_kinds_opt: Option<std::collections::HashMap<String, String>> = mem_conn_opt.as_ref()
             .filter(|m| m.prepare("SELECT source_kind FROM memories WHERE 1=0").is_ok())
             .and_then(|m| {
                 m.prepare("SELECT id, COALESCE(source_kind,'') FROM memories WHERE COALESCE(source_kind,'')!=''").ok()
                     .and_then(|mut st| st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                         .map(|it| it.filter_map(row_ok).collect::<std::collections::HashMap<_, _>>()).ok())
-            })
-            .unwrap_or_default();
+            });
         for r in rows.iter_mut() {
             if let Some(id) = r.get("id").and_then(|v| v.as_str()).map(String::from) {
                 if let Some((created, owner, claim, scope)) = truth.get(&id) {
@@ -3519,7 +3576,8 @@ pub(crate) async fn memories_list(axum::extract::Query(q): axum::extract::Query<
                     if !claim.is_empty() { r["claim_status"] = serde_json::json!(claim); }
                     if !scope.is_empty() { r["scope"] = serde_json::json!(scope); }
                 }
-                if let Some(sk) = source_kinds.get(&id) {
+                if let Some(ref sk_map) = source_kinds_opt {
+                    let sk = sk_map.get(&id).map(String::as_str).unwrap_or("");
                     r["source_kind"] = serde_json::json!(sk);
                     r["source_trust_rank"] = serde_json::json!(crate::memory::write::source_kind_trust_rank(sk));
                 }
@@ -6775,5 +6833,117 @@ mod validity_tests {
         assert!(j(serde_json::json!("2026/11/02")).is_none());
         assert!(j(serde_json::json!(20261102)).is_none(), "非字符串判非法");
         assert_eq!(remember_valid_until_param(&serde_json::json!({})), Some(None), "未带参数");
+    }
+
+    struct TestHomeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        old_home: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+    impl TestHomeGuard {
+        fn new(tag: &str) -> Self {
+            let _lock = crate::rules_api::ST_HOME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old_home = std::env::var_os("ST_HOME");
+            let dir = std::env::temp_dir().join(format!("st-api-{tag}-{}", crate::uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("ST_HOME", &dir);
+            Self { _lock, old_home, dir }
+        }
+    }
+    impl Drop for TestHomeGuard {
+        fn drop(&mut self) {
+            match &self.old_home {
+                Some(v) => std::env::set_var("ST_HOME", v),
+                None => std::env::remove_var("ST_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn memories_list_emits_source_kind_and_trust_rank_for_legacy_rows() {
+        let _home = TestHomeGuard::new("mem_list_sk");
+        let kc = Connection::open(&kernel_db()).unwrap();
+        kc.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT, importance REAL, labels TEXT, status TEXT, space_id TEXT DEFAULT 'default');
+             INSERT INTO memories(id, title, content, type, importance, labels, status, space_id) VALUES
+             ('m_leg', 'Legacy', 'legacy body', 'fact', 0.6, '', 'active', 'default'),
+             ('m_hum', 'Human', 'human body', 'decision', 0.8, '', 'active', 'default'),
+             ('m_inf', 'Inferred', 'inferred body', 'fact', 0.5, '', 'active', 'default');",
+        ).unwrap();
+        drop(kc);
+
+        let mc = crate::util::mem_db_raw().unwrap();
+        mc.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT, importance REAL, status TEXT, created_at TEXT DEFAULT '', owner TEXT DEFAULT '', claim_status TEXT DEFAULT '', scope TEXT DEFAULT '', source_kind TEXT DEFAULT '', space_id TEXT DEFAULT 'default');",
+        ).unwrap();
+        let _ = mc.execute("ALTER TABLE memories ADD COLUMN source_kind TEXT DEFAULT ''", []);
+        mc.execute_batch(
+            "INSERT INTO memories(id, title, content, type, importance, status, source_kind, space_id) VALUES
+             ('m_leg', 'Legacy', 'legacy body', 'fact', 0.6, 'active', '', 'default'),
+             ('m_hum', 'Human', 'human body', 'decision', 0.8, 'active', 'human_explicit', 'default'),
+             ('m_inf', 'Inferred', 'inferred body', 'fact', 0.5, 'active', 'llm_inferred', 'default');",
+        ).unwrap();
+        drop(mc);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let Json(res) = rt.block_on(memories_list(axum::extract::Query(std::collections::HashMap::new())));
+        let arr = res.as_array().unwrap();
+        let find = |id: &str| arr.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(find("m_leg")["source_kind"], "");
+        assert_eq!(find("m_leg")["source_trust_rank"], 2);
+        assert_eq!(find("m_hum")["source_kind"], "human_explicit");
+        assert_eq!(find("m_hum")["source_trust_rank"], 3);
+        assert_eq!(find("m_inf")["source_kind"], "llm_inferred");
+        assert_eq!(find("m_inf")["source_trust_rank"], 1);
+    }
+
+    #[test]
+    fn remember_api_supersedes_rejects_invalid_type_inactive_missing_and_cross_space_targets() {
+        let _home = TestHomeGuard::new("sup_guards");
+        let gp = std::path::PathBuf::from(gguf_path());
+        if let Some(p) = gp.parent() { let _ = std::fs::create_dir_all(p); }
+        let _ = std::fs::write(&gp, b"dummy");
+        let mc = crate::util::mem_db_raw().unwrap();
+        mc.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT, importance REAL, status TEXT, space_id TEXT DEFAULT 'default');
+             INSERT INTO memories(id, title, content, type, importance, status, space_id) VALUES
+             ('m_sp_a', 'Old A', 'old content', 'fact', 0.6, 'active', 'space_a'),
+             ('m_old', 'Superseded', 'already old', 'fact', 0.6, 'superseded', 'default');",
+        ).unwrap();
+        drop(mc);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let Json(bad_type) = rt.block_on(remember_api(
+            axum::http::HeaderMap::new(),
+            axum::http::Uri::default(),
+            Json(serde_json::json!({"content": "new content", "supersedes": 123})),
+        ));
+        assert_eq!(bad_type["ok"], false);
+        assert_eq!(bad_type["error"], "supersedes must be a string");
+
+        let Json(miss) = rt.block_on(remember_api(
+            axum::http::HeaderMap::new(),
+            axum::http::Uri::default(),
+            Json(serde_json::json!({"content": "new content", "supersedes": "m_missing"})),
+        ));
+        assert_eq!(miss["ok"], false);
+        assert_eq!(miss["error"], "supersedes target not found");
+
+        let Json(inactive) = rt.block_on(remember_api(
+            axum::http::HeaderMap::new(),
+            axum::http::Uri::default(),
+            Json(serde_json::json!({"content": "new content", "supersedes": "m_old"})),
+        ));
+        assert_eq!(inactive["ok"], false);
+        assert_eq!(inactive["error"], "supersedes target is not active");
+
+        let Json(cross) = rt.block_on(remember_api(
+            axum::http::HeaderMap::new(),
+            axum::http::Uri::default(),
+            Json(serde_json::json!({"content": "new content", "space": "default", "supersedes": "m_sp_a"})),
+        ));
+        assert_eq!(cross["ok"], false);
+        assert_eq!(cross["error"], "supersedes target does not belong to current space");
     }
 }

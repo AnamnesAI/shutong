@@ -102,10 +102,38 @@ pub(crate) fn remember_core_event_spaced(
     space: &str,
     owner: &str,
 ) -> serde_json::Value {
+    remember_core_event_spaced_superseding(
+        emb, content, title, mtype, imp, cap, source_ref, event_date, space, owner, None,
+    )
+}
+
+pub(crate) fn remember_core_event_spaced_superseding(
+    emb: &mut Embedder,
+    content: &str,
+    title: &str,
+    mtype: &str,
+    imp: f64,
+    cap: f64,
+    source_ref: &str,
+    event_date: &str,
+    space: &str,
+    owner: &str,
+    supersedes_id: Option<&str>,
+) -> serde_json::Value {
     let event_date = normalize_event_date(event_date);
     let vec = emb.embed(&[content.to_string()]).remove(0);
-    remember_event_persist(
-        &vec, content, title, mtype, imp, cap, source_ref, &event_date, space, owner,
+    remember_event_persist_superseding(
+        &vec,
+        content,
+        title,
+        mtype,
+        imp,
+        cap,
+        source_ref,
+        &event_date,
+        space,
+        owner,
+        supersedes_id,
     )
 }
 
@@ -122,6 +150,24 @@ pub(crate) fn remember_event_persist(
     space: &str,
     owner: &str,
 ) -> serde_json::Value {
+    remember_event_persist_superseding(
+        vec, content, title, mtype, imp, cap, source_ref, event_date, space, owner, None,
+    )
+}
+
+pub(crate) fn remember_event_persist_superseding(
+    vec: &[f32],
+    content: &str,
+    title: &str,
+    mtype: &str,
+    imp: f64,
+    cap: f64,
+    source_ref: &str,
+    event_date: &str,
+    space: &str,
+    owner: &str,
+    supersedes_id: Option<&str>,
+) -> serde_json::Value {
     let owner = if owner.trim().is_empty() {
         "shared"
     } else {
@@ -136,6 +182,7 @@ pub(crate) fn remember_event_persist(
         }
     };
 
+    let supersedes_id = supersedes_id.map(str::trim).filter(|s| !s.is_empty());
     let dup: Option<(f32, String)> = {
         let probe = conn
             .prepare("SELECT id,title,vector FROM memories WHERE status='active'")
@@ -149,6 +196,9 @@ pub(crate) fn remember_event_persist(
                 })?;
                 let mut dup: Option<(f32, String)> = None;
                 for row in rows.filter_map(row_ok) {
+                    if supersedes_id == Some(row.0.as_str()) {
+                        continue;
+                    }
                     let sim = cosine(vec, &blob_to_vec(&row.2));
                     if dup.as_ref().map_or(true, |(s, _)| sim > *s) {
                         dup = Some((sim, row.1));
@@ -225,18 +275,74 @@ pub(crate) fn remember_event_persist(
         );
         return serde_json::json!({"ok": false, "error": format!("outbox 写入失败: {e}")});
     }
+    let mut kern_superseded = false;
+    if let Some(old_id) = supersedes_id {
+        let old_rev: Option<i64> = tx
+            .query_row(
+                "SELECT COALESCE(rev, 1) FROM memories WHERE id=?1 AND status='active'",
+                [old_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(base_rev) = old_rev {
+            let next_rev = base_rev + 1;
+            let updated = tx
+                .execute(
+                    "UPDATE memories SET status='superseded', rev=?1 WHERE id=?2 AND status='active'",
+                    rusqlite::params![next_rev, old_id],
+                )
+                .unwrap_or(0);
+            if updated > 0 {
+                let sup_event_id = format!("{}:{}", device_id(), uuid_v4());
+                if let Err(e) = tx.execute(
+                    "INSERT OR IGNORE INTO outbox(event_id,space_id,object_type,object_id,op,base_revision,revision,payload,created_at)
+                     VALUES(?,?,?,?,?,?,?,?, datetime('now'))",
+                    rusqlite::params![
+                        sup_event_id,
+                        space,
+                        "memory",
+                        old_id,
+                        "upsert",
+                        base_rev,
+                        next_rev,
+                        serde_json::json!({"status": "superseded", "supersedes": id, "is_latest": 0})
+                            .to_string()
+                    ],
+                ) {
+                    log_event(
+                        "warn",
+                        "db-write",
+                        &format!("remember supersede outbox insert failed: {e}"),
+                    );
+                    return serde_json::json!({"ok": false, "error": "failed to record supersede sync event"});
+                }
+                kern_superseded = true;
+            }
+        }
+    }
     if let Err(e) = tx.commit() {
         log_event("warn", "db-write", &format!("remember 事务提交失败: {e}"));
         return serde_json::json!({"ok": false, "error": format!("事务提交失败: {e}")});
     }
 
     let mut truth_warn = String::new();
-    match mem_db_raw().and_then(|d| {
-        d.execute(
+    let mut mem_superseded = false;
+    match mem_db_raw().and_then(|mut d| {
+        let m_tx = d.transaction()?;
+        m_tx.execute(
             "INSERT OR IGNORE INTO memories(id,title,content,type,importance,labels,source_ref,created_at,status,owner,last_confirmed,claim_status,importance_cap,relation,is_latest,valid_from,valid_to,cognitive_type,follow_up_at,supersedes,event_date,space_id)
              VALUES(?,?,?,?,?,'','',datetime('now'),'active',?,datetime('now'),'asserted',1.0,'',1,'','','','', '',?,?)",
             rusqlite::params![id, title, content, mtype, imp.min(cap), owner, event_date, space],
-        )
+        )?;
+        if let Some(old_id) = supersedes_id {
+            // Canonical T1 direction: old.supersedes = new (forward old -> new edge).
+            let updated = m_tx.execute(
+                "UPDATE memories SET status='superseded', is_latest=0, supersedes=?1, relation='replaces' WHERE id=?2 AND status='active'",
+                rusqlite::params![id, old_id],
+            )?;
+            mem_superseded = updated > 0;
+        }
+        m_tx.commit()
     }) {
         Ok(_) => {}
         Err(e) => {
@@ -253,6 +359,18 @@ pub(crate) fn remember_event_persist(
         None => serde_json::json!({"ok": true, "id": id}),
     };
     out["owner"] = serde_json::json!(owner);
+    if let Some(old_id) = supersedes_id {
+        let applied = mem_superseded && kern_superseded;
+        if !applied {
+            log_event(
+                "warn",
+                "db-write",
+                &format!("remember supersede partially applied: mem={mem_superseded} kern={kern_superseded}"),
+            );
+        }
+        out["supersedes"] = serde_json::json!(old_id);
+        out["superseded_applied"] = serde_json::json!(applied);
+    }
     if !truth_warn.is_empty() {
         out["warning"] = serde_json::json!(truth_warn);
     }
@@ -584,5 +702,93 @@ mod tests {
         assert!((source_kind_trust_multiplier("agent_experience") - 1.00).abs() < 1e-12);
         assert!(source_kind_trust_multiplier("human_explicit") > source_kind_trust_multiplier("agent_experience"));
         assert!(source_kind_trust_multiplier("agent_experience") > source_kind_trust_multiplier("llm_inferred"));
+    }
+
+    #[test]
+    fn exclude_dup_id_allows_superseding_similar_memory() {
+        let _fx = FixtureGuard::new("exclude_dup", true);
+        let first = remember_event_persist(
+            &[1.0, 0.0, 0.0],
+            "initial rate limiter uses local bucket",
+            "Rate Limiter",
+            "decision",
+            0.7,
+            1.0,
+            "",
+            "",
+            "default",
+            "alice",
+        );
+        assert_eq!(first["ok"], true);
+        let old_id = first["id"].as_str().unwrap().to_string();
+
+        let blocked = remember_event_persist(
+            &[0.99, 0.14, 0.0],
+            "updated rate limiter uses redis",
+            "Rate Limiter",
+            "decision",
+            0.9,
+            1.0,
+            "",
+            "",
+            "default",
+            "alice",
+        );
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["reason"], "duplicate");
+
+        let allowed = remember_event_persist_superseding(
+            &[0.99, 0.14, 0.0],
+            "updated rate limiter uses redis",
+            "Rate Limiter",
+            "decision",
+            0.9,
+            1.0,
+            "",
+            "",
+            "default",
+            "alice",
+            Some(&old_id),
+        );
+        assert_eq!(allowed["ok"], true, "superseding write should succeed: {allowed}");
+        assert_eq!(allowed["supersedes"], old_id);
+        assert_eq!(allowed["superseded_applied"], true);
+    }
+
+    #[test]
+    fn supersedes_chain_three_nodes_preserves_t1_direction_and_outbox() {
+        let _fx = FixtureGuard::new("supersede_3chain", true);
+        let r1 = remember_event_persist(&[1.0, 0.0, 0.0], "v1", "Chain", "decision", 0.7, 1.0, "", "", "default", "alice");
+        let m1 = r1["id"].as_str().unwrap().to_string();
+
+        let r2 = remember_event_persist_superseding(&[0.99, 0.14, 0.0], "v2", "Chain", "decision", 0.8, 1.0, "", "", "default", "alice", Some(&m1));
+        assert_eq!(r2["superseded_applied"], true);
+        let m2 = r2["id"].as_str().unwrap().to_string();
+
+        let r3 = remember_event_persist_superseding(&[0.98, 0.2, 0.0], "v3", "Chain", "decision", 0.9, 1.0, "", "", "default", "alice", Some(&m2));
+        assert_eq!(r3["superseded_applied"], true);
+        let m3 = r3["id"].as_str().unwrap().to_string();
+
+        let mc = mem_db_raw().unwrap();
+        let row = |id: &str| -> (String, i64, String) {
+            mc.query_row(
+                "SELECT status, is_latest, COALESCE(supersedes,'') FROM memories WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap()
+        };
+        assert_eq!(row(&m1), ("superseded".into(), 0, m2.clone()));
+        assert_eq!(row(&m2), ("superseded".into(), 0, m3.clone()));
+        assert_eq!(row(&m3), ("active".into(), 1, String::new()));
+
+        let latest = crate::related::load_latest_map(&mc);
+        assert_eq!(latest.get(&m1).map(String::as_str), Some(m3.as_str()));
+        assert_eq!(latest.get(&m2).map(String::as_str), Some(m3.as_str()));
+
+        let kc = Connection::open(&kernel_db()).unwrap();
+        let (st1, rev1): (String, i64) = kc.query_row("SELECT status, rev FROM memories WHERE id=?1", [&m1], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((st1.as_str(), rev1), ("superseded", 2));
+        let ob_cnt: i64 = kc.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(ob_cnt, 5, "3 inserts + 2 supersede outbox events");
     }
 }

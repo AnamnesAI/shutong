@@ -77,6 +77,103 @@ pub(crate) fn flat_for_search(space: Option<&str>) -> Result<IdxHandle, String> 
 /// G1-fix-C 锁纪律：临界区只有三段短锁——①首载 get_or_init（进程一次）；②主判定
 /// （戳查询+失配判定+Arc 克隆，微秒级）；③sync 兜底臂换入（锁外装载完成后）。两段
 /// 短锁之间绝不嵌入重活（失配装载在 drop 守卫后锁外做，与后台线程同构）。
+const RESIDENT_SPACE_CAP: usize = 4;
+
+struct ResidentSpaceEntry {
+    slot: ResidentFlatSlot,
+    last_used: u64,
+}
+
+static RESIDENT_SPACE_FLATS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), ResidentSpaceEntry>>,
+> = std::sync::OnceLock::new();
+static RESIDENT_SPACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static RESIDENT_SPACE_DIRTY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mark_space_flats_dirty() {
+    use std::sync::atomic::Ordering::Release;
+    RESIDENT_SPACE_DIRTY_GEN.fetch_add(1, Release);
+    if let Some(cell) = RESIDENT_SPACE_FLATS.get() {
+        let mut map = cell.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values_mut() {
+            entry.slot.stamp = (-1, -1);
+        }
+    }
+}
+
+fn flat_for_space_cached(space: &str) -> Result<IdxHandle, String> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let db_path = kernel_db();
+    let key = (db_path.clone(), space.to_string());
+    let cell = RESIDENT_SPACE_FLATS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    });
+
+    // Step A: short map lock ONLY (no nested snap.conn or SQLite work inside global map mutex).
+    let cached: Option<(std::sync::Arc<FlatIndex>, (i64, i64))> = {
+        let map = cell.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key)
+            .map(|entry| (entry.slot.snap.clone(), entry.slot.stamp))
+    };
+
+    // Step B: check chunks_stamp outside the global map lock.
+    if let Some((snap, cached_stamp)) = cached {
+        if cached_stamp.0 >= 0 {
+            let conn = snap.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let stamp_now = chunks_stamp(&conn);
+            drop(conn);
+            if stamp_now == cached_stamp && stamp_now.0 >= 0 {
+                let mut map = cell.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = map.get_mut(&key) {
+                    if std::sync::Arc::ptr_eq(&entry.slot.snap, &snap) {
+                        entry.last_used = RESIDENT_SPACE_SEQ.fetch_add(1, Relaxed);
+                    }
+                }
+                return Ok(IdxHandle::Resident(snap, stamp_now));
+            }
+        }
+    }
+
+    // Step C: load outside lock with dirty generation guard against concurrent invalidations.
+    let gen_before = RESIDENT_SPACE_DIRTY_GEN.load(Acquire);
+    let ix = Connection::open(&db_path)
+        .map_err(|e| format!("kernel.db open failed (space search): {e}"))
+        .and_then(|conn| {
+            FlatIndex::try_load(conn, Some(space))
+                .map_err(|(_, e)| format!("chunks(space) load failed: {e}"))
+        })?;
+    let fresh_stamp = ix.stamp;
+    let snap = std::sync::Arc::new(ix);
+    let keep_dirty = RESIDENT_SPACE_DIRTY_GEN.load(Acquire) != gen_before;
+    let eff_stamp = if keep_dirty { (-1, -1) } else { fresh_stamp };
+    let seq = RESIDENT_SPACE_SEQ.fetch_add(1, Relaxed);
+
+    {
+        let mut map = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&key) && map.len() >= RESIDENT_SPACE_CAP {
+            if let Some(lru_key) = map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&lru_key);
+            }
+        }
+        map.insert(
+            key,
+            ResidentSpaceEntry {
+                slot: ResidentFlatSlot {
+                    snap: snap.clone(),
+                    stamp: eff_stamp,
+                },
+                last_used: seq,
+            },
+        );
+    }
+
+    Ok(IdxHandle::Resident(snap, eff_stamp))
+}
+
 fn flat_for_search_with_tx(space: Option<&str>, tx_live: bool) -> Result<IdxHandle, String> {
     // E2：签名 Result 化——开库失败原三重兜底（B6 加固）与两处 expect 全部收敛为
     // Err 上抛，由唯一生产调用方 do_hybrid_timed 降级空结果（可观察行为与旧「空索引」口径
@@ -84,15 +181,8 @@ fn flat_for_search_with_tx(space: Option<&str>, tx_live: bool) -> Result<IdxHand
     // 残留缺口清零：装载链（FlatIndex:load→load_chunks_space 的
     // chunks expect）同样收敛 Err 上抛；首载占位分支开库失败不再喂空内存库硬闯装载链
     //（旧实现恰好踩中该 expect panic），改为「空索引+脏戳+warn」占位、下轮强制重装自愈。
-    if space.is_some() {
-        // space 检索每请求新建连接。禁止回退常驻索引（跨空间回退=空间泄露）。
-        // G1-fix-C：space 即弃实例保持原有行为（Owned 不经常驻锁，消费面照旧可变面）。
-        return match Connection::open(&kernel_db()) {
-            Ok(conn) => FlatIndex::try_load(conn, space)
-                .map_err(|(_, e)| format!("chunks(space) 装载失败: {e}"))
-                .map(IdxHandle::Owned),
-            Err(e) => Err(format!("kernel.db 打开失败（space 检索）: {e}")),
-        };
+    if let Some(sp) = space {
+        return flat_for_space_cached(sp);
     }
     // ① 首载（进程一次；G1-fix-C：槽=Arc 快照+生效戳）
     let cell = RESIDENT_FLAT.get_or_init(|| {
@@ -204,6 +294,7 @@ pub(crate) fn resident_notify_file(_conn: &Connection, _file: &str) {
         // G1-fix-C：置脏写槽位生效戳（Arc 快照本体只读，不 mutate 共享体）
         probe_lock(cell, PROBE_RESIDENT_FLAT).stamp = (-1, -1);
     }
+    mark_space_flats_dirty();
 }
 
 /// 维护操作（回填/截断）后强制下轮整体重装
@@ -213,6 +304,7 @@ pub(crate) fn resident_mark_reload() {
         // G1-fix-C：置脏写槽位生效戳（Arc 快照本体只读，不 mutate 共享体）
         probe_lock(cell, PROBE_RESIDENT_FLAT).stamp = (-1, -1);
     }
+    mark_space_flats_dirty();
 }
 
 
@@ -1302,5 +1394,129 @@ pub(crate) mod f4_resident_obs_tests {
             assert!(v["obs"]["resident_reload"].get(k).is_some(), "obs.resident_reload 缺键 {k}: {v}");
         }
         assert!(v["obs"].get("skip").is_none(), "影子 skip 段已随退役删除，不得回潮: {v}");
+    }
+
+    struct SpaceTestEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        old_home: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+    impl SpaceTestEnv {
+        fn new(tag: &str) -> Self {
+            let _lock = crate::rules_api::ST_HOME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old_home = std::env::var_os("ST_HOME");
+            let dir = std::env::temp_dir().join(format!("st-space-{tag}-{}", crate::uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("ST_HOME", &dir);
+            Self { _lock, old_home, dir }
+        }
+    }
+    impl Drop for SpaceTestEnv {
+        fn drop(&mut self) {
+            resident_mark_reload();
+            match &self.old_home {
+                Some(v) => std::env::set_var("ST_HOME", v),
+                None => std::env::remove_var("ST_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn space_flat_cache_hit_reuses_arc_and_isolates_spaces() {
+        let _env = SpaceTestEnv::new("cache_hit");
+        let kconn = Connection::open(&kernel_db()).unwrap();
+        kconn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, file TEXT, section TEXT, text TEXT, type TEXT, date TEXT, vector BLOB, space_id TEXT DEFAULT 'default', alias_tokens TEXT DEFAULT '');
+                 INSERT INTO chunks(file, section, text, type, date, vector, space_id) VALUES
+                 ('f_def.md', 's1', 'default space chunk', 'note', '2026-12-30', X'', 'default'),
+                 ('f_oth.md', 's2', 'other space chunk', 'note', '2026-12-30', X'', 'other');",
+            )
+            .unwrap();
+        drop(kconn);
+
+        let h1 = flat_for_search(Some("default")).unwrap();
+        let h2 = flat_for_search(Some("default")).unwrap();
+        assert!(h1.is_resident() && h2.is_resident());
+        assert_eq!(h1.rows().len(), 1);
+        assert_eq!(h1.rows()[0].file, "f_def.md");
+        match (&h1, &h2) {
+            (IdxHandle::Resident(a, _), IdxHandle::Resident(b, _)) => {
+                assert!(std::sync::Arc::ptr_eq(a, b), "cache hit should reuse Arc");
+            }
+            _ => panic!("expected Resident handles"),
+        }
+
+        let h_other = flat_for_search(Some("other")).unwrap();
+        assert_eq!(h_other.rows().len(), 1);
+        assert_eq!(h_other.rows()[0].file, "f_oth.md");
+    }
+
+    #[test]
+    fn space_flat_cache_invalidates_on_mark_reload() {
+        let _env = SpaceTestEnv::new("cache_reload");
+        let kconn = Connection::open(&kernel_db()).unwrap();
+        kconn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, file TEXT, section TEXT, text TEXT, type TEXT, date TEXT, vector BLOB, space_id TEXT DEFAULT 'default', alias_tokens TEXT DEFAULT '');
+                 INSERT INTO chunks(file, section, text, type, date, vector, space_id) VALUES
+                 ('f1.md', 's1', 'first text', 'note', '2026-12-30', X'', 'default');",
+            )
+            .unwrap();
+        drop(kconn);
+
+        let h1 = flat_for_search(Some("default")).unwrap();
+        assert_eq!(h1.rows().len(), 1);
+
+        let kconn = Connection::open(&kernel_db()).unwrap();
+        kconn
+            .execute(
+                "UPDATE chunks SET text='updated text' WHERE file='f1.md'",
+                [],
+            )
+            .unwrap();
+        drop(kconn);
+        resident_mark_reload();
+
+        let h2 = flat_for_search(Some("default")).unwrap();
+        match (&h1, &h2) {
+            (IdxHandle::Resident(a, _), IdxHandle::Resident(b, _)) => {
+                assert!(!std::sync::Arc::ptr_eq(a, b), "dirty mark should reload Arc");
+                assert_eq!(b.rows()[0].text, "updated text");
+            }
+            _ => panic!("expected Resident handles"),
+        }
+    }
+
+    #[test]
+    fn space_flat_cache_evicts_lru_at_cap() {
+        let _env = SpaceTestEnv::new("cache_lru");
+        let kconn = Connection::open(&kernel_db()).unwrap();
+        kconn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, file TEXT, section TEXT, text TEXT, type TEXT, date TEXT, vector BLOB, space_id TEXT DEFAULT 'default', alias_tokens TEXT DEFAULT '');
+                 INSERT INTO chunks(file, section, text, type, date, vector, space_id) VALUES
+                 ('f1.md', 's', 't1', 'note', '2026-12-30', X'', 'sp1'),
+                 ('f2.md', 's', 't2', 'note', '2026-12-30', X'', 'sp2'),
+                 ('f3.md', 's', 't3', 'note', '2026-12-30', X'', 'sp3'),
+                 ('f4.md', 's', 't4', 'note', '2026-12-30', X'', 'sp4'),
+                 ('f5.md', 's', 't5', 'note', '2026-12-30', X'', 'sp5');",
+            )
+            .unwrap();
+        drop(kconn);
+
+        let h1 = flat_for_search(Some("sp1")).unwrap();
+        let _ = flat_for_search(Some("sp2")).unwrap();
+        let _ = flat_for_search(Some("sp3")).unwrap();
+        let _ = flat_for_search(Some("sp4")).unwrap();
+        let _ = flat_for_search(Some("sp5")).unwrap();
+        let h1_after = flat_for_search(Some("sp1")).unwrap();
+        match (&h1, &h1_after) {
+            (IdxHandle::Resident(a, _), IdxHandle::Resident(b, _)) => {
+                assert!(!std::sync::Arc::ptr_eq(a, b), "sp1 should have been evicted at cap 4");
+            }
+            _ => panic!("expected Resident handles"),
+        }
     }
 }
