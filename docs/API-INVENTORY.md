@@ -300,7 +300,7 @@
 | `POST` | `/api/v2/handoffs/claim` | `http::sessions::handoff_claim_api` | CLI |
 | `POST` | `/api/v2/thread-messages/distill/apply` | `thread_distill_apply_api` | UI |
 | `GET` | `/api/v2/fs_write_status` | `fs_write_status_api` | UI |
-| `POST` | `/api/v2/kg/slim` | `kg::kg_entity_slim_api` | 内部/预留 |
+| `POST` | `/api/v2/kg/slim` | `kg::kg_entity_slim_api` | CLI |
 | `GET` | `/api/v2/labels` | `labels_list_api` | UI |
 | `POST` | `/api/v2/labels/rename` | `labels_rename_api` | 内部/预留 |
 | `GET` | `/api/stats` | `stats_api` | UI + MCP + CLI |
