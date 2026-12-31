@@ -185,17 +185,19 @@ st-cli search "缓存失效 规则" --rerank --json --trim
 st-cli graph "api-gateway" -n 5
 ```
 
-### kg —— 知识图谱统计（kg stats）
+### kg —— 知识图谱统计与去重瘦身（kg stats|slim）
 
-【用途】知识图谱规模统计。
-【参数】子命令 stats（无额外参数）。
-【语义定义】GET /api/stats，输出图谱计数 JSON；其余图谱浏览与合并/删除治理请使用 `entities` 命令或 Web UI 图谱视图。
-【注意】图谱全景实体/边明细走 entities 或 MCP 实体工具。
+【用途】知识图谱规模统计与同空间实体去重瘦身。
+【参数】`stats`（无额外参数）；`slim [--space <id>] [--limit <N>] [--apply] [--json]`（`limit` 范围 `1..=200`）。
+【语义定义】`stats` 走 GET /api/stats，输出图谱计数 JSON；`slim` 走 POST /api/v2/kg/slim（仅限 owner/root 本机形态，无 MCP 工具面）：默认 dry-run 预览同空间重复实体合并候选（`from -> to`），传入 `--apply` 才执行两段式事务合并（归档源实体并保留历史边，不物理删除）。其余图谱浏览与合并/删除治理请使用 `entities` 命令或 Web UI 图谱视图。
+【注意】执行 `--apply` 前建议先备份并先 dry-run 核对候选清单；图谱全景实体/边明细走 entities 或 MCP 实体工具。
 
 示例：
 
 ```bash
 st-cli kg stats
+st-cli kg slim --limit 50
+st-cli kg slim --space default --apply
 ```
 
 ### wiki —— 实体 Wiki 页列表/读取/生成

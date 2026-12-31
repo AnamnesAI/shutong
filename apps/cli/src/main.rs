@@ -101,6 +101,68 @@ fn post_checked(path: &str, body: Value) -> Value {
     post_checked_or_mcp(false, "", path, body)
 }
 
+/// Verify payload construction for `st-cli kg slim`.
+fn kg_slim_request_body(apply: bool, space: Option<&str>, limit: Option<&str>) -> Result<Value, String> {
+    let mut body = json!({
+        "dry_run": !apply,
+        "confirm": apply,
+    });
+    if let Some(sp) = space.map(str::trim).filter(|s| !s.is_empty()) {
+        body["space"] = json!(sp);
+    }
+    if let Some(raw) = limit {
+        let trimmed = raw.trim();
+        let n = trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|v| (1..=200).contains(v))
+            .ok_or_else(|| format!("Invalid --limit value '{trimmed}': expected integer in 1..=200"))?;
+        body["limit"] = json!(n);
+    }
+    Ok(body)
+}
+
+/// Format `POST /api/v2/kg/slim` response for human-readable CLI output.
+fn format_kg_slim_response(v: &Value, apply: bool) -> String {
+    let is_dry_run = !apply || v["dry_run"].as_bool() == Some(true);
+    let mut lines = Vec::new();
+    if is_dry_run {
+        let candidates = v["candidates"].as_array();
+        let count = v["count"]
+            .as_u64()
+            .or_else(|| candidates.map(|a| a.len() as u64))
+            .unwrap_or(0);
+        let total = v["total_candidates"].as_u64().unwrap_or(count);
+        lines.push(format!("KG slim dry-run: {count} candidate(s) (total_candidates: {total})"));
+        if let Some(arr) = candidates {
+            for c in arr {
+                let from = c["from"].as_str().unwrap_or("?");
+                let to = c["to"].as_str().unwrap_or("?");
+                let reason = c["reason"].as_str().unwrap_or("unknown");
+                lines.push(format!("  - {from} -> {to} ({reason})"));
+            }
+        }
+        if count > 0 {
+            lines.push("Hint: back up kernel data first, then re-run with --apply to execute merges.".to_string());
+        } else {
+            lines.push("No duplicate entities found.".to_string());
+        }
+    } else {
+        let merged = v["merged"].as_u64().unwrap_or(0);
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        lines.push(format!("KG slim applied: merged={merged}, skipped={skipped}"));
+        if let Some(arr) = v["applied"].as_array() {
+            for c in arr {
+                let from = c["from"].as_str().unwrap_or("?");
+                let to = c["to"].as_str().unwrap_or("?");
+                let sp = c["space_id"].as_str().unwrap_or("default");
+                lines.push(format!("  - {from} -> {to} [space={sp}]"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 /// search 请求体组装（纯函数便于测）——解析旗标布尔面到通道参数的透传单点，
 /// 本机/远端共用同一构造（G3 双通道同形；C6 起 --trim 为布尔旗标不再吞后随查询词，
 /// 通道参数 trim 透传语义不变）。
@@ -418,9 +480,9 @@ const COMMANDS: &[CmdDoc] = &[
     CmdDoc { name: "graph", group: "检索与知识", brief: "图谱辅助检索（实体命中取语料）",
         detail: "【用途】图谱辅助检索：实体语义命中后取支撑语料块。\n【参数】<query>（位置 0，必填）；-n 条数（默认 3）。\n【语义定义】双通道：本机形态 POST /api/graph_search；远程薄客户端形态经 /mcp graph_search 工具（同端点代理，query/top_n 数值同形；机器 cli_token 走 root 轨，身份作用域面该工具不可用的限制不适用 CLI 通道）；适合多跳/关系类问题（先实体后语料两段式）。\n【注意】无结果输出「（无结果）」正常退出；语料支撑自 kernel.db chunks 活表实时检索，与 search 同语料源。",
         example: "st-cli graph \"api-gateway\" -n 5" },
-    CmdDoc { name: "kg", group: "检索与知识", brief: "知识图谱统计（kg stats）",
-        detail: "【用途】知识图谱规模统计。\n【参数】子命令 stats（无额外参数）。\n【语义定义】双通道：本机形态 GET /api/stats；远程薄客户端形态经 /mcp kg_stats 工具（同端点代理，无参；该工具在身份作用域面有跨空间计数裁剪，CLI /mcp 通道恒走机器 cli_token（root 轨）响应全量）；其余 kg 子命令当前未在 Rust CLI 中提供。\n【注意】图谱全景实体/边明细走 entities 或 MCP 实体工具。",
-        example: "st-cli kg stats" },
+    CmdDoc { name: "kg", group: "检索与知识", brief: "知识图谱统计与去重瘦身（kg stats|slim）",
+        detail: "【用途】知识图谱规模统计与同空间实体去重瘦身。\n【参数】stats（无额外参数）；slim [--space <id>] [--limit <N>] [--apply] [--json]（limit 范围 1..=200）。\n【语义定义】stats 双通道：本机形态 GET /api/stats，远程薄客户端形态经 /mcp kg_stats 工具（同端点代理，无参；该工具在身份作用域面有跨空间计数裁剪，CLI /mcp 通道恒走机器 cli_token（root 轨）响应全量）。slim 走 POST /api/v2/kg/slim（仅限 owner/root 本机形态，无 MCP 工具面）：默认 dry-run 预览同空间重复实体合并候选（from -> to），传入 --apply 才执行两段式事务合并（归档源实体并保留历史边，不物理删除）。\n【注意】执行 --apply 前建议先做冷备份并先干跑核对候选清单；图谱全景实体/边明细走 entities 或 MCP 实体工具。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
+        example: "st-cli kg stats\nst-cli kg slim --limit 50\nst-cli kg slim --space default --apply" },
     CmdDoc { name: "wiki", group: "检索与知识", brief: "实体 Wiki 页列表/读取/生成",
         detail: "【用途】实体知识页（wiki）的列表、读取与生成。\n【参数】list；read <实体>；gen <实体> [--force]；batch [n] [--force]（n 默认 15）；topics [--rebuild]。\n【语义定义】list 走 GET /api/wiki_list（实体名+大小）；read 走 POST /api/wiki_read（未命中 found:false 打提示并指路 wiki list）；gen 走 POST /api/wiki_gen（已存在页须 --force 才重生）；batch 取 top 实体逐个生成（失败跳过并计数）；topics 输出主题投影（GET /api/v2/wiki/topics，--rebuild 触发重建）。双通道：远程薄客户端形态 list/read/gen 分别经 /mcp wiki_list/wiki_read/wiki_gen 工具（同端点代理，参数同形，响应形状一致）；batch/topics 走 /api 面，远程薄客户端形态预检拦截（batch 候选端点 /api/wiki_top_entities 无 MCP 工具面；topics 的 MCP 工具面 wiki_topics 已开放但 CLI 渲染面未通道化，宿主 MCP 客户端可直用）。\n【注意】未知子命令直接报错退出。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
         example: "st-cli wiki read api-gateway\nst-cli wiki gen api-gateway --force" },
@@ -1563,6 +1625,27 @@ fn main() {
             // 远端经 kg_stats 工具（GET /api/stats 同机代理，无参；该工具身份面有
             // 跨空间计数裁剪，CLI /mcp 通道恒走机器 cli_token（root 轨）响应全量）
             "stats" => println!("{}", pretty(&get_or_mcp(remote, "kg_stats", json!({}), "/api/stats", &[]))),
+            "slim" => {
+                if remote {
+                    die("kg slim requires local/owner mode (no remote/MCP wrapper)");
+                }
+                let apply = a.flag("apply");
+                let body = match kg_slim_request_body(apply, a.opt("space"), a.opt("limit")) {
+                    Ok(v) => v,
+                    Err(e) => die(&e),
+                };
+                let v = post("/api/v2/kg/slim", body);
+                let show_json = a.flag("json");
+                if show_json {
+                    println!("{}", pretty(&v));
+                }
+                if let Some(e) = biz_fail_reason(&v) {
+                    die(&format!("kernel business failure: {e}"));
+                }
+                if !show_json {
+                    println!("{}", format_kg_slim_response(&v, apply));
+                }
+            }
             other => py_only(&format!("kg {}", if other.is_empty() { "<action>" } else { other }), "LightRAG 为 Python 生态"),
         },
 
@@ -1949,7 +2032,7 @@ mod t5_cli_contract_tests {
     fn s2_write_command_help_declares_st_cli_base() {
         const WRITE_CMDS: &[&str] = &[
             "remember", "improve", "forget", "pending", "review", "flags", "evolve",
-            "wiki", "wiki-export", "crystal", "extract",
+            "kg", "wiki", "wiki-export", "crystal", "extract",
             "doc-new", "doc-write", "doc-link", "doc-unlink", "doc-sync",
             "sessions", "queue",
             "skill", "export", "ingest", "entities",
@@ -1964,11 +2047,57 @@ mod t5_cli_contract_tests {
             assert!(one.contains("默认直连生产"), "{name} 须声明默认直连生产: {one}");
         }
         // 反向锚：只读/接入命令不得带写提示——防未来复制粘贴稀释「有提示=会写」信号
-        for name in ["search", "recall", "graph", "kg", "audit", "briefing", "verify",
+        for name in ["search", "recall", "graph", "audit", "briefing", "verify",
                      "doctor", "serve", "eval", "setup", "token", "connect", "hook"] {
             let one = render_help_one(name);
             assert!(!one.contains("【测试】连测试内核"), "{name} 非写命令，不得带写测试提示: {one}");
         }
+    }
+
+    #[test]
+    fn kg_slim_payload_and_formatting() {
+        // Default dry-run payload
+        let body = kg_slim_request_body(false, None, None).unwrap();
+        assert_eq!(body, json!({"dry_run": true, "confirm": false}));
+
+        // Apply payload with space and limit
+        let body = kg_slim_request_body(true, Some(" default "), Some("25")).unwrap();
+        assert_eq!(body, json!({"dry_run": false, "confirm": true, "space": "default", "limit": 25}));
+
+        // Invalid limit values
+        assert!(kg_slim_request_body(false, None, Some("0")).is_err());
+        assert!(kg_slim_request_body(false, None, Some("201")).is_err());
+        assert!(kg_slim_request_body(false, None, Some("abc")).is_err());
+
+        // Dry-run output formatting (falls back to count when total_candidates omitted)
+        let dry_resp = json!({
+            "ok": true,
+            "dry_run": true,
+            "count": 1,
+            "candidates": [{"from": "Foo-Bar", "to": "foo_bar", "space_id": "default", "reason": "casefold_sep_dup"}]
+        });
+        let out = format_kg_slim_response(&dry_resp, false);
+        assert!(out.contains("1 candidate(s) (total_candidates: 1)"));
+        assert!(out.contains("Foo-Bar -> foo_bar (casefold_sep_dup)"));
+        assert!(out.contains("--apply"));
+
+        // Apply output formatting
+        let apply_resp = json!({
+            "ok": true,
+            "dry_run": false,
+            "merged": 1,
+            "skipped": 0,
+            "applied": [{"from": "Foo-Bar", "to": "foo_bar", "space_id": "default"}]
+        });
+        let out = format_kg_slim_response(&apply_resp, true);
+        assert!(out.contains("merged=1, skipped=0"));
+        assert!(out.contains("Foo-Bar -> foo_bar [space=default]"));
+
+        // Help text documents both stats and slim
+        let help = render_help_one("kg");
+        assert!(help.contains("slim"));
+        assert!(help.contains("--apply"));
+        assert!(help.contains("POST /api/v2/kg/slim"));
     }
 
     /// 注册表自洽——name 无重复、group 都在六域集合内、detail 固定四段式

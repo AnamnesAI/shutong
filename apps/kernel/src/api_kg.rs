@@ -1564,6 +1564,19 @@ pub(crate) async fn memory_detail_api(
         true,
     );
     let revisions = crate::rules_api::list_memory_revisions(&conn, &id);
+    // Keep GET read paths write-free by default; callers opt into drilldown logging via ?log=true/1.
+    let do_log = q
+        .get("log")
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    if do_log {
+        let caller = crate::api_native::search_caller_of(
+            scope.as_ref().map(|pr| pr.user.as_str()),
+            &serde_json::Value::Null,
+            headers.get("x-st-caller").and_then(|v| v.to_str().ok()),
+        );
+        crate::related::log_search_hits("detail", &id, &[id.clone()], &[], &caller);
+    }
     (axum::http::StatusCode::OK,
         Json(serde_json::json!({
             "memory": m,
