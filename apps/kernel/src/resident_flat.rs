@@ -1234,8 +1234,15 @@ pub(crate) mod g1c_zero_lock_tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         });
+        // Keep strict `max_held_ms < wait_ms` invariant while giving shared CI VMs
+        // enough scheduler-preemption headroom under 1,700+ parallel unit tests.
+        let (wait_ms, max_held_ms) = if std::env::var_os("CI").is_some() {
+            (600_u64, 450_u64)
+        } else {
+            (250_u64, 180_u64)
+        };
         // 检索线程 ×2：defer 臂（serve 默认部署形态）循环取快照——每轮含 text_scan +
-        // 250ms 等待窗（模拟嵌入等待：旧形态此处全程持守卫 → try_lock 必失败且 held_ms ≥250ms）
+        // wait_ms 等待窗（模拟嵌入等待：旧形态此处全程持守卫 → try_lock 必失败且 held_ms ≥wait_ms）
         let unlocked_checks = std::sync::Arc::new(AtomicU64::new(0));
         let mut searchers = Vec::new();
         for sn in 0..2 {
@@ -1255,7 +1262,7 @@ pub(crate) mod g1c_zero_lock_tests {
                     }
                     assert_snapshot_consistent(&handle, &format!("g1c searcher{sn}"));
                     let _lane = handle.text_scan("F2 种子块", 5, None);   // 检索工作（快照上）
-                    std::thread::sleep(std::time::Duration::from_millis(250));   // 等待窗缩比
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));   // 等待窗缩比
                     drop(handle);
                     rounds_s.fetch_add(1, SeqCst);
                 }
@@ -1271,12 +1278,14 @@ pub(crate) mod g1c_zero_lock_tests {
             unlocked_checks.load(SeqCst) > 0,
             "持守检索快照 handle 期间 try_lock(RESIDENT_FLAT) 从未成功——检索零持锁终态被破坏"
         );
-        // 终态锚①：churn 全程 probe 观测面无 ≥180ms 持有（严格小于 250ms 模拟等待窗）
+        // 终态锚①：churn 全程 probe 观测面无 ≥max_held_ms 持有（严格小于 wait_ms 模拟等待窗）
         let held = max_held.load(SeqCst);
-        // 观测留痕：--nocapture 可读实测数字（阈值 180ms，等待窗 250ms；G1 异常场景 held_ms=秒级）
-        println!("g1c 实测 RESIDENT_FLAT 全程最大持有 {held}ms（阈值 180ms，模拟等待窗 250ms；G1 事故形态秒级）");
-        assert!(held < 180, "churn 注入下 RESIDENT_FLAT 最大持有 {held}ms ≥180ms——\
-            检索零持锁终态被破坏（守卫贯穿/锁内阻塞点回潮）");
+        println!("g1c 实测 RESIDENT_FLAT 全程最大持有 {held}ms（阈值 {max_held_ms}ms，模拟等待窗 {wait_ms}ms；G1 事故形态秒级）");
+        assert!(
+            held < max_held_ms,
+            "churn 注入下 RESIDENT_FLAT 最大持有 {held}ms ≥{max_held_ms}ms——\
+            检索零持锁终态被破坏（守卫贯穿/锁内阻塞点回潮）"
+        );
         // 非空转证据：churn 真实发生（后台重装 ≥1 轮成功；桩 800ms 下写窗 400ms 至少
         // 触发信号，装载完成计 reload_ok）
         assert!(RESIDENT_OBS.reload_ok.load(SeqCst) > reload_d,
