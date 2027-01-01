@@ -498,8 +498,16 @@ fn lint_set(name: &str, qs: &[EvalQ]) -> (Vec<String>, Vec<String>) {
         for k in &dup_kw { hard.push(format!("[{name}] {}：同题重复 gold 锚词「{k}」", q.id)); }
         if q.decoy_invalid { hard.push(format!("[{name}] {}：decoy 类型非法（应为字符串或字符串数组）", q.id)); }
         if q.decoy_present && q.decoy.is_empty() { hard.push(format!("[{name}] {}：decoy 为空（非空字符串/数组，或不写字段）", q.id)); }
+        const MIN_DECOY_ANCHOR_CHARS: usize = 3;
         for d in &q.decoy {
-            if d.trim().is_empty() { hard.push(format!("[{name}] {}：decoy 锚词为空白串", q.id)); continue; }
+            let trimmed = d.trim();
+            if trimmed.is_empty() { hard.push(format!("[{name}] {}：decoy 锚词为空白串", q.id)); continue; }
+            if trimmed.chars().count() < MIN_DECOY_ANCHOR_CHARS {
+                warn.push(format!(
+                    "[{name}] {}: decoy '{trimmed}' is shorter than {MIN_DECOY_ANCHOR_CHARS} chars (substring false-trap risk)",
+                    q.id
+                ));
+            }
             if let Some(k) = q.keywords.iter().find(|k| k.as_str() == d.as_str() || k.as_str().contains(d.as_str()) || d.as_str().contains(k.as_str())) {
                 hard.push(format!("[{name}] {}：decoy「{d}」与本题 gold 锚词「{k}」相同或互为子串（判定自相矛盾）", q.id));
             }
@@ -1647,6 +1655,32 @@ mod eval_eng_tests {
         assert!(warn.iter().any(|w| w.contains("共享") && w.contains("A,B")), "{warn:?}");
         assert!(warn.iter().any(|w| w.contains("C") && w.contains("成包含关系")), "{warn:?}");
         assert!(warn.iter().any(|w| w.contains("检索偏置")), "{warn:?}");
+    }
+
+    #[test]
+    fn lint_warns_on_short_decoy() {
+        let qs = vec![EvalQ {
+            id: "S1".into(),
+            question: "Sample query".into(),
+            keywords: vec!["gold_anchor".into()],
+            space: String::new(),
+            decoy: vec!["7".into(), "ab".into(), " 9 ".into(), "测试".into(), "abc".into()],
+            kind: "note".into(),
+            decoy_present: true,
+            decoy_invalid: false,
+        }];
+        let (hard, warn) = lint_set("t", &qs);
+        assert!(hard.is_empty(), "short decoy should warn, not hard-fail: {hard:?}");
+        for expected in ["decoy '7'", "decoy 'ab'", "decoy '9'", "decoy '测试'"] {
+            assert!(
+                warn.iter().any(|w| w.contains("S1") && w.contains(expected) && w.contains("shorter than 3 chars")),
+                "missing warning for {expected}: {warn:?}"
+            );
+        }
+        assert!(
+            !warn.iter().any(|w| w.contains("decoy 'abc'")),
+            "3-char decoy must not warn: {warn:?}"
+        );
     }
 
     #[test]
