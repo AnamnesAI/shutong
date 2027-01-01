@@ -362,7 +362,9 @@ pub(crate) fn tokenize_zh(text: &str) -> Vec<String> {
                 i += 1;
             }
             if i - start >= 4 {
-                out.push(text[start..i].to_lowercase());
+                if text[start..i].bytes().any(|b| b.is_ascii_alphanumeric()) {
+                    out.push(text[start..i].to_lowercase());
+                }
                 rest.push_str(&text[last..start]);
                 last = i;
             }
@@ -372,7 +374,7 @@ pub(crate) fn tokenize_zh(text: &str) -> Vec<String> {
     }
     rest.push_str(&text[last..]);
     for tok in jieba.cut(&rest, true) {
-        if !tok.trim().is_empty() {
+        if tok.chars().any(|c| c.is_alphanumeric()) {
             out.push(tok.to_string());
         }
     }
@@ -388,7 +390,55 @@ pub(crate) fn tokenize_field_bag(file: &str, section: &str) -> Vec<String> {
     s.push_str(file);
     s.push(' ');
     s.push_str(section);
-    tokenize_zh(&s)
+    let mut out = tokenize_zh(&s);
+    let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+    let stem = file.strip_suffix(".md").unwrap_or(file);
+    if stem.len() >= 10 && stem.is_char_boundary(10) {
+        let prefix = &stem[..10];
+        let pb = prefix.as_bytes();
+        let is_ymd = pb[0].is_ascii_digit() && pb[1].is_ascii_digit()
+            && pb[2].is_ascii_digit() && pb[3].is_ascii_digit()
+            && pb[4] == b'-'
+            && pb[5].is_ascii_digit() && pb[6].is_ascii_digit()
+            && pb[7] == b'-'
+            && pb[8].is_ascii_digit() && pb[9].is_ascii_digit()
+            && (stem.len() == 10 || stem.as_bytes()[10] == b'-');
+        if is_ymd && seen.insert(prefix.to_string()) {
+            out.push(prefix.to_string());
+        }
+    }
+    for seg in stem.split(['-', '_', '.']) {
+        if seg.len() >= 4 && seg.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            let low = seg.to_lowercase();
+            if seen.insert(low.clone()) {
+                out.push(low);
+            }
+        }
+    }
+    out
+}
+
+/// Tight syntactic-only stopwords stripped on the BM25 query side so question boilerplate
+/// does not drown out rare domain identifiers.
+pub(crate) fn is_bm25_query_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "的" | "得" | "地" | "了" | "着" | "过" | "是" | "在" | "有"
+            | "吗" | "呢" | "啊" | "吧" | "嘛" | "呀"
+            | "什么" | "哪些" | "哪个" | "哪" | "如何" | "怎么" | "怎样" | "为什么" | "为何" | "请问"
+            | "关于" | "有关" | "针对" | "以及" | "或者" | "和" | "与" | "或" | "对" | "把" | "被" | "为"
+            | "从" | "中" | "里" | "这" | "那" | "这个" | "那个" | "这项" | "这些" | "那些"
+            | "之" | "其" | "于"
+            | "the" | "is" | "are" | "was" | "were" | "of" | "to" | "in" | "for" | "on" | "with"
+            | "what" | "how" | "why" | "and" | "or"
+    )
+}
+
+/// Query-side BM25 tokenization with stopword filtering and empty-result fallback.
+pub(crate) fn bm25_query_tokens(query: &str) -> Vec<String> {
+    let raw = tokenize_zh(query);
+    let filtered: Vec<String> = raw.iter().filter(|t| !is_bm25_query_stopword(t)).cloned().collect();
+    if filtered.is_empty() { raw } else { filtered }
 }
 
 /// T0.1 检索耗时打点：五段计时（ms）——embed 查询向量 / load 全量载入 / scan 双路扫描 /
@@ -886,7 +936,7 @@ impl RetrievalIndex for FlatIndex {
         // C1-③：打分核抽出为 bm25_score_all（逐字搬移）——off 单遍调用=
         // 原路径逐位一致；on 走 PRF 两遍（见 alias_expand_query 注）。
         let hp = hybrid_params();
-        let mut q: Vec<u32> = tokenize_zh(query).iter()
+        let mut q: Vec<u32> = bm25_query_tokens(query).iter()
             .filter_map(|t| self.vocab.get(t).copied()).collect();
         let mut scored = self.bm25_score_all(&q, &hp);
         // C1-③：alias 查询侧扩展（实验通道，缺省 off=零额外工作）。on 且有可用供给时
@@ -996,53 +1046,150 @@ const ALIAS_EXPAND_DF_FRAC_MAX: f64 = 0.01;
 const ALIAS_EXPAND_DF_ABS_MIN: u32 = 32;
 
 impl FlatIndex {
+    /// Single-row Okapi BM25 + optional field score used by both global scan and temporal window scan.
+    fn bm25_score_row(&self, i: usize, q: &[u32], hp: &HybridParams) -> f64 {
+        let n_docs = self.docs_tok.len() as f64;
+        let avgdl = self.avgdl;
+        let avgdl_field = self.avgdl_field;
+        let d = &self.docs_tok[i];
+        let row = &self.rows[i];
+        let mut s = 0.0;
+        for &qt in q {
+            let df_t = *self.df_tok.get(&qt).unwrap_or(&0) as f64;
+            if df_t == 0.0 { continue; }
+            let idf = ((n_docs - df_t + 0.5) / (df_t + 0.5) + 1.0).ln();
+            let tf = d.iter().filter(|&&t| t == qt).count() as f64;
+            s += idf * tf * (hp.bm25_k1 + 1.0)
+                / (tf + hp.bm25_k1 * (1.0 - hp.bm25_b + hp.bm25_b * d.len() as f64 / avgdl));
+        }
+        if hp.bm25_field_weight != 0.0 {
+            if let Some(dfield) = self.docs_field_tok.get(i) {
+                let mut f = 0.0;
+                for &qt in q {
+                    let df_f = *self.df_field.get(&qt).unwrap_or(&0) as f64;
+                    if df_f == 0.0 { continue; }
+                    let tf = dfield.iter().filter(|&&t| t == qt).count() as f64;
+                    if tf == 0.0 { continue; }
+                    let idf = ((n_docs - df_f + 0.5) / (df_f + 0.5) + 1.0).ln();
+                    f += idf * tf * (hp.bm25_k1 + 1.0)
+                        / (tf + hp.bm25_k1
+                            * (1.0 - hp.bm25_b + hp.bm25_b * dfield.len() as f64 / avgdl_field));
+                }
+                let damp = if hp.field_generic_penalty != 1.0 {
+                    hp.field_generic_penalty
+                        + (1.0 - hp.field_generic_penalty) * generic_filename_damp(&row.file)
+                } else { 1.0 };
+                s += hp.bm25_field_weight * f * damp;
+            }
+        }
+        if hp.session_dump_penalty != 1.0 && row.file.contains("-session-") {
+            s *= hp.session_dump_penalty;
+        }
+        s
+    }
+
     /// C1-③：text_scan 打分核（原 text_scan 内循环逐字搬移，单一出处供 off 单遍/on
     /// 双遍复用）。返回未排序 (docs_tok 下标, 得分)；zip 防御语义与原实现一致。
     fn bm25_score_all(&self, q: &[u32], hp: &HybridParams) -> Vec<(usize, f64)> {
-        let n_docs = self.docs_tok.len() as f64;
-        let avgdl = self.avgdl;
-        let field_on = hp.bm25_field_weight != 0.0;
-        let avgdl_field = self.avgdl_field;
-        // zip 迭代（防御纵深）：docs_tok 与 rows 任一失配时自然截断，绝不越界 panic
-        self.docs_tok.iter()
-            .zip(self.docs_field_tok.iter().chain(std::iter::repeat(&Vec::new())))
-            .zip(self.rows.iter()).enumerate()
-            .map(|(i, ((d, dfield), row))| {
-                let mut s = 0.0;
-                for &qt in q {
-                    let df_t = *self.df_tok.get(&qt).unwrap_or(&0) as f64;
-                    if df_t == 0.0 { continue; }
-                    let idf = ((n_docs - df_t + 0.5) / (df_t + 0.5) + 1.0).ln();
-                    let tf = d.iter().filter(|&&t| t == qt).count() as f64;
-                    s += idf * tf * (hp.bm25_k1 + 1.0)
-                        / (tf + hp.bm25_k1 * (1.0 - hp.bm25_b + hp.bm25_b * d.len() as f64 / avgdl));
-                }
-                if field_on {
-                    // 字段子得分：idf_f/avgdl_f 用字段语料统计；tf=0 跳过（avgdl_field=0 时
-                    // 全体 dfield 为空必先命中 continue，除零不可达）
-                    let mut f = 0.0;
-                    for &qt in q {
-                        let df_f = *self.df_field.get(&qt).unwrap_or(&0) as f64;
-                        if df_f == 0.0 { continue; }
-                        let tf = dfield.iter().filter(|&&t| t == qt).count() as f64;
-                        if tf == 0.0 { continue; }
-                        let idf = ((n_docs - df_f + 0.5) / (df_f + 0.5) + 1.0).ln();
-                        f += idf * tf * (hp.bm25_k1 + 1.0)
-                            / (tf + hp.bm25_k1
-                                * (1.0 - hp.bm25_b + hp.bm25_b * dfield.len() as f64 / avgdl_field));
+        let len = self.docs_tok.len().min(self.rows.len());
+        (0..len).map(|i| (i, self.bm25_score_row(i, q, hp))).collect()
+    }
+
+    /// Temporal-scoped hybrid recall over chunks whose occurred range overlaps the query window.
+    pub(crate) fn temporal_window_scan(
+        &self,
+        bm25_query: &str,
+        qv: Option<&[f32]>,
+        mrl_dims: Option<usize>,
+        in_win_indices: &[usize],
+        top_n: usize,
+        hp: &HybridParams,
+    ) -> Vec<(i64, f64)> {
+        if in_win_indices.is_empty() || top_n == 0 {
+            return vec![];
+        }
+        let q: Vec<u32> = bm25_query_tokens(bm25_query)
+            .iter()
+            .filter_map(|t| self.vocab.get(t).copied())
+            .collect();
+        let mut bm25_hits: Vec<(i64, f64)> = if q.is_empty() {
+            vec![]
+        } else {
+            let mut v: Vec<(i64, f64)> = in_win_indices
+                .iter()
+                .filter(|&&i| i < self.docs_tok.len() && i < self.rows.len())
+                .filter_map(|&i| {
+                    let s = self.bm25_score_row(i, &q, hp);
+                    if s > 0.0 { Some((self.rows[i].id, s)) } else { None }
+                })
+                .collect();
+            v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0)));
+            v.truncate(top_n);
+            v
+        };
+
+        let mut vec_hits: Vec<(i64, f64)> = match qv {
+            Some(qv) if !qv.is_empty() => {
+                if self.i8_mode {
+                    let scorer: Box<dyn Fn(&[u8]) -> f64 + Sync> = match mrl_dims {
+                        Some(d) if d > 0 && d < qv.len() => {
+                            let mut prefix = qv[..d].to_vec();
+                            let n = prefix.iter().map(|x| x * x).sum::<f32>().sqrt();
+                            if n > 0.0 { for x in &mut prefix { *x /= n; } }
+                            let qc = std::sync::Arc::new(prefix);
+                            Box::new(move |b: &[u8]| cosine_i8_prefix(&qc, b, d))
+                        }
+                        _ => Box::new(|b: &[u8]| dot_i8(qv, b)),
+                    };
+                    let mut v: Vec<(i64, f64)> = in_win_indices
+                        .iter()
+                        .filter(|&&i| i < self.rows.len())
+                        .filter_map(|&i| {
+                            let r = &self.rows[i];
+                            let s = r.vector_i8.as_ref().map(|b| scorer(b)).unwrap_or(0.0);
+                            if s > 0.0 { Some((r.id, s)) } else { None }
+                        })
+                        .collect();
+                    let pool = (top_n * I8_RESCORE_FACTOR).max(I8_RESCORE_MIN).min(v.len());
+                    if pool < v.len() {
+                        v.select_nth_unstable_by(pool, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                        v.truncate(pool);
                     }
-                    // -泛名：线性插值抑制——penalty=0.25 档泛名生效、非泛名恒 1.0
-                    let damp = if hp.field_generic_penalty != 1.0 {
-                        hp.field_generic_penalty
-                            + (1.0 - hp.field_generic_penalty) * generic_filename_damp(&row.file)
-                    } else { 1.0 };
-                    s += hp.bm25_field_weight * f * damp;
+                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    self.rescore_f32(qv, v, top_n).into_iter().filter(|(_, s)| *s > 0.0).collect()
+                } else {
+                    let mut v: Vec<(i64, f64)> = in_win_indices
+                        .iter()
+                        .filter(|&&i| i < self.rows.len())
+                        .filter_map(|&i| {
+                            let r = &self.rows[i];
+                            if !r.vector.is_empty() && r.vector.len() != qv.len() { return None; }
+                            let s = cosine(qv, &r.vector) as f64;
+                            if s > 0.0 { Some((r.id, s)) } else { None }
+                        })
+                        .collect();
+                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0)));
+                    v.truncate(top_n);
+                    v
                 }
-                if hp.session_dump_penalty != 1.0 && row.file.contains("-session-") {
-                    s *= hp.session_dump_penalty;
-                }
-                (i, s)
-            }).collect()
+            }
+            _ => vec![],
+        };
+
+        let mut fused: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+        for (rank, (id, _)) in bm25_hits.drain(..).enumerate() {
+            *fused.entry(id).or_insert(0.0) += hp.w_bm25 / (hp.rrf_k + rank as f64 + 1.0);
+        }
+        for (rank, (id, _)) in vec_hits.drain(..).enumerate() {
+            *fused.entry(id).or_insert(0.0) += hp.w_vector / (hp.rrf_k + rank as f64 + 1.0);
+        }
+        let mut out: Vec<(i64, f64)> = fused.into_iter().collect();
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0)));
+        out.truncate(top_n);
+        out
     }
 
     /// C1-③：PRF 式 alias 供给——第一遍窗口（scored 未排序）内取 top-K 正分文档，
@@ -1645,6 +1792,8 @@ pub(crate) struct HybridParams {
     pub w_vector: f64,
     pub w_bm25: f64,
     pub w_entity: f64,
+    /// Temporal-scoped hybrid recall lane RRF weight (0.0 disables the lane).
+    pub w_temporal: f64,
     /// entity 车道 top 实体数（kg_top_entities； 定 5）
     pub entity_top: usize,
     /// freshness 精排：fin = rrf × (fresh_base + fresh_span × fresh)（ 定 0.7/0.3）。
@@ -1805,7 +1954,7 @@ impl Default for HybridParams {
     fn default() -> Self {
         Self {
             mrl_default: 512, rrf_k: 60.0, lane_k: 20,
-            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, entity_top: 5,
+            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, w_temporal: 0.6, entity_top: 5,
             fresh_base: FRESH_BASE, fresh_span: FRESH_SPAN, fresh_halflife_days: 30.0,
             rerank_window_mult: 2,
             // 定版（冻结语料网格证据）：k1 1.5→1.2——150 训练区 105→106(+1)，
@@ -1878,7 +2027,7 @@ impl HybridParams {
     /// 手写而非 serde derive——kernel.rs 全文件惯例是 Value 手工解析，不为此新增 serde 依赖。
     pub(crate) fn from_json(v: &serde_json::Value) -> Result<HybridParams, String> {
         const KNOWN: &[&str] = &["mrl_default", "rrf_k", "lane_k", "w_vector", "w_bm25", "w_entity",
-            "entity_top", "fresh_base", "fresh_span", "fresh_halflife_days", "rerank_window_mult",
+            "w_temporal", "entity_top", "fresh_base", "fresh_span", "fresh_halflife_days", "rerank_window_mult",
             "bm25_k1", "bm25_b", "session_dump_penalty", "file_cap", "ticket_cap", "bm25_field_weight",
             "field_generic_penalty", "proof_alpha", "temporal_boost",
             "temporal_penalty_base", "temporal_penalty_grad", "temporal_penalty_span",
@@ -1930,6 +2079,7 @@ impl HybridParams {
         if let Some(x) = get_f("w_vector")? { p.w_vector = x; }
         if let Some(x) = get_f("w_bm25")? { p.w_bm25 = x; }
         if let Some(x) = get_f("w_entity")? { p.w_entity = x; }
+        if let Some(x) = get_f("w_temporal")? { p.w_temporal = x; }
         if let Some(x) = get_u("entity_top")? { p.entity_top = x; }
         if let Some(x) = get_f("fresh_base")? { p.fresh_base = x; }
         if let Some(x) = get_f("fresh_span")? { p.fresh_span = x; }
@@ -2251,7 +2401,7 @@ pub(crate) mod hybrid_params_tests {
     pub(crate) fn hybrid_params_default_matches_hardcoded() {
         assert_eq!(HybridParams::default(), HybridParams {
             mrl_default: 512, rrf_k: 60.0, lane_k: 20,
-            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, entity_top: 5,
+            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, w_temporal: 0.6, entity_top: 5,
             fresh_base: 0.7, fresh_span: 0.3, fresh_halflife_days: 30.0,
             rerank_window_mult: 2,
             // T3c 补锚：bm25 旧公式常量 k1=1.5 b=0.75；会话降权缺省中性 1.0
@@ -3313,11 +3463,19 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
     // 规则；H7a 第 3 元锚型决定窗外惩罚资格）。boost 与 penalty 全 0 时整段跳过
     // 解析=零开销（定版缺省 boost=0.1 非零，正常走解析）；解析失败 None=车道静默关闭。
     let h7_penalty_on = hp.temporal_penalty_base != 0.0 || hp.temporal_penalty_grad != 0.0;
-    let h7_win = if hp.temporal_boost != 0.0 || h7_penalty_on {
-        parse_chinese_time_window(query, chrono::Local::now().date_naive())
+    let h7_parsed = if hp.temporal_boost != 0.0 || h7_penalty_on {
+        parse_chinese_time_window_span(query, chrono::Local::now().date_naive())
     } else {
         None
     };
+    let (h7_win, bm25_q_owned) = match h7_parsed {
+        Some((ws, we, abs, stripped)) => {
+            let residual = if !bm25_query_tokens(&stripped).is_empty() { Some(stripped) } else { None };
+            (Some((ws, we, abs)), residual)
+        }
+        None => (None, None),
+    };
+    let bm25_query: &str = bm25_q_owned.as_deref().unwrap_or(query);
     let mode = mode.unwrap_or("hybrid");
     // ── bm25-trap 修复精排元数据装载前移 ──
     // freshness re-rank（仅 hybrid 默认模式——vector/bm25 是诊断单路，保持纯净）。
@@ -3381,7 +3539,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
             let q_owned = query.to_string();
             std::thread::spawn(move || { let _ = etx.send(embed_query_shared(&q_owned)); });
             let ts = std::time::Instant::now();
-            let lane = idx.text_scan(query, hp.lane_k, space);
+            let lane = idx.text_scan(bm25_query, hp.lane_k, space);
             alias_expanded = take_alias_expand();
             bm25_ms = RetrievalTiming::ms(ts);
             bm25_lane = Some(lane);
@@ -3422,7 +3580,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
     }
     if mode == "bm25" {
         let ts = std::time::Instant::now();
-        let mut lane = idx.text_scan(query, hp.lane_k, space);
+        let mut lane = idx.text_scan(bm25_query, hp.lane_k, space);
         alias_expanded = take_alias_expand();
         // bm25-trap 修复同簇取最新——text_scan 窗口内同 H8 簇只留有效时间最新一条
         //（版本孪生旧版靠 RRF 位差挤占 top-5 的根治；hybrid 车道不经过此段，零改动）
@@ -3505,6 +3663,26 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
             t.entity_scan_ms += entity_ms; // 0.6.87 W2a：entity 车道单独留痕
         }
     }
+    let temporal_on = h7_lane_active(hp.temporal_boost, h7_penalty_on, &h7_win, occurred.len());
+    if mode == "hybrid" && hp.w_temporal > 0.0 && temporal_on {
+        if let Some((ws, we, true)) = h7_win.as_ref() {
+            let ts = std::time::Instant::now();
+            let in_win_indices: Vec<usize> = rows.iter().enumerate()
+                .filter(|(_, r)| h7_window_overlap(occurred.get(&r.id), ws, we))
+                .map(|(i, _)| i)
+                .collect();
+            const TEMPORAL_WINDOW_MAX_ROWS: usize = 25_000;
+            if !in_win_indices.is_empty() && in_win_indices.len() <= TEMPORAL_WINDOW_MAX_ROWS {
+                let lane = idx.temporal_window_scan(
+                    bm25_query, qv_cache.as_deref(), mrl, &in_win_indices, hp.lane_k, &hp,
+                );
+                for (rank, (id, _)) in lane.iter().enumerate() {
+                    hit(*id, hp.w_temporal, rank, "temporal");
+                }
+            }
+            t.scan_ms += RetrievalTiming::ms(ts);
+        }
+    }
     let tf = std::time::Instant::now();
     let mut picks: Vec<(i64, f64, Vec<(&'static str, f64)>)> =
         fused.into_iter().map(|(id, (s, pts))| (id, s, pts)).collect();
@@ -3524,7 +3702,6 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
     // freshness 元数据装载已等价前移至模式分支前（bm25-trap 修复票共用，见函数头段）
     // /：时间窗车道开关——(boost≠0 或 penalty 非零) 且解析出窗口且 occurred 非空
     // （空映射=整段跳过）
-    let temporal_on = h7_lane_active(hp.temporal_boost, h7_penalty_on, &h7_win, occurred.len());
     if temporal_on {
         if let Some((ws, we, abs)) = h7_win.as_ref() {
             log_event("info", "search",
@@ -4724,5 +4901,73 @@ pub(crate) mod g_live_table_tests {
             "auto 弱命中须二跳拉回金标居首: {out:?}");
         assert_eq!(out[0]["two_hop"], serde_json::json!(true), "auto 亦留痕: {:?}", out[0]);
         drop(e);
+    }
+
+    #[test]
+    fn tokenize_zh_strips_punctuation_and_preserves_identifiers() {
+        let toks = tokenize_zh("12月9日关于「demo-project hotel_supply_rate_config ★·」---- 1001445？");
+        assert!(!toks.iter().any(|t| matches!(t.as_str(), "「" | "」" | "？" | "★" | "·" | "----")));
+        assert!(toks.contains(&"demo-project".to_string()));
+        assert!(toks.contains(&"hotel_supply_rate_config".to_string()));
+        assert!(toks.contains(&"1001445".to_string()));
+    }
+
+    #[test]
+    fn tokenize_field_bag_splits_hyphenated_filename_segments() {
+        let toks = tokenize_field_bag("2026-12-13-codereview-review-dev-abc123def4.md", "dev 分支代码评审");
+        for expected in ["2026-12-13", "codereview", "review", "abc123def4"] {
+            assert!(toks.contains(&expected.to_string()), "missing {expected} in {toks:?}");
+        }
+        let mut uniq = std::collections::HashSet::new();
+        for t in &toks {
+            assert!(uniq.insert(t.clone()), "duplicate token {t} in {toks:?}");
+        }
+    }
+
+    #[test]
+    fn bm25_query_tokens_filters_stopwords_with_fallback() {
+        let toks = bm25_query_tokens("关于「hotel_supply_rate_config」的review记录要点是什么？");
+        assert!(!toks.iter().any(|t| matches!(t.as_str(), "关于" | "的" | "是" | "什么")));
+        assert!(toks.contains(&"hotel_supply_rate_config".to_string()));
+        let only_stop = bm25_query_tokens("关于的是什么");
+        assert!(!only_stop.is_empty(), "stopword-only query should fall back to raw tokens");
+    }
+
+    #[test]
+    fn temporal_window_scan_rescues_in_window_chunk_buried_by_global_duplicates() {
+        let mut rows = Vec::new();
+        for i in 1..=25i64 {
+            rows.push(ChunkRow {
+                id: i,
+                file: format!("2026-12-06-codereview-review-dev-{i:04}.md"),
+                section: "review".into(),
+                ctype: "doc".into(),
+                date: "2026-12-06".into(),
+                text: "VendorAlpha 异步报价开关调整与超时排查".into(),
+                vector: vec![1.0, 0.0],
+                vector_i8: None,
+                alias: String::new(),
+            });
+        }
+        rows.push(ChunkRow {
+            id: 99,
+            file: "2026-12-05-codereview-review-dev-target.md".into(),
+            section: "review".into(),
+            ctype: "doc".into(),
+            date: "2026-12-05".into(),
+            text: "VendorAlpha 报价缓存回溯".into(),
+            vector: vec![1.0, 0.0],
+            vector_i8: None,
+            alias: String::new(),
+        });
+        let mut ix = FlatIndex::empty(Connection::open_in_memory().unwrap());
+        ix.rows = rows;
+        ix.build_tokens();
+        let hp = HybridParams::default();
+        let qv = [1.0f32, 0.0f32];
+        let in_win = vec![25usize];
+        let hits = ix.temporal_window_scan("VendorAlpha", Some(&qv), None, &in_win, 10, &hp);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 99, "in-window target chunk must be returned at rank #1");
     }
 }
