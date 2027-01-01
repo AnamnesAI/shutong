@@ -303,7 +303,7 @@ mod tests {
         use llama_cpp_2::context::params::LlamaContextParams;
         use llama_cpp_2::llama_backend::LlamaBackend;
         use llama_cpp_2::llama_batch::LlamaBatch;
-        use llama_cpp_2::model::{AddBos, LlamaModel, params::LlamaModelParams};
+        use llama_cpp_2::model::{LlamaModel, params::LlamaModelParams};
         let backend = LlamaBackend::init().expect("后端初始化");
         #[cfg(target_os = "macos")]
         let params = LlamaModelParams::default().with_n_gpu_layers(99);
@@ -315,8 +315,8 @@ mod tests {
         // 与 obs:Embedder:embed 同款：每条文本独立上下文，超长截断，按 512 一批解码
         let embed = |text: &str, n_tokens: &mut usize| {
             let tokens: Vec<_> = model
-                .str_to_token(text, AddBos::Always)
-                .expect("分词")
+                .vocab()
+                .tokenize(text.as_bytes(), true, true)
                 .into_iter()
                 .take(4096 - 8)
                 .collect();

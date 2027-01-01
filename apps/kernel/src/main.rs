@@ -32,7 +32,7 @@ fn search(query: String) {
     use llama_cpp_2::context::params::LlamaContextParams;
     use llama_cpp_2::llama_backend::LlamaBackend;
     use llama_cpp_2::llama_batch::LlamaBatch;
-    use llama_cpp_2::model::{AddBos, LlamaModel, params::LlamaModelParams};
+    use llama_cpp_2::model::{LlamaModel, params::LlamaModelParams};
 
     let gguf = resolved_paths()
         .models_dir
@@ -50,9 +50,7 @@ fn search(query: String) {
     println!("模型加载 {}ms（含 mmap）", t0.elapsed().as_millis());
 
     // 嵌入查询：分词 → batch → decode → embeddings_ith → L2 归一化
-    let tokens = model
-        .str_to_token(&query, AddBos::Always)
-        .expect("分词");
+    let tokens = model.vocab().tokenize(query.as_bytes(), true, true);
     let mut ctx = model
         .new_context(&backend, LlamaContextParams::default().with_embeddings(true))
         .expect("建上下文");
