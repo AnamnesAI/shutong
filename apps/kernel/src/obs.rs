@@ -138,7 +138,6 @@ impl Embedder {
         };
         use llama_cpp_2::context::params::LlamaContextParams;
         use llama_cpp_2::llama_batch::LlamaBatch;
-        use llama_cpp_2::model::AddBos;
         // n_ctx 上限 4096（超长截断用）；n_batch 显式钉 512，decode 分批按它切
         const EMBED_N_CTX: usize = 4096;
         const EMBED_N_BATCH: usize = 512;
@@ -152,10 +151,7 @@ impl Embedder {
             // 分词前置（模型级，无 context）再右置 n_ctx——原固定 4096
             // 的 KV 每次建 context 多余分配拖慢建拆；按 token 数取 256 倍数，钳
             // [256,4096]。n_ctx 只定 KV 容量，不影响输出向量（对拍口径不变）。
-            let mut tokens = self
-                .model
-                .str_to_token(text, AddBos::Always)
-                .expect("分词");
+            let mut tokens = self.model.vocab().tokenize(text.as_bytes(), true, true);
             // 超长文本截断（长会话全文嵌入会顶穿 KV），留 8 token 余量
             tokens.truncate(EMBED_N_CTX - 8);
             let total = tokens.len();
