@@ -248,6 +248,7 @@ pub(crate) const H7_FOLLOWER_WORDS: &[&str] = &[
     "任务", "需求", "文档", "测试", "验证", "回归", "修复", "优化", "调整", "计划",
     "安排", "进度", "沟通", "讨论", "记录", "数据", "版本", "迭代", "方案", "工作",
     "项目", "阅读", "组织", "跟进", "完成", "确认", "验收", "审批",
+    "关于", "有关", "针对",
 ];
 
 /// 后继白名单判定——句尾 true；后继首字 ∈ 单字表 或 后缀 ∈ 词表 → true
@@ -1050,6 +1051,25 @@ pub(crate) mod h7_temporal_tests {
         assert_eq!(win("13月的报告"), None);
         assert_eq!(win("二十月的报告"), None);
         assert_eq!(win("9月"), span("2026-09-01", "2026-09-30"));
+    }
+
+    #[test]
+    fn h7_query_preposition_followers() {
+        assert_eq!(
+            win("9月29日关于「mq-project review」的记录要点是什么？"),
+            span("2026-09-29", "2026-09-29"),
+            "关于 must be accepted as a valid H7 follower"
+        );
+        assert_eq!(
+            win("10月1日有关部署变更的说明"),
+            span("2026-10-01", "2026-10-01"),
+            "有关 must be accepted as a valid H7 follower"
+        );
+        assert_eq!(
+            win("9月30日针对超时问题的复盘"),
+            span("2026-09-30", "2026-09-30"),
+            "针对 must be accepted as a valid H7 follower"
+        );
     }
 }
 
