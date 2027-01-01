@@ -369,7 +369,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "importance", "input", "interval", "json", "keep", "key", "kind", "labels", "limit", "llm", "local",
     "lock-model", "max-age-days", "max-tokens", "merge", "mode", "mrl", "n", "no-ghosts", "no-noise", "no-retitle", "note", "on-dup",
     "once", "out", "output", "params", "profile", "quiet", "rating", "rebuild", "recent", "redact",
-    "register-expected", "reject", "repin", "resolve", "rerank", "restore", "run", "scope", "server", "set",
+    "register-expected", "reject", "repin", "resolve", "rerank", "restore", "run", "scope", "search-kind", "server", "set",
     "since", "sort", "source-ref", "space", "spaces", "text", "timing", "title", "token", "tool", "top-n",
     "trap-lenient", "trend", "trim", "type", "verbose", "viewer", "wiki", "yes", "zip",
 ];
@@ -561,7 +561,7 @@ const COMMANDS: &[CmdDoc] = &[
         example: "st-cli ingest --dir ./corpus/inbox" },
     CmdDoc { name: "eval", group: "接入与运维",
         brief: "评测集跑分（longmemeval 别名）",
-        detail: "【用途】对冻结评测题集跑检索回归（eval 引擎）。\n【参数】--set 50 使用内嵌题集（默认），--set 150 使用 ST_EVAL_FILE 指定的 JSONL 或通用示例。--file 用于 --trend 的趋势文件。\n【语义定义】本地评测执行器，产趋势 jsonl；检索执行直打 /api/search（评测引擎不走 MCP 通道），远程薄客户端形态预检拦截（退出码 2）；别名 longmemeval 等价。\n【注意】开发回归用，接入方日常用不到。",
+        detail: "【用途】对冻结评测题集跑检索回归（eval 引擎）。\n【参数】--set 50 使用内嵌题集（默认），--set 150 使用 ST_EVAL_FILE 指定的 JSONL 或通用示例；--search-kind <chunk|memory|all> 覆盖检索车道（也可在题集 JSONL 每行写 search_kind）。--file 用于 --trend 的趋势文件。\n【语义定义】本地评测执行器，产趋势 jsonl；检索执行直打 /api/search（评测引擎不走 MCP 通道），远程薄客户端形态预检拦截（退出码 2）；别名 longmemeval 等价。\n【注意】开发回归用，接入方日常用不到。",
         example: "ST_EVAL_FILE=$HOME/evalset.jsonl st-cli eval --set 150" },
     CmdDoc { name: "entities", group: "接入与运维", brief: "实体详情/合并/删除（预演-执行两段式）",
         detail: "【用途】知识图谱实体的详情查看与治理（合并/删除）。\n【参数】<name>（位置 0，必填）；--merge T（合并到目标实体，预演）；--merge T --execute（执行合并）；--delete（删除预览牵连）；--delete --apply（真删）。\n【语义定义】无旗标 GET /api/entity_detail（名称/关联数/关联 top 20）；--merge 预演走 /api/entity_merge_preview、--execute 走 /api/entity_merge_apply；--delete 走 /api/v2/entities/delete（apply 缺省 false 只预览）；预演后输出确认执行命令。无对应 MCP 工具面（entity_search/related_entities 是别的端点），远程薄客户端形态预检拦截（退出码 2），请在本机内核形态使用。\n【注意】合并/删除都是先预演后执行，防误操作。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",

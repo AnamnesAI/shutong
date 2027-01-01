@@ -559,7 +559,7 @@ st-cli ingest --dir ./corpus/inbox
 ### eval —— 评测集跑分（longmemeval 别名）
 
 【用途】对冻结评测题集跑检索回归（eval 引擎）。
-【参数】--set 50 使用内嵌题集（默认），--set 150 使用 ST_EVAL_FILE 指定的 JSONL 或通用示例。--file 用于 --trend 的趋势文件。
+【参数】`--set 50` 使用内嵌题集（默认），`--set 150` 使用 `ST_EVAL_FILE` 指定的 JSONL 或通用示例；`--search-kind <chunk|memory|all>` 覆盖检索车道（也可在题集 JSONL 每行写 `search_kind`）。`--file` 用于 `--trend` 的趋势文件。
 【语义定义】本地评测执行器，产趋势 jsonl；别名 longmemeval 等价。
 【注意】开发回归用，接入方日常用不到。
 
