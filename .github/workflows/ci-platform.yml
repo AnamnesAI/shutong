@@ -41,7 +41,7 @@ jobs:
     steps:
       - name: Checkout
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -92,7 +92,7 @@ jobs:
       TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run freeze watchdog selftest
         run: bash scripts/freeze_watchdog.sh --selftest
@@ -127,7 +127,7 @@ jobs:
       TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

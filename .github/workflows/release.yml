@@ -38,7 +38,7 @@ jobs:
       mode: ${{ steps.meta.outputs.mode }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'dry-run' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
@@ -122,12 +122,12 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: desktop/ui/package-lock.json
 
@@ -239,7 +239,7 @@ jobs:
           ls -lh release-assets/
 
       - name: Upload macOS release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: assets-macos-arm64
           path: release-assets/*
@@ -252,7 +252,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.gate.outputs.mode == 'linux-only-draft' && format('refs/tags/{0}', needs.gate.outputs.tag) || github.ref }}
 
@@ -262,9 +262,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake g++ clang libclang-dev pkg-config
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: desktop/ui/package-lock.json
 
@@ -336,7 +336,7 @@ jobs:
           ls -lh release-assets/
 
       - name: Upload Linux release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: assets-linux-x64
           path: release-assets/*
@@ -350,10 +350,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist-assets
           merge-multiple: true
@@ -419,12 +419,12 @@ jobs:
       contents: write
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.gate.outputs.tag }}
 
       - name: Download Linux release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: assets-linux-x64
           path: dist-assets
@@ -467,7 +467,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.gate.outputs.tag }}
 
