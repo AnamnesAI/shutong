@@ -85,6 +85,7 @@ pub(crate) struct EvalQ {
     pub(crate) space: String,
     pub(crate) decoy: Vec<String>,
     pub(crate) kind: String,
+    pub(crate) search_kind: String,
     pub(crate) decoy_present: bool,
     pub(crate) decoy_invalid: bool,
 }
@@ -97,6 +98,7 @@ pub(crate) fn eval_q_50() -> Vec<EvalQ> {
         space: String::new(),
         decoy: vec![],
         kind: "anchor".into(),
+        search_kind: String::new(),
         decoy_present: false,
         decoy_invalid: false,
     }).collect();
@@ -107,6 +109,7 @@ pub(crate) fn eval_q_50() -> Vec<EvalQ> {
         space: String::new(),
         decoy: ds.iter().map(|s| s.to_string()).collect(),
         kind: "temporal".into(),
+        search_kind: String::new(),
         decoy_present: true,
         decoy_invalid: false,
     }));
@@ -143,6 +146,7 @@ pub(crate) fn parse_eval_questions(src: &str) -> Vec<EvalQ> {
             space: v["space"].as_str().unwrap_or_default().to_string(),
             decoy,
             kind: v["type"].as_str().unwrap_or("unknown").to_string(),
+            search_kind: v["search_kind"].as_str().unwrap_or_default().trim().to_string(),
             decoy_present: present,
             decoy_invalid: invalid,
         }

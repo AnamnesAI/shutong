@@ -156,9 +156,20 @@ fn eval_trend(a: &Args) {
     println!("区间 {lo:.3} – {hi:.3}；最新 {:.3}（{}）", rows.last().unwrap().1, rows.last().unwrap().0);
 }
 
-/// 检索结果匹配面：file+title+text 拼接（与既有 gold 判定同口径）
+/// 检索结果匹配面：file+title+text 拼接（chunk 车道）；memory 车道无 file 时回落 id+title+text。
 fn blob_of(r: &Value) -> String {
-    format!("{}{}{}", r["file"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))
+    let file = r["file"].as_str().unwrap_or("");
+    let head = if file.is_empty() { r["id"].as_str().unwrap_or("") } else { file };
+    format!("{head}{}{}", r["title"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))
+}
+
+fn valid_search_kind(s: &str) -> bool {
+    matches!(s, "" | "chunk" | "memory" | "all")
+}
+
+fn resolve_search_kind<'a>(cli_opt: Option<&'a str>, q_kind: &'a str) -> Option<&'a str> {
+    let chosen = cli_opt.unwrap_or(q_kind).trim();
+    if chosen.is_empty() { None } else { Some(chosen) }
 }
 
 /// gold 锚词首个命中排名（1 起；None=窗口内未命中）
@@ -497,6 +508,9 @@ fn lint_set(name: &str, qs: &[EvalQ]) -> (Vec<String>, Vec<String>) {
         }
         for k in &dup_kw { hard.push(format!("[{name}] {}：同题重复 gold 锚词「{k}」", q.id)); }
         if q.decoy_invalid { hard.push(format!("[{name}] {}：decoy 类型非法（应为字符串或字符串数组）", q.id)); }
+        if !valid_search_kind(q.search_kind.as_str()) {
+            hard.push(format!("[{name}] {}: invalid search_kind '{}' (expected chunk|memory|all)", q.id, q.search_kind));
+        }
         if q.decoy_present && q.decoy.is_empty() { hard.push(format!("[{name}] {}：decoy 为空（非空字符串/数组，或不写字段）", q.id)); }
         const MIN_DECOY_ANCHOR_CHARS: usize = 3;
         for d in &q.decoy {
@@ -940,6 +954,15 @@ pub(crate) fn eval_cmd(a: &Args) {
     // deep 与 --kind temporal 组合矛盾——deep 的口径假设「前 10 题全为锚区」，
     // temporal 过滤后抽到的全是时间锚题，headline 分桶与 deep 假设冲突，直接拒绝
     let deep_mode = a.flag("deep");
+    let search_kind_opt = a.opt("search-kind").map(str::trim);
+    if let Some(sk) = search_kind_opt {
+        if sk.is_empty() || !valid_search_kind(sk) {
+            die("--search-kind must be one of: chunk|memory|all");
+        }
+        if deep_mode {
+            die("--search-kind cannot be combined with --deep (deep always uses kind=memory)");
+        }
+    }
     if deep_mode && kind_filter == Some("temporal") {
         die("--deep 与 --kind temporal 矛盾：deep 抽样口径假设前 10 题为锚区（headline 只计 anchor 桶），temporal 过滤后该假设不成立");
     }
@@ -990,6 +1013,11 @@ pub(crate) fn eval_cmd(a: &Args) {
                 json!({"query": q.question, "top_n": top_n, "mode": m, "log": false, "fresh": false})
             };
             if !q.space.is_empty() { body["space"] = json!(q.space); }
+            if !deep_mode {
+                if let Some(sk) = resolve_search_kind(search_kind_opt, &q.search_kind) {
+                    body["kind"] = json!(sk);
+                }
+            }
             if let Some(p) = &params { body["params"] = p.clone(); } // 0.6.84 A2：调参透传（A4 请求级通道）
             let t0 = std::time::Instant::now();
             let rs = post("/api/search", body);
@@ -1612,7 +1640,7 @@ mod eval_eng_tests {
                 id: id.into(), question: q.into(),
                 keywords: kws.into_iter().map(String::from).collect(),
                 space: String::new(), decoy: decoy.into_iter().map(String::from).collect(),
-                kind: "note".into(), decoy_present: present, decoy_invalid: false,
+                kind: "note".into(), search_kind: String::new(), decoy_present: present, decoy_invalid: false,
             }
         };
         // id 重复 + 题面重复
@@ -1641,7 +1669,7 @@ mod eval_eng_tests {
                 id: id.into(), question: q.into(),
                 keywords: kws.into_iter().map(String::from).collect(),
                 space: String::new(), decoy: decoy.into_iter().map(String::from).collect(),
-                kind: "note".into(), decoy_present: present, decoy_invalid: false,
+                kind: "note".into(), search_kind: String::new(), decoy_present: present, decoy_invalid: false,
             }
         };
         // 跨题共享锚词 → 警告；decoy 与他题 gold 子串相交 → 警告；decoy 入题面 → 警告
@@ -1666,6 +1694,7 @@ mod eval_eng_tests {
             space: String::new(),
             decoy: vec!["7".into(), "ab".into(), " 9 ".into(), "测试".into(), "abc".into()],
             kind: "note".into(),
+            search_kind: String::new(),
             decoy_present: true,
             decoy_invalid: false,
         }];
@@ -1681,6 +1710,28 @@ mod eval_eng_tests {
             !warn.iter().any(|w| w.contains("decoy 'abc'")),
             "3-char decoy must not warn: {warn:?}"
         );
+    }
+
+    #[test]
+    fn search_kind_parsing_lint_resolution_and_blob_of() {
+        let src = r#"{"id":"Q1","question":"q1","keywords":["mem_abc123"],"type":"preference","search_kind":"memory"}
+{"id":"Q2","question":"q2","keywords":["k2"],"type":"fact","search_kind":"bogus"}"#;
+        let qs = crate::questions::parse_eval_questions(src);
+        assert_eq!(qs[0].search_kind, "memory");
+        assert_eq!(qs[1].search_kind, "bogus");
+
+        let (hard, _) = lint_set("sk", &qs);
+        assert!(!hard.iter().any(|h| h.contains("Q1:")), "valid search_kind must pass: {hard:?}");
+        assert!(hard.iter().any(|h| h.contains("Q2:") && h.contains("invalid search_kind 'bogus'")), "{hard:?}");
+
+        assert_eq!(resolve_search_kind(None, ""), None);
+        assert_eq!(resolve_search_kind(None, "memory"), Some("memory"));
+        assert_eq!(resolve_search_kind(Some("all"), "memory"), Some("all"));
+
+        let mem_hit = json!({"id": "mem_abc123", "title": "Pref", "text": "body"});
+        assert!(blob_of(&mem_hit).contains("mem_abc123"));
+        let chunk_hit = json!({"file": "notes.md", "id": 42, "title": "Sec", "text": "body"});
+        assert_eq!(blob_of(&chunk_hit), "notes.mdSecbody");
     }
 
     #[test]
