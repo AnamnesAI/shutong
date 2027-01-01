@@ -183,7 +183,18 @@ pub(crate) async fn context_pack_api(headers: axum::http::HeaderMap, uri: axum::
         // M2项4：双形态解析收口 scope_spaces_from_value（通配归一 None）
         None => scope_spaces_from_value(&p["scope_spaces"]),
     };
-    Json(context_pack_core(&space, &query, &diff_text, &ticket, depth, scope.as_deref()))
+    let do_log = p["log"].as_bool().unwrap_or(true);
+    let caller = crate::api_native::search_caller_of(
+        principal.as_ref().map(|pr| pr.user.as_str()),
+        &p,
+        headers.get("x-st-caller").and_then(|v| v.to_str().ok()),
+    );
+    let out = context_pack_core(&space, &query, &diff_text, &ticket, depth, scope.as_deref());
+    // SECURITY: only log `query` (never `diff_text` or `ticket`).
+    if do_log {
+        crate::related::log_search_hits("context_pack", &query, &[], &[], &caller);
+    }
+    Json(out)
 }
 
 // ═══ 规则 outcome 回填（有效/带偏差/失效/放弃 + 证据 URI；失效≥2 自动出 flag）═══

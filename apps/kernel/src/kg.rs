@@ -1082,12 +1082,13 @@ fn slim_norm_key(name: &str) -> String {
         .collect()
 }
 
-/// Build a bounded, strictly same-space batch entity slimming plan (`from -> to`).
-pub(crate) fn kg_entity_slim_plan(
+/// Build a bounded, strictly same-space batch entity slimming plan (`from -> to`),
+/// returning `(truncated_plan, total_candidate_pairs)`.
+pub(crate) fn kg_entity_slim_plan_counted(
     kconn: &Connection,
     space: Option<&str>,
     limit: usize,
-) -> Vec<serde_json::Value> {
+) -> (Vec<serde_json::Value>, usize) {
     let cap = limit.clamp(1, 200);
     let cols: std::collections::HashSet<String> = kconn
         .prepare("PRAGMA table_info(kg_entities)")
@@ -1097,7 +1098,7 @@ pub(crate) fn kg_entity_slim_plan(
         })
         .unwrap_or_default();
     if !cols.contains("name") || !cols.contains("space_id") {
-        return vec![];
+        return (vec![], 0);
     }
     let pr_expr = if cols.contains("pagerank") { "COALESCE(pagerank,0.0)" } else { "0.0" };
     let fs_expr = if cols.contains("first_seen") { "COALESCE(first_seen,'')" } else { "''" };
@@ -1138,6 +1139,7 @@ pub(crate) fn kg_entity_slim_plan(
     }
 
     let mut out = Vec::new();
+    let mut total_candidates = 0usize;
     for ((sp, _), mut items) in groups {
         if items.len() < 2 {
             continue;
@@ -1150,18 +1152,28 @@ pub(crate) fn kg_entity_slim_plan(
         });
         let target = items[0].0.clone();
         for (from, _, _) in items.into_iter().skip(1) {
-            out.push(serde_json::json!({
-                "from": from,
-                "to": target,
-                "space_id": sp,
-                "reason": "casefold_sep_dup",
-            }));
-            if out.len() >= cap {
-                return out;
+            total_candidates += 1;
+            if out.len() < cap {
+                out.push(serde_json::json!({
+                    "from": from,
+                    "to": target,
+                    "space_id": sp,
+                    "reason": "casefold_sep_dup",
+                }));
             }
         }
     }
-    out
+    (out, total_candidates)
+}
+
+/// Build a bounded, strictly same-space batch entity slimming plan (`from -> to`).
+#[cfg(test)]
+pub(crate) fn kg_entity_slim_plan(
+    kconn: &Connection,
+    space: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    kg_entity_slim_plan_counted(kconn, space, limit).0
 }
 
 /// Apply same-space entity merges transactionally, preserving history edges without physical deletes.
@@ -1298,7 +1310,7 @@ pub(crate) async fn kg_entity_slim_api(
             }
         };
         let _ = kconn.busy_timeout(std::time::Duration::from_millis(5000));
-        let plan = kg_entity_slim_plan(&kconn, space.as_deref(), limit);
+        let (plan, total_candidates) = kg_entity_slim_plan_counted(&kconn, space.as_deref(), limit);
         if dry_run || !confirm {
             return (
                 axum::http::StatusCode::OK,
@@ -1307,6 +1319,7 @@ pub(crate) async fn kg_entity_slim_api(
                     "dry_run": true,
                     "requires_confirm": !dry_run && !confirm,
                     "count": plan.len(),
+                    "total_candidates": total_candidates,
                     "candidates": plan,
                 }),
             );
@@ -1331,7 +1344,12 @@ pub(crate) async fn kg_entity_slim_api(
             }
         };
         match kg_entity_slim_apply(&mut kconn, &mconn, &pairs, "owner") {
-            Ok(v) => (axum::http::StatusCode::OK, v),
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("total_candidates".to_string(), serde_json::json!(total_candidates));
+                }
+                (axum::http::StatusCode::OK, v)
+            }
             Err(e) => (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({"ok": false, "error": e}),
@@ -2646,5 +2664,23 @@ mod community_machine_exclusion_tests {
         assert_eq!(rel_a, "AuthService");
         let arch: i64 = k.query_row("SELECT archived FROM kg_entities WHERE name='auth_service'", [], |r| r.get(0)).unwrap();
         assert_eq!(arch, 1);
+    }
+
+    #[test]
+    fn kg_entity_slim_plan_counted_reports_full_total_when_truncated() {
+        let k = Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE kg_entities(name TEXT PRIMARY KEY, space_id TEXT, pagerank REAL DEFAULT 0, first_seen TEXT DEFAULT '', archived INTEGER DEFAULT 0, merged_into TEXT DEFAULT '');
+             INSERT INTO kg_entities VALUES ('AuthService', 'work', 0.9, '2026-01-01', 0, '');
+             INSERT INTO kg_entities VALUES ('auth_service', 'work', 0.2, '2026-01-02', 0, '');
+             INSERT INTO kg_entities VALUES ('OrderApi', 'work', 0.9, '2026-01-01', 0, '');
+             INSERT INTO kg_entities VALUES ('order-api', 'work', 0.2, '2026-01-02', 0, '');
+             INSERT INTO kg_entities VALUES ('UserStore', 'work', 0.9, '2026-01-01', 0, '');
+             INSERT INTO kg_entities VALUES ('user_store', 'work', 0.2, '2026-01-02', 0, '');"
+        ).unwrap();
+        let (plan, total_candidates) = kg_entity_slim_plan_counted(&k, Some("work"), 1);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(total_candidates, 3);
+        assert!(total_candidates > plan.len());
     }
 }

@@ -1022,7 +1022,7 @@ pub(crate) fn compute_task_metrics(kconn: &Connection) -> serde_json::Value {
     let drilldown_queries: i64 = if has_col("kind") {
         kconn
             .query_row(
-                "SELECT COUNT(*) FROM query_log WHERE LOWER(COALESCE(kind,'')) IN ('recall_evidence','graph','deep','evidence','detail')",
+                "SELECT COUNT(*) FROM query_log WHERE LOWER(COALESCE(kind,'')) IN ('recall_evidence','context_pack','wiki_read','graph','deep','evidence','detail')",
                 [],
                 |r| r.get(0),
             )
@@ -6991,6 +6991,19 @@ mod exp_t8_crystal_bucket_tests {
         assert_eq!(m["total_queries"], 4);
         assert_eq!(m["repeated_query_clusters"], 1);
         assert_eq!(m["drilldown_ratio"], 0.5);
+
+        k.execute_batch(
+            "INSERT INTO query_log VALUES
+               (5, '2026-12-28T00:04:00Z', 'owner', 'auth flow', 'context_pack'),
+               (6, '2026-12-28T00:05:00Z', 'owner', 'auth-wiki', 'wiki_read'),
+               (7, '2026-12-28T00:06:00Z', 'owner', 'mem_123', 'detail'),
+               (8, '2026-12-28T00:07:00Z', 'owner', 'other', 'memory');",
+        ).unwrap();
+        let m2 = compute_task_metrics(&k);
+        assert_eq!(m2["total_queries"], 8);
+        assert_eq!(m2["repeated_query_clusters"], 1);
+        // 5 drilldowns out of 8: recall_evidence, graph, context_pack, wiki_read, detail
+        assert_eq!(m2["drilldown_ratio"], 0.625);
     }
 
     #[test]

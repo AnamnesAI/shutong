@@ -1728,13 +1728,94 @@ pub(crate) mod related_tests {
         }
         let hits = do_memory_hybrid_hits(&k, &m, "信任排序q", 3, None, false, false, false, false, None);
         let ids: Vec<&str> = hits.iter().map(|h| h["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["m_top", "m_mid", "m_low"], "trust rank should order equal candidates: {hits:?}");
-        assert_eq!(hits[0]["source_kind"], "human_explicit");
-        assert_eq!(hits[0]["source_trust_rank"], 3);
-        assert_eq!(hits[1]["source_kind"], "agent_experience");
-        assert_eq!(hits[1]["source_trust_rank"], 2);
-        assert_eq!(hits[2]["source_kind"], "llm_inferred");
-        assert_eq!(hits[2]["source_trust_rank"], 1);
+        // With calibrated RRF k=60 multipliers (1.012 / 1.000 / 0.985), insertion-order
+        // rank differences (1/61 vs 1/62 vs 1/63) are preserved instead of overridden.
+        assert_eq!(ids, ["m_low", "m_mid", "m_top"], "calibrated trust multipliers must not override rank steps: {hits:?}");
+        for h in &hits {
+            let id = h["id"].as_str().unwrap();
+            let rrf = h["rrf"].as_f64().unwrap();
+            let score = h["score"].as_f64().unwrap();
+            let ratio = score / rrf;
+            match id {
+                "m_top" => {
+                    assert_eq!(h["source_kind"], "human_explicit");
+                    assert_eq!(h["source_trust_rank"], 3);
+                    assert!((ratio - 1.012).abs() < 1e-6, "m_top multiplier mismatch: {ratio}");
+                }
+                "m_mid" => {
+                    assert_eq!(h["source_kind"], "agent_experience");
+                    assert_eq!(h["source_trust_rank"], 2);
+                    assert!((ratio - 1.000).abs() < 1e-6, "m_mid multiplier mismatch: {ratio}");
+                }
+                "m_low" => {
+                    assert_eq!(h["source_kind"], "llm_inferred");
+                    assert_eq!(h["source_trust_rank"], 1);
+                    assert!((ratio - 0.985).abs() < 1e-6, "m_low multiplier mismatch: {ratio}");
+                }
+                other => panic!("unexpected id: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn e4_ci_rrf_k60_trust_multiplier() {
+        use crate::memory::write::source_kind_trust_multiplier;
+        let k_rrf = 60.0_f64;
+        // (a) Rank-0 agent_experience must beat Rank-1 human_explicit under RRF k=60
+        let rank0_agent = (1.0 / (k_rrf + 1.0)) * source_kind_trust_multiplier("agent_experience");
+        let rank1_human = (1.0 / (k_rrf + 2.0)) * source_kind_trust_multiplier("human_explicit");
+        assert!(
+            rank0_agent > rank1_human,
+            "rank-0 agent_experience ({rank0_agent}) must beat rank-1 human_explicit ({rank1_human})"
+        );
+        // (b) Tie/near-tie: human_explicit beats llm_inferred
+        assert!(
+            source_kind_trust_multiplier("human_explicit")
+                > source_kind_trust_multiplier("llm_inferred")
+        );
+        // (c) Legacy empty source_kind stays neutral (1.000)
+        assert!((source_kind_trust_multiplier("") - 1.000).abs() < 1e-12);
+    }
+
+    #[test]
+    fn e4_ci_canonical_supersedes_excludes_old() {
+        // Canonical supersedes (old.status='superseded', old.supersedes=new.id)
+        // excludes old and surfaces new in hybrid retrieval.
+        let _g6_home = crate::conn::g6_pin_home("e4_ci_supersedes");
+        let (m, k) = mini();
+        let vec = vec_to_blob(&[1.0f32, 0.0, 0.0]);
+        k.execute(
+            "INSERT INTO memories(id,title,content,type,importance,status,vector,origin,space_id,rev) \
+             VALUES('m_old','Rate limit','old value','fact',0.9,'superseded',?1,'rust','default',0)",
+            [&vec],
+        )
+        .unwrap();
+        k.execute(
+            "INSERT INTO memories(id,title,content,type,importance,status,vector,origin,space_id,rev) \
+             VALUES('m_new','Rate limit','new value','fact',0.7,'active',?1,'rust','default',0)",
+            [&vec],
+        )
+        .unwrap();
+        m.execute(
+            "INSERT INTO memories(id,title,content,type,status,supersedes) \
+             VALUES('m_old','Rate limit','old value','fact','superseded','m_new')",
+            [],
+        )
+        .unwrap();
+        m.execute(
+            "INSERT INTO memories(id,title,content,type,status,supersedes) \
+             VALUES('m_new','Rate limit','new value','fact','active','')",
+            [],
+        )
+        .unwrap();
+        crate::obs::query_vec_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put("Rate limit query".to_string(), vec![1.0f32, 0.0, 0.0]);
+        let hits = do_memory_hybrid_hits(&k, &m, "Rate limit query", 5, None, false, false, false, false, None);
+        let ids: Vec<&str> = hits.iter().filter_map(|h| h["id"].as_str()).collect();
+        assert!(ids.contains(&"m_new"), "active successor must surface: {ids:?}");
+        assert!(!ids.contains(&"m_old"), "superseded memory must be excluded: {ids:?}");
     }
 
 

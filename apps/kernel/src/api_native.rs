@@ -4347,6 +4347,13 @@ pub(crate) async fn wiki_read_api(headers: axum::http::HeaderMap, uri: axum::htt
     if entity.contains("..") || entity.contains('/') {
         return Json(miss()).into_response();
     }
+    let do_log = body["log"].as_bool().unwrap_or(true);
+    let caller = search_caller_of(
+        None,
+        &body,
+        headers.get("x-st-caller").and_then(|v| v.to_str().ok()),
+    );
+    let entity_for_log = entity.clone();
     // wiki 页文件读+topics 目录扫描入 spawn_blocking（
     // 模式）——路径穿越守卫留闭包外（纯 CPU 判定），文件 IO 段进 blocking 线程。
     let v = tokio::task::spawn_blocking(move || -> serde_json::Value {
@@ -4374,6 +4381,9 @@ pub(crate) async fn wiki_read_api(headers: axum::http::HeaderMap, uri: axum::htt
         miss()
     }).await
     .unwrap_or_else(|e| serde_json::json!({"error": format!("wiki 读取工作线程异常: {e}")}));
+    if do_log && v["found"].as_bool() == Some(true) {
+        log_search_hits("wiki_read", &entity_for_log, &[], &[], &caller);
+    }
     Json(v).into_response()
 }
 // ── E1a迁出（保持原有行为）──
