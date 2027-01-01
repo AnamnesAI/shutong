@@ -630,6 +630,15 @@ pub(crate) fn h7_rule_relative(norm: &str, today: chrono::NaiveDate) -> Vec<H7Ca
 /// 第 3 元为 锚型（绝对日期锚 true——仅它可触发窗外惩罚；since 族后缀只改窗终
 /// 不改锚型，跟随起点）。
 pub(crate) fn parse_chinese_time_window(query: &str, today: chrono::NaiveDate) -> Option<(String, String, bool)> {
+    parse_chinese_time_window_span(query, today).map(|(ws, we, abs, _)| (ws, we, abs))
+}
+
+/// Parse the leftmost valid Chinese time window and also return the query with the matched
+/// time-window span stripped so BM25 does not over-weight date boilerplate tokens.
+pub(crate) fn parse_chinese_time_window_span(
+    query: &str,
+    today: chrono::NaiveDate,
+) -> Option<(String, String, bool, String)> {
     let norm = h7_normalize(query);
     let mut cands: Vec<H7Cand> = vec![];
     for rule in [h7_rule_rolling as fn(&str, chrono::NaiveDate) -> Vec<H7Cand>,
@@ -654,7 +663,8 @@ pub(crate) fn parse_chinese_time_window(query: &str, today: chrono::NaiveDate) -
         }
         // 后继白名单：句尾直接接受；否则后继字符/词须 ∈ 白名单（防词内误切）
         if !h7_follower_ok(&norm, end) { continue; }
-        return Some((fmt_date(ws), fmt_date(we), absolute));
+        let residual = format!("{} {}", &norm[..start], &norm[end..]);
+        return Some((fmt_date(ws), fmt_date(we), absolute, residual));
     }
     None
 }
@@ -1070,6 +1080,21 @@ pub(crate) mod h7_temporal_tests {
             span("2026-09-30", "2026-09-30"),
             "针对 must be accepted as a valid H7 follower"
         );
+    }
+
+    #[test]
+    fn parse_chinese_time_window_span_returns_residual_query() {
+        let today = chrono::NaiveDate::parse_from_str(T0, "%Y-%m-%d").unwrap();
+        let got = parse_chinese_time_window_span(
+            "9月9日关于「demo-project hotel_supply_rate_config」的review记录要点是什么？",
+            today,
+        )
+        .expect("should parse 9月9日");
+        assert_eq!(got.0, "2026-09-09");
+        assert_eq!(got.1, "2026-09-09");
+        assert!(got.2, "裸月日 should be absolute anchor");
+        assert!(!got.3.contains("9月9日"), "residual query should strip matched span: {}", got.3);
+        assert!(got.3.contains("hotel_supply_rate_config"));
     }
 }
 
