@@ -33,7 +33,58 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_windows: ${{ steps.filter.outputs.run_windows }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect affected platform checks
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run_macos=true" >> "$GITHUB_OUTPUT"
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event ($EVENT_NAME): running both macOS and Windows checks."
+            exit 0
+          fi
+
+          if ! CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD")"; then
+            echo "Diff failed; failing safe by running both platform checks."
+            echo "run_macos=true" >> "$GITHUB_OUTPUT"
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          RUN_MACOS=false
+          RUN_WINDOWS=false
+          if echo "$CHANGED" | grep -qE '^(desktop/src-tauri/|crates/shutong-upgrade/|crates/shutong-home/|scripts/deploy_kernel|scripts/freeze_watchdog|\.github/workflows/ci-platform\.yml)'; then
+            RUN_MACOS=true
+          fi
+          if echo "$CHANGED" | grep -qE '^(Cargo\.toml|Cargo\.lock|apps/cli/|apps/mcp/|crates/|desktop/src-tauri/|\.github/workflows/ci-platform\.yml)'; then
+            RUN_WINDOWS=true
+          fi
+
+          echo "run_macos=$RUN_MACOS" >> "$GITHUB_OUTPUT"
+          echo "run_windows=$RUN_WINDOWS" >> "$GITHUB_OUTPUT"
+          echo "Selected: run_macos=$RUN_MACOS run_windows=$RUN_WINDOWS"
+
   macos-checks:
+    needs: changes
+    if: needs.changes.outputs.run_macos == 'true'
+    timeout-minutes: 20
     runs-on: macos-15
     env:
       ST_VAULT: "0"
@@ -66,6 +117,9 @@ jobs:
         run: cargo test --locked --lib
 
   windows-checks:
+    needs: changes
+    if: needs.changes.outputs.run_windows == 'true'
+    timeout-minutes: 20
     runs-on: windows-latest
     env:
       ST_VAULT: "0"
