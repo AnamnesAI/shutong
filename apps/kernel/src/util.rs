@@ -22,6 +22,15 @@ pub(crate) fn mem_db_raw() -> rusqlite::Result<Connection> {
     c.execute_batch("PRAGMA busy_timeout=5000;")?;
     Ok(c)
 }
+/// Open `memory.db` strictly read-only without creating a missing database file.
+pub(crate) fn mem_db_ro() -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(
+        data_file("memory.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.execute_batch("PRAGMA busy_timeout=5000;")?;
+    Ok(c)
+}
 pub(crate) fn mem_db() -> Connection {
     mem_db_raw().expect("memory.db")
 }

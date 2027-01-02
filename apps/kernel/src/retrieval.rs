@@ -1175,17 +1175,18 @@ impl FlatIndex {
         (0..len).map(|i| (i, self.bm25_score_row(i, q, hp))).collect()
     }
 
-    /// Temporal-scoped hybrid recall over chunks whose occurred range overlaps the query window.
-    pub(crate) fn temporal_window_scan(
+    /// Subset-scoped hybrid (BM25 + vector RRF) recall over a restricted set of row indices
+    /// (shared by the H7 temporal window lane and the L1-to-L0 provenance file lane).
+    pub(crate) fn hybrid_subset_scan(
         &self,
         bm25_query: &str,
         qv: Option<&[f32]>,
         mrl_dims: Option<usize>,
-        in_win_indices: &[usize],
+        subset_indices: &[usize],
         top_n: usize,
         hp: &HybridParams,
     ) -> Vec<(i64, f64)> {
-        if in_win_indices.is_empty() || top_n == 0 {
+        if subset_indices.is_empty() || top_n == 0 {
             return vec![];
         }
         let q: Vec<u32> = bm25_query_tokens(bm25_query)
@@ -1195,7 +1196,7 @@ impl FlatIndex {
         let mut bm25_hits: Vec<(i64, f64)> = if q.is_empty() {
             vec![]
         } else {
-            let mut v: Vec<(i64, f64)> = in_win_indices
+            let mut v: Vec<(i64, f64)> = subset_indices
                 .iter()
                 .filter(|&&i| i < self.docs_tok.len() && i < self.rows.len())
                 .filter_map(|&i| {
@@ -1211,7 +1212,7 @@ impl FlatIndex {
 
         let mut vec_hits: Vec<(i64, f64)> = match qv {
             Some(qv) if !qv.is_empty() => {
-                self.vector_score_subset(qv, mrl_dims, Some(in_win_indices), top_n, true)
+                self.vector_score_subset(qv, mrl_dims, Some(subset_indices), top_n, true)
             }
             _ => vec![],
         };
@@ -3718,7 +3719,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
                 .collect();
             const TEMPORAL_WINDOW_MAX_ROWS: usize = 25_000;
             if !in_win_indices.is_empty() && in_win_indices.len() <= TEMPORAL_WINDOW_MAX_ROWS {
-                let lane = idx.temporal_window_scan(
+                let lane = idx.hybrid_subset_scan(
                     bm25_query, qv_cache.as_deref(), mrl, &in_win_indices, hp.lane_k, &hp,
                 );
                 for (rank, (id, _)) in lane.iter().enumerate() {
@@ -3738,14 +3739,14 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
         } else {
             None
         };
-        if let Ok(mconn) = crate::util::mem_db_raw() {
+        if let Ok(mconn) = crate::util::mem_db_ro() {
             let provs = l1_provenance_candidates(&mconn, query, space);
-            for (source_file, excerpt) in provs {
+            for cand in provs {
                 let file_indices: Vec<usize> = rows
                     .iter()
                     .enumerate()
                     .filter(|(_, r)| {
-                        r.file == source_file
+                        r.file == cand.source_file
                             && abs_win.map_or(true, |(ws, we)| {
                                 h7_window_overlap(occurred.get(&r.id), ws, we)
                             })
@@ -3753,8 +3754,8 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
                     .map(|(i, _)| i)
                     .collect();
                 if !file_indices.is_empty() {
-                    let prov_query = format!("{bm25_query} {excerpt}");
-                    let lane = idx.temporal_window_scan(
+                    let prov_query = format!("{bm25_query} {}", cand.excerpt);
+                    let lane = idx.hybrid_subset_scan(
                         &prov_query,
                         qv_cache.as_deref(),
                         mrl,
@@ -4226,42 +4227,47 @@ pub(crate) fn extract_source_filename(source_ref: &str) -> Option<&str> {
 /// Minimum title bigram coverage for L1-to-L0 provenance bridge matching.
 const PROVENANCE_TITLE_COV_MIN: f64 = 0.85;
 
-/// Find up to 2 `(source_file, excerpt)` candidates whose active L1 memory title has >= 0.85
+/// Provenance bridge candidate linking a matched active L1 memory to its L0 source document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProvenanceCandidate {
+    pub(crate) source_file: String,
+    pub(crate) excerpt: String,
+}
+
+/// Find up to 2 `ProvenanceCandidate` entries whose active L1 memory title has >= 0.85
 /// bigram coverage of `query`, strictly respecting `space` when specified.
 pub(crate) fn l1_provenance_candidates(
     mconn: &Connection,
     query: &str,
     space: Option<&str>,
-) -> Vec<(String, String)> {
-    let rows: Vec<(String, String, String, String)> = match space {
-        Some(sp) => mconn
-            .prepare(
-                "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(source_ref,'') \
-                 FROM memories WHERE status='active' AND source_ref IS NOT NULL AND source_ref != '' \
-                 AND space_id = ?1",
-            )
-            .and_then(|mut st| {
-                st.query_map([sp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .map(|it| it.filter_map(row_ok).collect())
+) -> Vec<ProvenanceCandidate> {
+    struct ScoredProvenance {
+        cov: f64,
+        title_len: usize,
+        id: String,
+        source_file: String,
+        excerpt: String,
+    }
+
+    const SQL: &str = "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(source_ref,'') \
+                       FROM memories \
+                       WHERE status='active' AND source_ref IS NOT NULL AND source_ref != '' \
+                         AND (?1 IS NULL OR space_id = ?1)";
+    let rows: Vec<(String, String, String, String)> = mconn
+        .prepare(SQL)
+        .and_then(|mut st| {
+            st.query_map(rusqlite::params![space], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
-            .unwrap_or_default(),
-        None => mconn
-            .prepare(
-                "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(source_ref,'') \
-                 FROM memories WHERE status='active' AND source_ref IS NOT NULL AND source_ref != ''",
-            )
-            .and_then(|mut st| {
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .map(|it| it.filter_map(row_ok).collect())
-            })
-            .unwrap_or_default(),
-    };
-    let mut scored: Vec<(f64, usize, String, String, String)> = rows
+            .map(|it| it.filter_map(row_ok).collect())
+        })
+        .unwrap_or_default();
+    let mut scored: Vec<ScoredProvenance> = rows
         .into_iter()
         .filter_map(|(id, title, content, source_ref)| {
             let clean = strip_memory_title_prefix(&title);
-            let len = clean.chars().count();
-            if len < 5 {
+            let title_len = clean.chars().count();
+            if title_len < 5 {
                 return None;
             }
             let cov = two_hop_title_cov(clean, query);
@@ -4270,20 +4276,30 @@ pub(crate) fn l1_provenance_candidates(
             }
             let sf = extract_source_filename(&source_ref)?;
             let excerpt: String = content.chars().take(500).collect();
-            Some((cov, len, id, sf.to_string(), excerpt))
+            Some(ScoredProvenance {
+                cov,
+                title_len,
+                id,
+                source_file: sf.to_string(),
+                excerpt,
+            })
         })
         .collect();
     scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
+        b.cov
+            .partial_cmp(&a.cov)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.title_len.cmp(&a.title_len))
+            .then_with(|| a.id.cmp(&b.id))
     });
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (_, _, _, sf, excerpt) in scored {
-        if seen.insert(sf.clone()) {
-            out.push((sf, excerpt));
+    for item in scored {
+        if seen.insert(item.source_file.clone()) {
+            out.push(ProvenanceCandidate {
+                source_file: item.source_file,
+                excerpt: item.excerpt,
+            });
             if out.len() >= 2 {
                 break;
             }
@@ -5160,7 +5176,7 @@ pub(crate) mod g_live_table_tests {
     }
 
     #[test]
-    fn temporal_window_scan_rescues_in_window_chunk_buried_by_global_duplicates() {
+    fn hybrid_subset_scan_rescues_subset_chunk_buried_by_global_duplicates() {
         let mut rows = Vec::new();
         for i in 1..=25i64 {
             rows.push(ChunkRow {
@@ -5192,7 +5208,7 @@ pub(crate) mod g_live_table_tests {
         let hp = HybridParams::default();
         let qv = [1.0f32, 0.0f32];
         let in_win = vec![25usize];
-        let hits = ix.temporal_window_scan("VendorAlpha", Some(&qv), None, &in_win, 10, &hp);
+        let hits = ix.hybrid_subset_scan("VendorAlpha", Some(&qv), None, &in_win, 10, &hp);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 99, "in-window target chunk must be returned at rank #1");
     }
@@ -5259,11 +5275,16 @@ pub(crate) mod g_live_table_tests {
 
         let def_hits = l1_provenance_candidates(&mconn, "关于「缓存层失效策略复盘」的结论是什么？", Some("default"));
         assert_eq!(def_hits.len(), 1, "{def_hits:?}");
-        assert_eq!(def_hits[0].0, "2026-12-01-cache-review.md");
+        assert_eq!(def_hits[0].source_file, "2026-12-01-cache-review.md");
 
         let other_hits = l1_provenance_candidates(&mconn, "关于「缓存层失效策略复盘」的结论是什么？", Some("sp_other"));
         assert_eq!(other_hits.len(), 1, "{other_hits:?}");
-        assert_eq!(other_hits[0].0, "2026-12-02-other-space.md");
+        assert_eq!(other_hits[0].source_file, "2026-12-02-other-space.md");
+
+        let all_hits = l1_provenance_candidates(&mconn, "关于「缓存层失效策略复盘」的结论是什么？", None);
+        assert_eq!(all_hits.len(), 2, "{all_hits:?}");
+        assert_eq!(all_hits[0].source_file, "2026-12-01-cache-review.md");
+        assert_eq!(all_hits[1].source_file, "2026-12-02-other-space.md");
     }
 
     #[test]
