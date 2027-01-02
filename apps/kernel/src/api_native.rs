@@ -3623,13 +3623,13 @@ pub(crate) async fn stats_activity_api() -> Json<serde_json::Value> {
                 }
             }
         }
-        // 近 3 条洞察（content 为 JSON {kind,insight}）
+        // Recent 3 distinct insights (content is JSON {kind,insight})
         let mut recent: Vec<serde_json::Value> = vec![];
         if let Ok(mut st) = m.prepare(
-            "SELECT content FROM insights ORDER BY id DESC LIMIT 3") {
+            "SELECT content FROM insights ORDER BY id DESC LIMIT 15") {
             if let Ok(it) = st.query_map([], |r| r.get::<_, String>(0)) {
-                for raw in it.flatten() {
-                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                let raws: Vec<String> = it.flatten().collect();
+                for v in crate::auth::select_distinct_insights(raws, 3) {
                     let Some(text) = v["insight"].as_str() else { continue };
                     recent.push(serde_json::json!({
                         "kind": v["kind"].as_str().unwrap_or("洞察"),

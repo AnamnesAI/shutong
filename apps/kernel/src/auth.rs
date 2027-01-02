@@ -3241,6 +3241,41 @@ pub(crate) fn insights_scan_core(m: &Connection, k: &Connection, allow_llm: bool
 /// 参考信号，不再与需人确认的 duplicate/stale 混排）；新增利用率段（召回覆盖率/
 /// 引用率/重搜率/注入成本，整段一行——U1 简报预览按行边界截断时不会出现半段）；
 /// 洞察正文截 200 字符抵消新增两段的长度（简报总长不增）。
+/// Select up to `limit` distinct insight objects from raw JSON rows ordered newest-first.
+/// Skips malformed JSON or entries lacking a non-empty `insight` string, keeps at most
+/// one `"source": "local"` row (the newest encountered), and deduplicates `(kind, insight)`.
+pub(crate) fn select_distinct_insights(rows: Vec<String>, limit: usize) -> Vec<serde_json::Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(limit.min(rows.len()));
+    let mut seen_local = false;
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for raw in rows {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(insight) = v["insight"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if v["source"].as_str() == Some("local") {
+            if seen_local {
+                continue;
+            }
+            seen_local = true;
+        }
+        let kind = v["kind"].as_str().unwrap_or("洞察").to_string();
+        if !seen_pairs.insert((kind, insight.to_string())) {
+            continue;
+        }
+        out.push(v);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 pub(crate) fn briefing_render(m: &Connection, k: &Connection) -> String {
     let since7_rfc = (chrono::Local::now() - chrono::Duration::days(7))
         .format("%Y-%m-%dT%H:%M:%S").to_string();
@@ -3279,18 +3314,17 @@ pub(crate) fn briefing_render(m: &Connection, k: &Connection) -> String {
         }
     }
 
-    // 洞察（insights.content 为 JSON {kind,insight,evidence}）；：正文截 200 字符
-    //（超出补「…」），抵消治理/利用率两段的新增长度
+    // Insights (insights.content is JSON {kind,insight,evidence}); truncate body to 200 chars
+    // (append '…' when exceeded) to offset the governance/utilization sections.
     let mut insight_lines = String::new();
     let mut insight_n = 0i64;
     if let Ok(mut st) = m.prepare(
-        "SELECT content, created_at FROM insights WHERE created_at>=?1 ORDER BY created_at DESC LIMIT 5") {
+        "SELECT content, created_at FROM insights WHERE created_at>=?1 ORDER BY created_at DESC LIMIT 25") {
         if let Ok(it) = st.query_map([&since7_rfc], |r| {
             Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
         }) {
-            for (raw, _ts) in it.flatten() {
-                let v: serde_json::Value = serde_json::from_str(&raw)
-                    .unwrap_or(serde_json::json!({}));
+            let raws: Vec<String> = it.flatten().map(|(raw, _ts)| raw).collect();
+            for v in select_distinct_insights(raws, 5) {
                 let kind = v["kind"].as_str().unwrap_or("洞察");
                 let body_raw = v["insight"].as_str().unwrap_or("");
                 let mut body: String = body_raw.chars().take(200).collect();
@@ -3638,6 +3672,33 @@ fn u4_health_rates(rows: &[(String, Option<String>, Option<String>)], since90: &
         }
     }
     (fresh, rows.len(), covered, cov_den)
+}
+
+#[cfg(test)]
+mod select_distinct_insights_tests {
+    use super::select_distinct_insights;
+
+    #[test]
+    fn skips_invalid_collapses_local_dedups_pairs_and_respects_limit() {
+        let rows = vec![
+            "not json".to_string(),
+            serde_json::json!({"kind": "动态", "insight": ""}).to_string(),
+            serde_json::json!({"kind": "动态", "insight": "   "}).to_string(),
+            serde_json::json!({"kind": "动态", "insight": "local newest", "source": "local"}).to_string(),
+            serde_json::json!({"kind": "动态", "insight": "local older", "source": "local"}).to_string(),
+            serde_json::json!({"kind": "跨域", "insight": "dup insight", "source": "insight_scan"}).to_string(),
+            serde_json::json!({"kind": "跨域", "insight": "dup insight", "source": "insight_scan"}).to_string(),
+            serde_json::json!({"insight": "default kind insight"}).to_string(),
+            serde_json::json!({"kind": "风险", "insight": "should be cut by limit"}).to_string(),
+        ];
+
+        let selected = select_distinct_insights(rows, 3);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected[0]["insight"].as_str(), Some("local newest"));
+        assert_eq!(selected[1]["insight"].as_str(), Some("dup insight"));
+        assert_eq!(selected[2]["insight"].as_str(), Some("default kind insight"));
+        assert!(select_distinct_insights(vec![], 0).is_empty());
+    }
 }
 
 // ═══ ：Router 级中间件直测——serve 迁出后 remote_auth_mw 可构造探针 Router
