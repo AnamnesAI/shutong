@@ -624,13 +624,22 @@ pub(crate) fn h7_rule_relative(norm: &str, today: chrono::NaiveDate) -> Vec<H7Ca
     out
 }
 
+/// Parsed Chinese time-window match paired with the residual query after removing the matched span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimeWindowSpan {
+    pub(crate) start: String,
+    pub(crate) end: String,
+    pub(crate) absolute: bool,
+    pub(crate) residual: String,
+}
+
 /// 中文时间窗解析主入口——查询 → ISO (start, end, 是否绝对锚)。全部规则不中 →
 /// None（车道静默关闭，非错误）。today 注入便于测试与确定性。
 /// 有序规则链（hindsight：顺序即优先级）；多候选取最左（同起点靠规则链先后 tie-break）。
 /// 第 3 元为 锚型（绝对日期锚 true——仅它可触发窗外惩罚；since 族后缀只改窗终
 /// 不改锚型，跟随起点）。
 pub(crate) fn parse_chinese_time_window(query: &str, today: chrono::NaiveDate) -> Option<(String, String, bool)> {
-    parse_chinese_time_window_span(query, today).map(|(ws, we, abs, _)| (ws, we, abs))
+    parse_chinese_time_window_span(query, today).map(|s| (s.start, s.end, s.absolute))
 }
 
 /// Parse the leftmost valid Chinese time window and also return the query with the matched
@@ -638,7 +647,7 @@ pub(crate) fn parse_chinese_time_window(query: &str, today: chrono::NaiveDate) -
 pub(crate) fn parse_chinese_time_window_span(
     query: &str,
     today: chrono::NaiveDate,
-) -> Option<(String, String, bool, String)> {
+) -> Option<TimeWindowSpan> {
     let norm = h7_normalize(query);
     let mut cands: Vec<H7Cand> = vec![];
     for rule in [h7_rule_rolling as fn(&str, chrono::NaiveDate) -> Vec<H7Cand>,
@@ -664,7 +673,12 @@ pub(crate) fn parse_chinese_time_window_span(
         // 后继白名单：句尾直接接受；否则后继字符/词须 ∈ 白名单（防词内误切）
         if !h7_follower_ok(&norm, end) { continue; }
         let residual = format!("{} {}", &norm[..start], &norm[end..]);
-        return Some((fmt_date(ws), fmt_date(we), absolute, residual));
+        return Some(TimeWindowSpan {
+            start: fmt_date(ws),
+            end: fmt_date(we),
+            absolute,
+            residual,
+        });
     }
     None
 }
@@ -1090,11 +1104,11 @@ pub(crate) mod h7_temporal_tests {
             today,
         )
         .expect("should parse 9月9日");
-        assert_eq!(got.0, "2026-09-09");
-        assert_eq!(got.1, "2026-09-09");
-        assert!(got.2, "裸月日 should be absolute anchor");
-        assert!(!got.3.contains("9月9日"), "residual query should strip matched span: {}", got.3);
-        assert!(got.3.contains("hotel_supply_rate_config"));
+        assert_eq!(got.start, "2026-09-09");
+        assert_eq!(got.end, "2026-09-09");
+        assert!(got.absolute, "裸月日 should be absolute anchor");
+        assert!(!got.residual.contains("9月9日"), "residual query should strip matched span: {}", got.residual);
+        assert!(got.residual.contains("hotel_supply_rate_config"));
     }
 }
 

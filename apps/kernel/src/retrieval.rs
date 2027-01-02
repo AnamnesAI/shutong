@@ -354,16 +354,39 @@ pub(crate) fn tokenize_zh(text: &str) -> Vec<String> {
     let mut last = 0usize;
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    // 手扫 ASCII 标识符段（正则 [A-Za-z0-9_\-]{4,}）
+    // Scan ASCII identifier segments including internal dots flanked by alphanumerics
+    // (preserves versions like 0.6.54, IPs like 192.0.2.10, and filenames like Cargo.toml).
     while i < bytes.len() {
         if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'-'
+                    || (bytes[i] == b'.'
+                        && i > start
+                        && i + 1 < bytes.len()
+                        && bytes[i - 1].is_ascii_alphanumeric()
+                        && bytes[i + 1].is_ascii_alphanumeric()))
+            {
                 i += 1;
             }
             if i - start >= 4 {
                 if text[start..i].bytes().any(|b| b.is_ascii_alphanumeric()) {
-                    out.push(text[start..i].to_lowercase());
+                    let low = text[start..i].to_lowercase();
+                    if low.contains('.') {
+                        out.push(low.clone());
+                        for seg in low.split('.') {
+                            if seg.len() >= 4
+                                && seg != low
+                                && seg.bytes().any(|b| b.is_ascii_alphanumeric())
+                            {
+                                out.push(seg.to_string());
+                            }
+                        }
+                    } else {
+                        out.push(low);
+                    }
                 }
                 rest.push_str(&text[last..start]);
                 last = i;
@@ -861,51 +884,108 @@ impl FlatIndex {
         self.avgdl_field = self.docs_field_tok.iter().map(|d| d.len() as f64).sum::<f64>() / nf;
         self.df_field = df_field;
     }
-    /// G1-fix-C：每请求 MRL 截断维直传入口（Arc 快照只读纪律——原 set_mrl+读字段的
-    /// 写读对消亡；trait vector_scan 委托本入口时读 self.mrl_dims 兼容旧 3 参调用面）。
-    pub(crate) fn vector_scan_mrl(&self, qv: &[f32], top_n: usize, _space: Option<&str>,
-                                  mrl_dims: Option<usize>) -> Vec<(i64, f64)> {
+    /// Shared i8/f32 vector scorer supporting both full parallel scans (`indices = None`)
+    /// and bounded subset scans (`indices = Some(...)`, e.g. temporal or provenance lanes).
+    fn vector_score_subset(
+        &self,
+        qv: &[f32],
+        mrl_dims: Option<usize>,
+        indices: Option<&[usize]>,
+        top_n: usize,
+        positive_only: bool,
+    ) -> Vec<(i64, f64)> {
+        if top_n == 0 || qv.is_empty() {
+            return vec![];
+        }
         if self.i8_mode {
-            // T2.2：MRL 截断——查询前缀重归一化，doc 前缀余弦；粗筛后 f32 全维精排不变
             let scorer: Box<dyn Fn(&[u8]) -> f64 + Sync> = match mrl_dims {
                 Some(d) if d > 0 && d < qv.len() => {
                     let mut prefix = qv[..d].to_vec();
                     let n = prefix.iter().map(|x| x * x).sum::<f32>().sqrt();
                     if n > 0.0 { for x in &mut prefix { *x /= n; } }
-                    // W5-次级：Rc→Arc（scope 线程共享须 Send+Sync；引用计数开销可忽略）
                     let qc = std::sync::Arc::new(prefix);
                     Box::new(move |b: &[u8]| cosine_i8_prefix(&qc, b, d))
                 }
                 _ => Box::new(|b: &[u8]| dot_i8(qv, b)),
             };
-            // W5-次级：并行分块粗扫（块序保行序，逐位一致）；select_nth 只排池内 top
-            let (mut lane, _sk) = par_score_rows(self.rows.as_slice(), |r| {
-                Some((r.id, match &r.vector_i8 { Some(b) => scorer(b), None => 0.0 }))
-            });
+            let mut lane = match indices {
+                None => {
+                    let (v, _sk) = par_score_rows(self.rows.as_slice(), |r| {
+                        Some((r.id, match &r.vector_i8 { Some(b) => scorer(b), None => 0.0 }))
+                    });
+                    v
+                }
+                Some(idxs) => idxs
+                    .iter()
+                    .filter(|&&i| i < self.rows.len())
+                    .filter_map(|&i| {
+                        let r = &self.rows[i];
+                        let s = r.vector_i8.as_ref().map(|b| scorer(b)).unwrap_or(0.0);
+                        if !positive_only || s > 0.0 { Some((r.id, s)) } else { None }
+                    })
+                    .collect(),
+            };
             let pool = (top_n * I8_RESCORE_FACTOR).max(I8_RESCORE_MIN).min(lane.len());
             if pool < lane.len() {
-                lane.select_nth_unstable_by(pool, |a, b| b.1.partial_cmp(&a.1).unwrap());
+                lane.select_nth_unstable_by(pool, |a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
                 lane.truncate(pool);
             }
-            lane.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-            return self.rescore_f32(qv, lane, top_n);
+            lane.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let rescored = self.rescore_f32(qv, lane, top_n);
+            return if positive_only {
+                rescored.into_iter().filter(|(_, s)| *s > 0.0).collect()
+            } else {
+                rescored
+            };
         }
-        // W4 维度守卫：f32 行向量维≠查询维（嵌入模型升级后恢复/迁移的旧维残留）
-        // → 跳过不参与打分，替代 cosine zip 截断静默部分余弦（现状留档见 cosine 处）。
-        // 空向量行维持既有 0 分行为；每轮（每次扫描）最多一条汇总 warn 防刷屏。
-        // W5-次级：f32 全量路并行分块（W4 维度守卫口径逐位不变，
-        // skipped 计数=旧维跳过行；块序保行序与串行逐位一致）
-        let (mut lane, stale) = par_score_rows(self.rows.as_slice(), |r| {
-            if !r.vector.is_empty() && r.vector.len() != qv.len() { return None; }
-            Some((r.id, cosine(qv, &r.vector) as f64))
-        });
-        if stale > 0 {
+        let (mut lane, stale) = match indices {
+            None => par_score_rows(self.rows.as_slice(), |r| {
+                if !r.vector.is_empty() && r.vector.len() != qv.len() { return None; }
+                Some((r.id, cosine(qv, &r.vector) as f64))
+            }),
+            Some(idxs) => {
+                let mut v = Vec::with_capacity(idxs.len());
+                let mut skipped = 0usize;
+                for &i in idxs {
+                    if i >= self.rows.len() { continue; }
+                    let r = &self.rows[i];
+                    if !r.vector.is_empty() && r.vector.len() != qv.len() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let s = cosine(qv, &r.vector) as f64;
+                    if !positive_only || s > 0.0 {
+                        v.push((r.id, s));
+                    }
+                }
+                (v, skipped)
+            }
+        };
+        if stale > 0 && indices.is_none() {
             log_event("warn", "index", &format!(
                 "0.6.86 W4 维度守卫：{} 行向量维≠查询维 {}，本轮向量路跳过（待 refresh 重嵌）",
                 stale, qv.len()));
         }
-        lane.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        lane.into_iter().take(top_n).collect()
+        lane.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        lane.truncate(top_n);
+        lane
+    }
+
+    /// G1-fix-C：每请求 MRL 截断维直传入口（Arc 快照只读纪律——原 set_mrl+读字段的
+    /// 写读对消亡；trait vector_scan 委托本入口时读 self.mrl_dims 兼容旧 3 参调用面）。
+    pub(crate) fn vector_scan_mrl(&self, qv: &[f32], top_n: usize, _space: Option<&str>,
+                                  mrl_dims: Option<usize>) -> Vec<(i64, f64)> {
+        self.vector_score_subset(qv, mrl_dims, None, top_n, false)
     }
     /// 融合/装配阶段的行数据访问（entity 路/freshness 回落/结果构建）
     pub(crate) fn rows(&self) -> &[ChunkRow] { &self.rows }
@@ -1131,49 +1211,7 @@ impl FlatIndex {
 
         let mut vec_hits: Vec<(i64, f64)> = match qv {
             Some(qv) if !qv.is_empty() => {
-                if self.i8_mode {
-                    let scorer: Box<dyn Fn(&[u8]) -> f64 + Sync> = match mrl_dims {
-                        Some(d) if d > 0 && d < qv.len() => {
-                            let mut prefix = qv[..d].to_vec();
-                            let n = prefix.iter().map(|x| x * x).sum::<f32>().sqrt();
-                            if n > 0.0 { for x in &mut prefix { *x /= n; } }
-                            let qc = std::sync::Arc::new(prefix);
-                            Box::new(move |b: &[u8]| cosine_i8_prefix(&qc, b, d))
-                        }
-                        _ => Box::new(|b: &[u8]| dot_i8(qv, b)),
-                    };
-                    let mut v: Vec<(i64, f64)> = in_win_indices
-                        .iter()
-                        .filter(|&&i| i < self.rows.len())
-                        .filter_map(|&i| {
-                            let r = &self.rows[i];
-                            let s = r.vector_i8.as_ref().map(|b| scorer(b)).unwrap_or(0.0);
-                            if s > 0.0 { Some((r.id, s)) } else { None }
-                        })
-                        .collect();
-                    let pool = (top_n * I8_RESCORE_FACTOR).max(I8_RESCORE_MIN).min(v.len());
-                    if pool < v.len() {
-                        v.select_nth_unstable_by(pool, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                        v.truncate(pool);
-                    }
-                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                    self.rescore_f32(qv, v, top_n).into_iter().filter(|(_, s)| *s > 0.0).collect()
-                } else {
-                    let mut v: Vec<(i64, f64)> = in_win_indices
-                        .iter()
-                        .filter(|&&i| i < self.rows.len())
-                        .filter_map(|&i| {
-                            let r = &self.rows[i];
-                            if !r.vector.is_empty() && r.vector.len() != qv.len() { return None; }
-                            let s = cosine(qv, &r.vector) as f64;
-                            if s > 0.0 { Some((r.id, s)) } else { None }
-                        })
-                        .collect();
-                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0)));
-                    v.truncate(top_n);
-                    v
-                }
+                self.vector_score_subset(qv, mrl_dims, Some(in_win_indices), top_n, true)
             }
             _ => vec![],
         };
@@ -1794,6 +1832,8 @@ pub(crate) struct HybridParams {
     pub w_entity: f64,
     /// Temporal-scoped hybrid recall lane RRF weight (0.0 disables the lane).
     pub w_temporal: f64,
+    /// L1-to-L0 provenance bridge lane RRF weight (0.0 disables the lane).
+    pub w_provenance: f64,
     /// entity 车道 top 实体数（kg_top_entities； 定 5）
     pub entity_top: usize,
     /// freshness 精排：fin = rrf × (fresh_base + fresh_span × fresh)（ 定 0.7/0.3）。
@@ -1954,7 +1994,7 @@ impl Default for HybridParams {
     fn default() -> Self {
         Self {
             mrl_default: 512, rrf_k: 60.0, lane_k: 20,
-            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, w_temporal: 0.6, entity_top: 5,
+            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, w_temporal: 0.6, w_provenance: 0.7, entity_top: 5,
             fresh_base: FRESH_BASE, fresh_span: FRESH_SPAN, fresh_halflife_days: 30.0,
             rerank_window_mult: 2,
             // 定版（冻结语料网格证据）：k1 1.5→1.2——150 训练区 105→106(+1)，
@@ -2027,7 +2067,7 @@ impl HybridParams {
     /// 手写而非 serde derive——kernel.rs 全文件惯例是 Value 手工解析，不为此新增 serde 依赖。
     pub(crate) fn from_json(v: &serde_json::Value) -> Result<HybridParams, String> {
         const KNOWN: &[&str] = &["mrl_default", "rrf_k", "lane_k", "w_vector", "w_bm25", "w_entity",
-            "w_temporal", "entity_top", "fresh_base", "fresh_span", "fresh_halflife_days", "rerank_window_mult",
+            "w_temporal", "w_provenance", "entity_top", "fresh_base", "fresh_span", "fresh_halflife_days", "rerank_window_mult",
             "bm25_k1", "bm25_b", "session_dump_penalty", "file_cap", "ticket_cap", "bm25_field_weight",
             "field_generic_penalty", "proof_alpha", "temporal_boost",
             "temporal_penalty_base", "temporal_penalty_grad", "temporal_penalty_span",
@@ -2080,6 +2120,7 @@ impl HybridParams {
         if let Some(x) = get_f("w_bm25")? { p.w_bm25 = x; }
         if let Some(x) = get_f("w_entity")? { p.w_entity = x; }
         if let Some(x) = get_f("w_temporal")? { p.w_temporal = x; }
+        if let Some(x) = get_f("w_provenance")? { p.w_provenance = x; }
         if let Some(x) = get_u("entity_top")? { p.entity_top = x; }
         if let Some(x) = get_f("fresh_base")? { p.fresh_base = x; }
         if let Some(x) = get_f("fresh_span")? { p.fresh_span = x; }
@@ -2401,7 +2442,7 @@ pub(crate) mod hybrid_params_tests {
     pub(crate) fn hybrid_params_default_matches_hardcoded() {
         assert_eq!(HybridParams::default(), HybridParams {
             mrl_default: 512, rrf_k: 60.0, lane_k: 20,
-            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, w_temporal: 0.6, entity_top: 5,
+            w_vector: 0.4, w_bm25: 0.6, w_entity: 0.3, w_temporal: 0.6, w_provenance: 0.7, entity_top: 5,
             fresh_base: 0.7, fresh_span: 0.3, fresh_halflife_days: 30.0,
             rerank_window_mult: 2,
             // T3c 补锚：bm25 旧公式常量 k1=1.5 b=0.75；会话降权缺省中性 1.0
@@ -3469,9 +3510,13 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
         None
     };
     let (h7_win, bm25_q_owned) = match h7_parsed {
-        Some((ws, we, abs, stripped)) => {
-            let residual = if !bm25_query_tokens(&stripped).is_empty() { Some(stripped) } else { None };
-            (Some((ws, we, abs)), residual)
+        Some(span) => {
+            let residual = if !bm25_query_tokens(&span.residual).is_empty() {
+                Some(span.residual)
+            } else {
+                None
+            };
+            (Some((span.start, span.end, span.absolute)), residual)
         }
         None => (None, None),
     };
@@ -3682,6 +3727,48 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
             }
             t.scan_ms += RetrievalTiming::ms(ts);
         }
+    }
+    if mode == "hybrid" && hp.w_provenance > 0.0 {
+        let ts = std::time::Instant::now();
+        let abs_win = if temporal_on {
+            match h7_win.as_ref() {
+                Some((ws, we, true)) => Some((ws.as_str(), we.as_str())),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Ok(mconn) = crate::util::mem_db_raw() {
+            let provs = l1_provenance_candidates(&mconn, query, space);
+            for (source_file, excerpt) in provs {
+                let file_indices: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        r.file == source_file
+                            && abs_win.map_or(true, |(ws, we)| {
+                                h7_window_overlap(occurred.get(&r.id), ws, we)
+                            })
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if !file_indices.is_empty() {
+                    let prov_query = format!("{bm25_query} {excerpt}");
+                    let lane = idx.temporal_window_scan(
+                        &prov_query,
+                        qv_cache.as_deref(),
+                        mrl,
+                        &file_indices,
+                        hp.file_cap.max(2),
+                        &hp,
+                    );
+                    for (rank, (id, _)) in lane.iter().enumerate() {
+                        hit(*id, hp.w_provenance, rank, "provenance");
+                    }
+                }
+            }
+        }
+        t.scan_ms += RetrievalTiming::ms(ts);
     }
     let tf = std::time::Instant::now();
     let mut picks: Vec<(i64, f64, Vec<(&'static str, f64)>)> =
@@ -4089,16 +4176,155 @@ pub(crate) fn do_hybrid_two_hop(query: &str, top_n: usize, mode: Option<&str>, s
         .join("\n");
     let expanded = two_hop_extract_terms(&body, query, TWO_HOP_MAX_TERMS);
     if expanded.is_empty() { return (out, t); }
-    // 第二跳：拼接重放（原 query 保权重在前），整体替换 + 留痕
+    // 第二跳：拼接重放（原 query 保权重在前），非破坏性合并保留第一跳 top-2
     let q2 = format!("{query} {}", expanded.join(" "));
     let (mut out2, t2) = do_hybrid_timed(&q2, top_n, Some(mode), space, graph_lanes, do_fresh, mrl);
     for r in out2.iter_mut() {
         r["two_hop"] = serde_json::json!(true);
         r["expanded"] = serde_json::json!(expanded);
     }
+    let merged = two_hop_merge_hits(out2, &out, top_n);
     log_event("info", "search",
         &format!("P0 二跳触发: cov={cov:.2} top1_rrf={top1_rrf:.6} expanded={expanded:?}"));
-    (out2, t.merge(t2))
+    (merged, t.merge(t2))
+}
+
+/// Strip decorative bullet/star prefixes from L1 memory titles before title coverage matching.
+pub(crate) fn strip_memory_title_prefix(title: &str) -> &str {
+    let mut s = title.trim_start();
+    loop {
+        let next = s
+            .strip_prefix('★')
+            .or_else(|| s.strip_prefix('·'))
+            .or_else(|| s.strip_prefix('•'))
+            .or_else(|| s.strip_prefix('-'))
+            .or_else(|| s.strip_prefix('*'));
+        match next {
+            Some(rest) => s = rest.trim_start(),
+            None => break,
+        }
+    }
+    s
+}
+
+/// Extract a local source filename from `memories.source_ref`, rejecting empty or URL refs.
+pub(crate) fn extract_source_filename(source_ref: &str) -> Option<&str> {
+    let s = source_ref.trim();
+    if s.is_empty() || s.contains("://") {
+        return None;
+    }
+    let stripped = s
+        .strip_prefix("lib-distill:")
+        .or_else(|| s.strip_prefix("session:"))
+        .or_else(|| s.strip_prefix("inbox:"))
+        .or_else(|| s.strip_prefix("corpus:"))
+        .unwrap_or(s)
+        .trim();
+    if stripped.is_empty() { None } else { Some(stripped) }
+}
+
+/// Minimum title bigram coverage for L1-to-L0 provenance bridge matching.
+const PROVENANCE_TITLE_COV_MIN: f64 = 0.85;
+
+/// Find up to 2 `(source_file, excerpt)` candidates whose active L1 memory title has >= 0.85
+/// bigram coverage of `query`, strictly respecting `space` when specified.
+pub(crate) fn l1_provenance_candidates(
+    mconn: &Connection,
+    query: &str,
+    space: Option<&str>,
+) -> Vec<(String, String)> {
+    let rows: Vec<(String, String, String, String)> = match space {
+        Some(sp) => mconn
+            .prepare(
+                "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(source_ref,'') \
+                 FROM memories WHERE status='active' AND source_ref IS NOT NULL AND source_ref != '' \
+                 AND space_id = ?1",
+            )
+            .and_then(|mut st| {
+                st.query_map([sp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map(|it| it.filter_map(row_ok).collect())
+            })
+            .unwrap_or_default(),
+        None => mconn
+            .prepare(
+                "SELECT id, COALESCE(title,''), COALESCE(content,''), COALESCE(source_ref,'') \
+                 FROM memories WHERE status='active' AND source_ref IS NOT NULL AND source_ref != ''",
+            )
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map(|it| it.filter_map(row_ok).collect())
+            })
+            .unwrap_or_default(),
+    };
+    let mut scored: Vec<(f64, usize, String, String, String)> = rows
+        .into_iter()
+        .filter_map(|(id, title, content, source_ref)| {
+            let clean = strip_memory_title_prefix(&title);
+            let len = clean.chars().count();
+            if len < 5 {
+                return None;
+            }
+            let cov = two_hop_title_cov(clean, query);
+            if cov < PROVENANCE_TITLE_COV_MIN {
+                return None;
+            }
+            let sf = extract_source_filename(&source_ref)?;
+            let excerpt: String = content.chars().take(500).collect();
+            Some((cov, len, id, sf.to_string(), excerpt))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, _, sf, excerpt) in scored {
+        if seen.insert(sf.clone()) {
+            out.push((sf, excerpt));
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Non-destructively merge Hop 2 hits (`out2`) with Hop 1's top-2 hits (`hop1`) so strong
+/// Hop 1 matches are never evicted by query expansion while keeping `out2[0]` at index 0.
+pub(crate) fn two_hop_merge_hits(
+    mut out2: Vec<serde_json::Value>,
+    hop1: &[serde_json::Value],
+    top_n: usize,
+) -> Vec<serde_json::Value> {
+    if top_n == 0 {
+        return vec![];
+    }
+    out2.truncate(top_n);
+    let mut missing: Vec<serde_json::Value> = Vec::new();
+    for item in hop1.iter().take(2) {
+        let id = &item["id"];
+        let exists = out2.iter().any(|r| r["id"] == *id);
+        if !exists {
+            missing.push(item.clone());
+        }
+    }
+    for item in missing {
+        if out2.len() < top_n {
+            out2.push(item);
+        } else if top_n >= 2 {
+            let protect = 1usize;
+            let target = (protect..top_n)
+                .rev()
+                .find(|&i| !hop1.iter().take(2).any(|h| h["id"] == out2[i]["id"]));
+            if let Some(pos) = target {
+                out2[pos] = item;
+            }
+        }
+    }
+    out2
 }
 
 // ═══ C1-① 单测：抽取正则各型 / 覆盖率 / 触发双轴（包装器行为锚见 g_live_table_tests 尾部）═══
@@ -4969,5 +5195,98 @@ pub(crate) mod g_live_table_tests {
         let hits = ix.temporal_window_scan("VendorAlpha", Some(&qv), None, &in_win, 10, &hp);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 99, "in-window target chunk must be returned at rank #1");
+    }
+
+    #[test]
+    fn tokenize_zh_preserves_dotted_versions_ips_and_filenames() {
+        let toks = tokenize_zh("v0.6.54 and 192.0.2.10 with range 0.61-0.65, Cargo.toml, ExampleServiceImpl.java done.");
+        for expected in [
+            "v0.6.54",
+            "192.0.2.10",
+            "0.61-0.65",
+            "cargo.toml",
+            "cargo",
+            "toml",
+            "exampleserviceimpl.java",
+            "exampleserviceimpl",
+            "java",
+            "done",
+        ] {
+            assert!(toks.contains(&expected.to_string()), "missing {expected} in {toks:?}");
+        }
+        assert!(!toks.contains(&"done.".to_string()), "trailing period must not be glued: {toks:?}");
+    }
+
+    #[test]
+    fn l1_provenance_candidates_matches_titles_and_respects_space() {
+        let mconn = Connection::open_in_memory().unwrap();
+        mconn
+            .execute_batch(
+                "CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, \
+                 status TEXT, source_ref TEXT, space_id TEXT);",
+            )
+            .unwrap();
+        mconn
+            .execute(
+                "INSERT INTO memories VALUES('m1','★ 缓存层失效策略复盘','关键结论：双写改异步失效','active','lib-distill:2026-12-01-cache-review.md','default')",
+                [],
+            )
+            .unwrap();
+        mconn
+            .execute(
+                "INSERT INTO memories VALUES('m2','· 缓存层失效策略复盘','异空间内容','active','lib-distill:2026-12-02-other-space.md','sp_other')",
+                [],
+            )
+            .unwrap();
+        mconn
+            .execute(
+                "INSERT INTO memories VALUES('m3','★ 缓存层失效策略复盘','已归档','archived','lib-distill:2026-12-03-archived.md','default')",
+                [],
+            )
+            .unwrap();
+        mconn
+            .execute(
+                "INSERT INTO memories VALUES('m4','· 缓存层失效策略复盘','外链跳过','active','https://example.invalid/doc','default')",
+                [],
+            )
+            .unwrap();
+        mconn
+            .execute(
+                "INSERT INTO memories VALUES('m5','★ 缓存层失效策略说明','部分重叠低于0.85','active','lib-distill:2026-12-04-partial.md','default')",
+                [],
+            )
+            .unwrap();
+
+        let def_hits = l1_provenance_candidates(&mconn, "关于「缓存层失效策略复盘」的结论是什么？", Some("default"));
+        assert_eq!(def_hits.len(), 1, "{def_hits:?}");
+        assert_eq!(def_hits[0].0, "2026-12-01-cache-review.md");
+
+        let other_hits = l1_provenance_candidates(&mconn, "关于「缓存层失效策略复盘」的结论是什么？", Some("sp_other"));
+        assert_eq!(other_hits.len(), 1, "{other_hits:?}");
+        assert_eq!(other_hits[0].0, "2026-12-02-other-space.md");
+    }
+
+    #[test]
+    fn two_hop_merge_preserves_hop1_top_hit() {
+        let hop1 = vec![
+            serde_json::json!({"id": 10, "file": "hop1-gold.md"}),
+            serde_json::json!({"id": 11, "file": "hop1-second.md"}),
+        ];
+        let out2 = vec![
+            serde_json::json!({"id": 20, "file": "hop2-top.md", "two_hop": true}),
+            serde_json::json!({"id": 21, "file": "hop2-second.md", "two_hop": true}),
+            serde_json::json!({"id": 22, "file": "hop2-third.md", "two_hop": true}),
+        ];
+        let merged = two_hop_merge_hits(out2, &hop1, 3);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0]["id"], serde_json::json!(20), "out2[0] must remain at rank #1");
+        assert!(
+            merged.iter().any(|r| r["id"] == serde_json::json!(10)),
+            "hop1 #1 must be preserved in merged top_n: {merged:?}"
+        );
+        assert!(
+            merged.iter().any(|r| r["id"] == serde_json::json!(11)),
+            "hop1 #2 must be preserved in merged top_n: {merged:?}"
+        );
     }
 }
