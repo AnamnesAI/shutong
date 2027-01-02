@@ -12,7 +12,8 @@ use crate::agent::{
 use crate::util::now_utc;
 use crate::auth::{
     api_space_gate, api_space_gate_multi, audit, identity_principal_of, intelligence_all,
-    intelligence_set, llm_budget_cap, llm_day_calls, read_config, write_config,
+    intelligence_set, llm_budget_cap, llm_day_calls, parse_content_language, parse_ui_locale,
+    read_config, write_config,
 };
 use crate::bootstrap::{model_status, start_model_download};
 use crate::conn::{MODEL_MIN_GGUF_BYTES, atomic_write_sync, data_file, kernel_db, unique_tmp_name};
@@ -4088,23 +4089,52 @@ pub(crate) async fn intelligence_post(Json(body): Json<serde_json::Value>) -> Js
 }
 // ── E1a迁出（保持原有行为）──
 pub(crate) async fn config_api() -> Json<serde_json::Value> {
-    Json(read_config())
+    let mut cfg = read_config();
+    if let Some(obj) = cfg.as_object_mut() {
+        if obj.get("ui_locale").map(|v| v.is_null()).unwrap_or(true) {
+            obj.insert("ui_locale".into(), serde_json::json!("auto"));
+        }
+        if obj.get("content_language").map(|v| v.is_null()).unwrap_or(true) {
+            obj.insert("content_language".into(), serde_json::json!("auto"));
+        }
+    }
+    Json(cfg)
 }
 // ── E1a迁出（保持原有行为）──
 pub(crate) async fn config_post(Json(mut body): Json<serde_json::Value>) -> Json<serde_json::Value> {
     // 空对象拒绝写入（防误清生产配置）
     if body.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-        return Json(serde_json::json!({"ok": false, "error": "配置为空，拒绝写入"}));
+        return Json(crate::api_err::err_json("EMPTY_CONFIG", "config is empty, write rejected"));
     }
     if let Some(obj) = body.as_object_mut() {
         obj.remove("_quota");
+        if let Some(v) = obj.get("ui_locale") {
+            let valid = v.as_str().and_then(parse_ui_locale).is_some();
+            if !valid {
+                return Json(crate::api_err::err_json("INVALID_LOCALE", "invalid ui_locale"));
+            }
+        }
+        if let Some(v) = obj.get("content_language") {
+            let valid = v.as_str().and_then(parse_content_language).is_some();
+            if !valid {
+                return Json(crate::api_err::err_json("INVALID_CONTENT_LANGUAGE", "invalid content_language"));
+            }
+        }
     }
     // config 写+审计+llm.json 限颔回写入 spawn_blocking。
     // 事务边界：无 DB 事务——config.json/llm.json 两文件原子写+单行 audit INSERT；闭包内纯同步。
     let v = tokio::task::spawn_blocking(move || -> serde_json::Value {
-        write_config(&body);
-        // L2 操作审计：设置保存（只记键名清单，不记值——值可能含敏感配置）
+        let mut cfg = read_config();
         let keys: Vec<String> = body.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        if let (Some(dst), Some(src)) = (cfg.as_object_mut(), body.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+            write_config(&cfg);
+        } else {
+            write_config(&body);
+        }
+        // L2 操作审计：设置保存（只记键名清单，不记值——值可能含敏感配置）
         audit("config.save", "config.json", &serde_json::json!({"keys": keys}).to_string());
         // LLM 限额同步写回 llm.json（沿旧联动）
         if let Some(limit) = body["monthly_token_limit"].as_i64() {
@@ -4120,7 +4150,7 @@ pub(crate) async fn config_post(Json(mut body): Json<serde_json::Value>) -> Json
         }
         serde_json::json!({"ok": true})
     }).await
-    .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": format!("设置保存工作线程异常: {e}")}));
+    .unwrap_or_else(|e| crate::api_err::err_json("SAVE_FAILED", format!("failed to save config: {e}")));
     Json(v)
 }
 // ── E1a迁出（保持原有行为）──

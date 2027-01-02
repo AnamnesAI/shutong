@@ -1722,8 +1722,12 @@ pub(crate) mod insights_scan_tests {
         let n: i64 = m.query_row("SELECT COUNT(*) FROM insights", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         let content: String = m.query_row("SELECT content FROM insights LIMIT 1", [], |r| r.get(0)).unwrap();
-        assert!(content.contains("矛盾声明"), "content 应含矛盾描述: {content}");
-        assert!(content.contains("\"source\":\"local\""), "应标 local 来源: {content}");
+        let parsed: serde_json::Value = serde_json::from_str(&content).expect("valid insight json");
+        assert_eq!(parsed["kind"].as_str(), Some("activity"), "kind should be canonical activity: {content}");
+        assert_eq!(parsed["metrics"]["challenges"].as_i64(), Some(1), "metrics.challenges missing: {content}");
+        assert_eq!(parsed["metrics"]["duplicates"].as_i64(), Some(1), "metrics.duplicates missing: {content}");
+        assert!(content.contains("contradiction"), "content should describe contradictions: {content}");
+        assert!(content.contains("\"source\":\"local\""), "should mark local source: {content}");
     }
 
     #[test]
@@ -1844,6 +1848,113 @@ pub(crate) mod briefing_render_tests {
         }
         assert!(md.contains("[跨域] 调度策略与缓存失效存在耦合"), "missing cross-domain LLM insight: {md}");
         assert!(md.contains("[风险] 重试队列缺少死信告警"), "missing risk LLM insight: {md}");
+    }
+
+    #[test]
+    fn briefing_render_en_covers_all_sections_without_cjk_chrome() {
+        use crate::auth::{UiLocale, briefing_render_for_locale, briefing_snapshot};
+
+        let m = Connection::open_in_memory().unwrap();
+        m.execute_batch(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT,
+               importance REAL, labels TEXT, status TEXT, created_at TEXT);
+             CREATE TABLE flags(id TEXT PRIMARY KEY, kind TEXT, mem_ids TEXT, reason TEXT,
+               status TEXT, created_at TEXT, expires_at TEXT);
+             CREATE TABLE insights(id INTEGER PRIMARY KEY, content TEXT, created_at TEXT);
+             CREATE TABLE crystals(id TEXT PRIMARY KEY);
+             CREATE TABLE audit_log(ts TEXT, user TEXT, action TEXT, target_id TEXT);",
+        )
+        .unwrap();
+        let now7 = (chrono::Local::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let now_utc_str = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        m.execute(
+            "INSERT INTO memories(id,title,content,type,importance,status,created_at)
+             VALUES('m1','Adopt bilingual briefing','English body','decision',0.9,'active',?1)",
+            [&now7],
+        )
+        .unwrap();
+        m.execute(
+            "INSERT INTO flags(id,kind,mem_ids,reason,status,created_at,expires_at)
+             VALUES('f1','duplicate','[\"m1\"]','Two memories overlap','open',?1,'')",
+            [&now7],
+        )
+        .unwrap();
+        m.execute(
+            "INSERT INTO audit_log(ts,user,action,target_id) VALUES(?1,'review_auto','auto.archive_crystal','c1')",
+            [&now_utc_str],
+        )
+        .unwrap();
+        // Legacy Chinese kinds must still normalize and render cleanly in English.
+        for (kind, ins, ev, src) in [
+            ("动态", "1 contradiction pair in last 7d", "challenges+1/duplicate+0", "local"),
+            ("跨域", "Scheduler couples with cache invalidation", "mem://a", "insight_scan"),
+            ("风险", "Retry queue lacks dead-letter alert", "mem://b", "insight_scan"),
+            ("空白", "No runbook for backup restore", "query_log", "insight_scan"),
+        ] {
+            m.execute(
+                "INSERT INTO insights(content,created_at) VALUES(?1,?2)",
+                rusqlite::params![
+                    serde_json::json!({
+                        "kind": kind,
+                        "insight": ins,
+                        "evidence": ev,
+                        "source": src,
+                    })
+                    .to_string(),
+                    now7
+                ],
+            )
+            .unwrap();
+        }
+
+        let k = Connection::open_in_memory().unwrap();
+        k.execute_batch(
+            "CREATE TABLE chunks(id INTEGER PRIMARY KEY, file TEXT, type TEXT, date TEXT);
+             CREATE TABLE ingest_anomalies(id INTEGER PRIMARY KEY, resolved_at TEXT, time TEXT);",
+        )
+        .unwrap();
+        let d1 = chrono::Local::now().format("%Y-%m-%d").to_string();
+        k.execute("INSERT INTO chunks(file,type,date) VALUES('design.md','doc',?1)", [&d1])
+            .unwrap();
+        k.execute(
+            "INSERT INTO ingest_anomalies(resolved_at,time) VALUES('',?1)",
+            [chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()],
+        )
+        .unwrap();
+
+        let md = briefing_render_for_locale(&m, &k, UiLocale::En);
+        assert!(md.starts_with("# Shutong · Working Memory Briefing (Last 7d)"), "{md}");
+        assert!(md.contains("## 🤖 System Activity (Last 7d):"), "{md}");
+        assert!(md.contains("## 🛠 Governance: Pending review 1 | Reference (auto-verifying) 0"), "{md}");
+        assert!(md.contains("- Auto-resolved: 1 in the last 7d (archive_crystal 1)"), "{md}");
+        assert!(md.contains("## 📈 Utilization (Last 30d):"), "{md}");
+        assert!(md.contains("## ⚠️ Zero-output documents in last 24h (1)"), "{md}");
+        assert!(md.contains("## ⚡ Insights (4)"), "{md}");
+        assert!(md.contains("- [activity] 1 contradiction pair in last 7d"), "{md}");
+        assert!(md.contains("- [cross_domain] Scheduler couples with cache invalidation"), "{md}");
+        assert!(md.contains("- [risk] Retry queue lacks dead-letter alert"), "{md}");
+        assert!(md.contains("- [gap] No runbook for backup restore"), "{md}");
+        assert!(md.contains("## New Corpus (Last 7d) (1)"), "{md}");
+        assert!(md.contains("## High-Importance Memories"), "{md}");
+        assert!(md.contains("[decision|0.9] Adopt bilingual briefing"), "{md}");
+
+        let has_cjk = md.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                || ('\u{3400}'..='\u{4DBF}').contains(&c)
+                || ('\u{3000}'..='\u{303F}').contains(&c)
+                || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+        });
+        assert!(!has_cjk, "English briefing chrome must contain zero CJK characters:\n{md}");
+
+        let snap = briefing_snapshot(&m, &k);
+        assert_eq!(snap.mem_new_7d, 1);
+        assert_eq!(snap.corpus_new_7d, 1);
+        assert_eq!(snap.anomaly_24h, 1);
+        assert_eq!(snap.governance.manual_total, 1);
+        assert_eq!(snap.insights.len(), 4);
+        assert_eq!(snap.insights[0].kind, "activity");
     }
 }
 

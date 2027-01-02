@@ -54,7 +54,7 @@
 `crates/shutong-client/src/mcp_tools.rs` 内的单测 `u2_schema_structure_hash_anchor` 对去除了 `description` 文本后的 53 个工具 JSON Schema（`required`、参数名、枚举值、类型、`example`）计算确定性哈希，用于防止无意破坏工具调用契约：
 
 - 当前 `u2::STRUCT_HASH`：**`0x86242248bd2eac38`**
-- 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,400、`fs_find` ≤ 900、`remember` ≤ 1,000、`search_sessions` ≤ 1,050），53 个工具总计不超过预设预算上限。
+- 长度约束：默认单工具 `inputSchema` ≤ 650 字符（特例：`search_work_memory` ≤ 1,550、`fs_find` ≤ 1,000、`remember` ≤ 1,100、`search_sessions` ≤ 1,150），53 个工具总计不超过预设预算上限 `18,500`（英文工具与参数描述）。
 
 ---
 

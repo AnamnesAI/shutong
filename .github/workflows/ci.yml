@@ -66,6 +66,9 @@ jobs:
       - name: Run release check tests
         run: python3 -I -B scripts/release_check_test.py
 
+      - name: Check backend i18n guard
+        run: python3 -B scripts/check_i18n_backend.py && python3 -I -B scripts/check_i18n_backend_test.py
+
       - name: Check API inventory is up to date
         run: |
           python3 -B scripts/gen_api_inventory.py

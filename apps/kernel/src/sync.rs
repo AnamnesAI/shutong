@@ -32,6 +32,20 @@ pub(crate) fn spaces_ensure_sharing(conn: &Connection) {
         "ALTER TABLE spaces ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;"); }
 }
 
+pub(crate) fn spaces_ensure_language(conn: &Connection) {
+    let has_tbl: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('spaces')",
+        [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
+    if has_tbl == 0 { return; }
+    let has: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('spaces') WHERE name='language'",
+        [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
+    if has == 0 {
+        let _ = conn.execute_batch(
+            "ALTER TABLE spaces ADD COLUMN language TEXT NOT NULL DEFAULT '';");
+    }
+}
+
 pub(crate) fn space_sharing(conn: &Connection, space: &str) -> String {
     conn.query_row("SELECT sharing FROM spaces WHERE id=?", [space], |r| r.get(0))
         .unwrap_or_else(|_| "strict".into())
@@ -108,6 +122,7 @@ pub(crate) async fn storage_stats_api() -> Json<serde_json::Value> {
 /// crystals 无空间归属（全局结晶）不计数；files/chunks 按 chunks.space_id。
 pub(crate) fn spaces_stats_core(mem: &Connection, kernel: &Connection) -> Vec<serde_json::Value> {
     spaces_ensure_sharing(mem);
+    spaces_ensure_language(mem);
     let mut out = vec![];
     let Ok(rows) = mem.prepare(
         "SELECT id,name,COALESCE(sharing,'strict'),COALESCE(archived,0),created_at FROM spaces ORDER BY created_at")

@@ -1513,7 +1513,9 @@ pub(crate) fn query_kg_edges(conn: &Connection, entity: &str, as_of: Option<&str
 pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,String>>)
     -> Json<serde_json::Value> {
     let entity = q.get("entity").map(|s| s.trim()).unwrap_or_default().to_string();
-    if entity.is_empty() { return Json(serde_json::json!({"error": "entity 必填"})); }
+    if entity.is_empty() {
+        return Json(crate::api_err::err_json("ENTITY_REQUIRED", "entity is required"));
+    }
     let as_of = q.get("as_of").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let res = tokio::task::spawn_blocking(move || {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -1521,7 +1523,7 @@ pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<s
             Ok(c) => c,
             Err(e) => {
                 log_event("warn", "kg_edges", &format!("failed to open kernel.db read-only: {e}"));
-                return serde_json::json!({"error": "failed to open kernel database"});
+                return crate::api_err::err_json("DB_OPEN_FAILED", "failed to open kernel database");
             }
         };
         conn.execute_batch("PRAGMA busy_timeout=5000;").ok();
@@ -1530,7 +1532,7 @@ pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<s
     .await
     .unwrap_or_else(|e| {
         log_event("warn", "kg_edges", &format!("kg_edges task failed: {e}"));
-        serde_json::json!({"error": "failed to query kg edges"})
+        crate::api_err::err_json("TASK_FAILED", "failed to query kg edges")
     });
     Json(res)
 }
@@ -1543,12 +1545,13 @@ pub(crate) async fn kg_invalidate_api(axum::extract::Json(body): axum::extract::
         body["type"].as_str().unwrap_or("").trim().to_string());
     let reason = body["reason"].as_str().unwrap_or("").trim().to_string();
     if a.is_empty() || b.is_empty() || t.is_empty() {
-        return Json(serde_json::json!({"error": "a/b/type 必填"}));
+        return Json(crate::api_err::err_json("INVALID_EDGE_KEY", "a, b, and type are required"));
     }
     let confirm = body["confirm"].as_bool().unwrap_or(false);
     if !confirm {
-        return Json(serde_json::json!({"error": "需两段式确认（confirm=true）",
-            "preview": format!("{a} -{t}- {b} 将被标记失效（不删除）")}));
+        let mut resp = crate::api_err::err_json("CONFIRM_REQUIRED", "confirmation required (confirm=true)");
+        resp["preview"] = serde_json::json!(format!("{a} -{t}- {b} will be marked invalid (not deleted)"));
+        return Json(resp);
     }
     Json(kg_invalidate(&a, &b, &t, &reason, "ui"))
 }
@@ -1616,10 +1619,9 @@ async fn do_graph_insight() -> Result<serde_json::Value, String> {
         ctx.push_str(&format!("强关系: {}\n", rels.join("; ")));
     }
     if ctx.trim().is_empty() { return Ok(serde_json::json!([])); }
+    let sys = crate::prompts::prompt_for_space(crate::prompts::GRAPH_INSIGHT_SYS, None, None);
     let content = llm_chat(
-        "你是图谱洞察发现器。分析工作知识图谱结构，发现非显而易见的关联和模式（跨域连接/集中风险/知识空白）。\
-         每条洞察引用具体实体名（2-4个）。输出JSON数组：\
-         [{\"title\":\"标题\",\"insight\":\"一段话\",\"entities\":[\"实体1\",\"实体2\"]}]，最多3条。",
+        &sys,
         &format!("图谱结构：\n{}", head_chars(&ctx, 3000)), 1600).await?;
     let parsed = extract_json(&content).ok_or_else(|| format!("LLM 输出非 JSON: {}", head_chars(&content, 80)))?;
     let arr = parsed.as_array().cloned().unwrap_or_default();

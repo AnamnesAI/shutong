@@ -15,6 +15,7 @@
 use serde_json::{json, Value};
 
 use crate::Args;
+use crate::i18n::{is_zh, t};
 use crate::{die, pretty};
 
 /// 统一数据根解析（与内核 shutong_home::data_paths 同口径）：
@@ -55,13 +56,25 @@ fn kc_available() -> bool {
 /// 既有文件降级（secret_store 落明文+stderr 告警，与 ST_VAULT=0 环境同路径）
 #[cfg(unix)]
 fn kc_put(account: &str, value: &str) -> Result<(), String> {
-    if !kc_available() { return Err("无钥匙串（非 macOS 或隔离域声明）".into()); }
+    if !kc_available() {
+        return Err(t(
+            "Keychain unavailable (non-macOS or isolated ST_HOME)",
+            "无钥匙串（非 macOS 或隔离域声明）",
+        )
+        .into());
+    }
     let out = std::process::Command::new("security")
         .args(["add-generic-password", "-U",
             "-s", "com.shutong.desktop", "-a", account, "-w", value])
         .output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(format!("keychain 写失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.trim();
+        return Err(if is_zh() {
+            format!("keychain 写失败: {msg}")
+        } else {
+            format!("keychain write failed: {msg}")
+        });
     }
     Ok(())
 }
@@ -69,7 +82,11 @@ fn kc_put(account: &str, value: &str) -> Result<(), String> {
 /// kc_put 的 Windows 形态（无钥匙串，恒 Err → 文件明文降级+告警）
 #[cfg(windows)]
 fn kc_put(_account: &str, _value: &str) -> Result<(), String> {
-    Err("Windows 无钥匙串（tokens.json 保留明文）".into())
+    Err(t(
+        "No keychain on Windows (tokens.json retains plaintext)",
+        "Windows 无钥匙串（tokens.json 保留明文）",
+    )
+    .into())
 }
 
 /// 读钥匙串（内核 kc_get 同款；未命中/无钥匙串环境返回 None）。
@@ -106,7 +123,11 @@ fn secret_store(field: &str, value: &str) -> String {
     match kc_put(&account, value) {
         Ok(()) => format!("kc:{account}"),
         Err(e) => {
-            eprintln!("⚠️ {field} 无法入钥匙串（tokens.json 保留明文）: {e}");
+            if is_zh() {
+                eprintln!("⚠️ {field} 无法入钥匙串（tokens.json 保留明文）: {e}");
+            } else {
+                eprintln!("⚠️ {field} could not be stored in keychain (tokens.json retains plaintext): {e}");
+            }
             value.to_string()
         }
     }
@@ -190,11 +211,22 @@ pub(crate) fn doctor_parse_accounts(dump: &str) -> Vec<String> {
 /// issue_cli_token st_+36=39、实测 sync 令牌 35 字符、Cloudflare tunnel ≥40——
 /// 全部 ≥30（矩阵测试钉死）。启发式只作「疑似」标记，最终以 已确认为准。
 pub(crate) fn doctor_suspicion(value: &str) -> Option<&'static str> {
-    let t = value.trim();
-    if t.is_empty() { return Some("空值（异常形态）") }
-    if t.starts_with("k_") { return Some("k_ 前缀（测试造数形态）") }
-    if t.starts_with("FAKE") { return Some("FAKE 前缀（测试造数形态）") }
-    if t.chars().count() < 30 { return Some("长度 <30（真实令牌 35+ 字符）") }
+    let t_str = value.trim();
+    if t_str.is_empty() {
+        return Some(t("empty value (abnormal)", "空值（异常形态）"));
+    }
+    if t_str.starts_with("k_") {
+        return Some(t("k_ prefix (test fixture)", "k_ 前缀（测试造数形态）"));
+    }
+    if t_str.starts_with("FAKE") {
+        return Some(t("FAKE prefix (test fixture)", "FAKE 前缀（测试造数形态）"));
+    }
+    if t_str.chars().count() < 30 {
+        return Some(t(
+            "length <30 (real tokens are 35+ chars)",
+            "长度 <30（真实令牌 35+ 字符）",
+        ));
+    }
     None
 }
 
@@ -202,8 +234,19 @@ pub(crate) fn doctor_suspicion(value: &str) -> Option<&'static str> {
 /// 输出绝不出现完整凭据）
 pub(crate) fn doctor_mask(value: &str) -> String {
     let n = value.chars().count();
-    if n <= 6 { return format!("（{n} 字符，过短不展示）") }
-    format!("{}…（{n} 字符）", value.chars().take(6).collect::<String>())
+    if n <= 6 {
+        return if is_zh() {
+            format!("（{n} 字符，过短不展示）")
+        } else {
+            format!("({n} chars, too short to display)")
+        };
+    }
+    let prefix: String = value.chars().take(6).collect();
+    if is_zh() {
+        format!("{prefix}…（{n} 字符）")
+    } else {
+        format!("{prefix}... ({n} chars)")
+    }
 }
 
 /// 有界读取钥匙串值（security find -w；3s 超时借线程——内核 kc_get 同款，
@@ -229,37 +272,85 @@ fn doctor_read_value(account: &str) -> Option<String> {
 /// 用于形态判定且输出经掩码——本命令不写/不删任何条目。
 fn doctor_keychain_cmd() {
     if !cfg!(target_os = "macos") {
-        die("doctor-keychain 仅 macOS（登录钥匙串）可用");
+        die(t(
+            "doctor-keychain is only available on macOS (login keychain)",
+            "doctor-keychain 仅 macOS（登录钥匙串）可用",
+        ));
     }
     let dump = match std::process::Command::new("security").arg("dump-keychain").output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => die("security dump-keychain 执行失败——无法只读枚举钥匙串属性"),
+        _ => die(t(
+            "security dump-keychain failed — cannot enumerate keychain attributes read-only",
+            "security dump-keychain 执行失败——无法只读枚举钥匙串属性",
+        )),
     };
     let accounts = doctor_parse_accounts(&dump);
     if accounts.is_empty() {
-        println!("钥匙串中未发现 shutong 条目（服务 com.shutong.desktop）");
+        println!(
+            "{}",
+            t(
+                "No shutong entries found in keychain (service com.shutong.desktop)",
+                "钥匙串中未发现 shutong 条目（服务 com.shutong.desktop）",
+            )
+        );
         return;
     }
-    println!("shutong 钥匙串条目（服务 com.shutong.desktop，共 {} 个）——只读诊断，不写不删：\n",
-        accounts.len());
+    if is_zh() {
+        println!(
+            "shutong 钥匙串条目（服务 com.shutong.desktop，共 {} 个）——只读诊断，不写不删：\n",
+            accounts.len()
+        );
+    } else {
+        println!(
+            "shutong keychain entries (service com.shutong.desktop, {} total) — read-only diagnostic:\n",
+            accounts.len()
+        );
+    }
     let mut suspect = 0usize;
     for acc in &accounts {
         match doctor_read_value(acc) {
             Some(v) => {
                 let flag = match doctor_suspicion(&v) {
-                    Some(r) => { suspect += 1; format!("⚠️ 疑似测试假值（{r}）") }
-                    None => "正常形态".to_string()
+                    Some(r) => {
+                        suspect += 1;
+                        if is_zh() {
+                            format!("⚠️ 疑似测试假值（{r}）")
+                        } else {
+                            format!("⚠️ Suspected test fixture ({r})")
+                        }
+                    }
+                    None => t("normal", "正常形态").to_string(),
                 };
-                println!("  {:<28} 值 {}  {flag}", acc, doctor_mask(&v));
+                if is_zh() {
+                    println!("  {:<28} 值 {}  {flag}", acc, doctor_mask(&v));
+                } else {
+                    println!("  {:<28} value {}  {flag}", acc, doctor_mask(&v));
+                }
             }
-            None => println!("  {:<28} 值不可读（ACL 拒绝/3s 超时）——无法判定", acc),
+            None => {
+                if is_zh() {
+                    println!("  {:<28} 值不可读（ACL 拒绝/3s 超时）——无法判定", acc);
+                } else {
+                    println!("  {:<28} value unreadable (ACL denied / 3s timeout) — cannot classify", acc);
+                }
+            }
         }
     }
-    println!("\n共 {} 个条目，其中 {suspect} 个疑似测试假值。", accounts.len());
+    if is_zh() {
+        println!("\n共 {} 个条目，其中 {suspect} 个疑似测试假值。", accounts.len());
+    } else {
+        println!("\nTotal {} entries, {suspect} suspected test fixtures.", accounts.len());
+    }
     if suspect > 0 {
-        println!("清理须 owner 逐条人工确认后执行（本命令绝不自动删，误删真实凭据=生产事故）：");
-        println!("  security delete-generic-password -s com.shutong.desktop -a <账户名>");
-        println!("（后续黑盒测试请先 source scripts/blackbox_env.sh——隔离环境标准化，不再产生新污染）");
+        if is_zh() {
+            println!("清理须 owner 逐条人工确认后执行（本命令绝不自动删，误删真实凭据=生产事故）：");
+            println!("  security delete-generic-password -s com.shutong.desktop -a <账户名>");
+            println!("（后续黑盒测试请先 source scripts/blackbox_env.sh——隔离环境标准化，不再产生新污染）");
+        } else {
+            println!("Cleanup must be confirmed manually item by item by the owner (never auto-deleted):");
+            println!("  security delete-generic-password -s com.shutong.desktop -a <account>");
+            println!("(For future black-box tests, run `source scripts/blackbox_env.sh` first to isolate env)");
+        }
     }
 }
 
@@ -375,7 +466,13 @@ fn lock_tokens(path: &std::path::Path) -> Option<std::fs::File> {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        eprintln!("⚠️ tokens.json 锁占用超 5s，继续无锁写入（rename 原子性兜底）");
+        eprintln!(
+            "{}",
+            t(
+                "⚠️ tokens.json lock held >5s, proceeding with unlocked write (atomic rename fallback)",
+                "⚠️ tokens.json 锁占用超 5s，继续无锁写入（rename 原子性兜底）",
+            )
+        );
         Some(f)
     }
     #[cfg(not(any(unix, windows)))]
@@ -417,7 +514,13 @@ fn lock_tokens(path: &std::path::Path) -> Option<std::fs::File> {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        eprintln!("⚠️ tokens.json 锁占用超 5s，继续无锁写入（rename 原子性兜底）");
+        eprintln!(
+            "{}",
+            t(
+                "⚠️ tokens.json lock held >5s, proceeding with unlocked write (atomic rename fallback)",
+                "⚠️ tokens.json 锁占用超 5s，继续无锁写入（rename 原子性兜底）",
+            )
+        );
         Some(f)
     }
 }
@@ -427,16 +530,30 @@ pub(crate) fn token_cmd(a: &Args) {
     // 远程薄客户端形态守卫——本命令只触本机 tokens.json，远端内核永远
     // 看不到新增令牌（后续必 401），list 则把「本机无凭据」误报成「0 个令牌」
     if crate::client::remote_client_mode() {
-        die("token 管理须在书童主机端执行（当前为远程薄客户端形态，本机令牌对远端内核无效）——请在主机上运行，或用书童 App 设置→root 账号与凭据");
+        die(t(
+            "Token management must run on the Shutong host (current mode is remote thin-client; local tokens are not recognized by the remote kernel) — run on the host or use Shutong App Settings -> Root Account & Credentials",
+            "token 管理须在书童主机端执行（当前为远程薄客户端形态，本机令牌对远端内核无效）——请在主机上运行，或用书童 App 设置→root 账号与凭据",
+        ));
     }
     let path = tokens_file();
     match a.pos(0) {
         "add" => {
             let user = a.pos(1);
-            if user.is_empty() { die("用法: st-cli token add <用户名> [--admin|--viewer] [--spaces sp_a,default]"); }
+            if user.is_empty() {
+                die(t(
+                    "Usage: st-cli token add <username> [--admin|--viewer] [--spaces sp_a,default]",
+                    "用法: st-cli token add <用户名> [--admin|--viewer] [--spaces sp_a,default]",
+                ));
+            }
             let mut buf = [0u8; 18];
             // 原裸读 /dev/urandom 改 getrandom 跨平台（失败仍 die，语义同）
-            getrandom::fill(&mut buf).unwrap_or_else(|e| die(&format!("随机数失败: {e}")));
+            getrandom::fill(&mut buf).unwrap_or_else(|e| {
+                die(&if is_zh() {
+                    format!("随机数失败: {e}")
+                } else {
+                    format!("RNG failed: {e}")
+                })
+            });
             // 生成统一走 issue_cli_token（st_ 前缀不变式，测试钉死）
             let tok = issue_cli_token(&buf);
             let role = if a.flag("admin") { "admin" }
@@ -447,7 +564,12 @@ pub(crate) fn token_cmd(a: &Args) {
             if let Some(list) = a.opt("spaces") {
                 let spaces: Vec<&str> = list.split(',').map(str::trim)
                     .filter(|s| !s.is_empty()).collect();
-                if spaces.is_empty() { die("--spaces 格式: sp_a,default（逗号分隔）"); }
+                if spaces.is_empty() {
+                    die(t(
+                        "--spaces format: sp_a,default (comma-separated)",
+                        "--spaces 格式: sp_a,default（逗号分隔）",
+                    ));
+                }
                 ent["spaces"] = json!(spaces);
             }
             // 读改写全程持锁。v2 信封追加 entry（materialize 只认 entries，旧实现
@@ -462,7 +584,11 @@ pub(crate) fn token_cmd(a: &Args) {
                 TokensForm::Flat(mut m) => { m[&tok] = ent; m }
             };
             save_tokens(&path, &out).unwrap_or_else(|e| die(&e));
-            println!("已创建 {role} 令牌：{user}\n{tok}");
+            if is_zh() {
+                println!("已创建 {role} 令牌：{user}\n{tok}");
+            } else {
+                println!("Created {role} token for {user}:\n{tok}");
+            }
         }
         "list" => {
             let form = parse_tokens(&std::fs::read_to_string(&path).unwrap_or_default());
@@ -473,19 +599,31 @@ pub(crate) fn token_cmd(a: &Args) {
                 TokensForm::Flat(m) => m.as_object().map(|o| o.iter()
                     .map(|(t, ent)| (mask_kc(t), ent)).collect()).unwrap_or_default(),
             };
-            for (t, v) in &rows {
+            for (tok_mask, v) in &rows {
                 let spaces = v["spaces"].as_array().map(|a| a.iter()
                     .filter_map(|s| s.as_str()).collect::<Vec<_>>().join(","))
-                    .unwrap_or_else(|| if v["role"] == "admin" { "（全空间）".into() } else { "default".into() });
-                println!("{}  {}  ({})  空间: {}",
-                    t, v["user"].as_str().unwrap_or(""), v["role"].as_str().unwrap_or(""), spaces);
+                    .unwrap_or_else(|| if v["role"] == "admin" { t("(all spaces)", "（全空间）").into() } else { "default".into() });
+                if is_zh() {
+                    println!("{}  {}  ({})  空间: {}",
+                        tok_mask, v["user"].as_str().unwrap_or(""), v["role"].as_str().unwrap_or(""), spaces);
+                } else {
+                    println!("{}  {}  ({})  spaces: {}",
+                        tok_mask, v["user"].as_str().unwrap_or(""), v["role"].as_str().unwrap_or(""), spaces);
+                }
             }
-            println!("共 {} 个令牌（{}）", rows.len(), path.display());
+            if is_zh() {
+                println!("共 {} 个令牌（{}）", rows.len(), path.display());
+            } else {
+                println!("Total {} token(s) ({})", rows.len(), path.display());
+            }
         }
         // 钥匙串污染只读诊断（黑盒凭据污染善后层）——只列不删，
         // 清理须 owner 人工确认；详见 doctor_keychain_cmd 注释
         "doctor-keychain" => doctor_keychain_cmd(),
-        _ => die("用法: st-cli token add|list|doctor-keychain"),
+        _ => die(t(
+            "Usage: st-cli token add|list|doctor-keychain",
+            "用法: st-cli token add|list|doctor-keychain",
+        )),
     }
 }
 
@@ -903,16 +1041,18 @@ attributes:
     fn g1_doctor_mask_never_reveals_full_value() {
         let long = "SUPER_SECRET_TOKEN_0123456789abcdef";
         let m = doctor_mask(long);
-        assert!(m.starts_with("SUPER_…"), "只露前 6 字符: {m}");
+        assert!(m.starts_with("SUPER_"), "只露前 6 字符: {m}");
         assert!(!m.contains(long), "完整凭据绝不出现: {m}");
-        assert!(m.contains("35 字符"), "带总长供形态判定: {m}");
+        assert!(m.contains("35"), "带总长供形态判定: {m}");
         // 短值（≤6）整体隐藏——露 6 字符=全泄
         let short = "abc";
         let ms = doctor_mask(short);
         assert!(!ms.contains(short), "过短值整体隐藏: {ms}");
-        assert!(ms.contains("3 字符"));
-        assert_eq!(doctor_mask("abcdef"), "（6 字符，过短不展示）", "恰 6 字符=整体隐藏边界");
+        assert!(ms.contains('3'));
+        let masked = doctor_mask("abcdef");
+        assert!(!masked.contains("abcdef"), "恰 6 字符=整体隐藏边界: {masked}");
+        assert!(masked.contains('6'), "掩码须保留长度信息: {masked}");
         let seven = doctor_mask("abcdefg");
-        assert!(seven.starts_with("abcdef…") && !seven.contains("abcdefg"), "7 字符起露头 6");
+        assert!(seven.starts_with("abcdef") && !seven.contains("abcdefg"), "7 字符起露头 6");
     }
 }

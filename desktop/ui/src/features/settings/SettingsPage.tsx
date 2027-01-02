@@ -35,7 +35,7 @@ const presetLabel=(p:typeof CLOUD_PRESETS[number])=>p.labelKey?t(p.labelKey):(p.
 const presetOf=(o:Option)=>CLOUD_PRESETS.find(p=>p.base_url&&p.base_url===o.base_url)||CLOUD_PRESETS.find(p=>p.format===o.format&&p.base_url==='')
 type Slot={label:string;desc:string;current:string;options:Record<string,Option>;route_mode?:'cloud'|'local';failover_enabled?:boolean;cloud_order?:string[];background_model?:string}
 type TokenLimits={day?:number;week?:number;month?:number}
-type Config={extraction?:{max_per_doc?:number;auto_accept?:number};flags_expire_days?:number;ontology_extra_words?:string[];monthly_token_limit?:number;llm_max_concurrency?:number;token_limits?:TokenLimits;token_price_per_m?:number;automatic_daily_tokens?:number;crystal_run_tokens?:number;agent_run_tokens?:number;distill_per_round?:number;distill_daily_tokens?:number;review_auto_per_round?:number;aging_per_round?:number;wiki_per_round?:number;followup_per_round?:number;_quota?:Row}
+type Config={ui_locale?:string;content_language?:string;extraction?:{max_per_doc?:number;auto_accept?:number};flags_expire_days?:number;ontology_extra_words?:string[];monthly_token_limit?:number;llm_max_concurrency?:number;token_limits?:TokenLimits;token_price_per_m?:number;automatic_daily_tokens?:number;crystal_run_tokens?:number;agent_run_tokens?:number;distill_per_round?:number;distill_daily_tokens?:number;review_auto_per_round?:number;aging_per_round?:number;wiki_per_round?:number;followup_per_round?:number;_quota?:Row}
 
 function completeSlots(input:Record<string,Slot>):Record<string,Slot> {
   const out={...input}
@@ -341,7 +341,7 @@ export function SettingsPage({ initialSection = 'intel', sectionKey = 0 }: { ini
     const steps = {
       intel: { label:t('settings.stepIntel'), run:()=>apiPost('/api/intelligence',Object.fromEntries(Object.entries(intel).map(([k,v])=>[k,v.value]))) },
       slots: { label:t('settings.stepSlots'), run:()=>apiPost('/api/model_slots_save',slots) },
-      cfg: { label:t('settings.stepConfig'), run:()=>apiPost('/api/config',cfg) },
+      cfg: { label:t('settings.stepConfig'), run:()=>apiPost('/api/config',{...cfg,ui_locale:cfg.ui_locale??locale}) },
     }
     let done=0
     for(const key of changed){
@@ -401,8 +401,16 @@ export function SettingsPage({ initialSection = 'intel', sectionKey = 0 }: { ini
                 <SegmentedTabs<'en' | 'zh-CN'>
                   size="xs"
                   value={locale}
-                  onChange={setLocale}
+                  onChange={next => { setLocale(next); patchCfg('ui_locale', next) }}
                   options={[['en', t('settings.langEn')], ['zh-CN', t('settings.langZh')]]}
+                />
+              </SettingRow>
+              <SettingRow title={t('settings.contentLangTitle')} description={t('settings.contentLangDesc')}>
+                <SegmentedTabs<'auto' | 'en' | 'zh-CN'>
+                  size="xs"
+                  value={cfg.content_language === 'en' ? 'en' : (cfg.content_language && /^zh/i.test(cfg.content_language) ? 'zh-CN' : 'auto')}
+                  onChange={v => patchCfg('content_language', v)}
+                  options={[['auto', t('settings.contentLangAuto')], ['en', t('settings.langEn')], ['zh-CN', t('settings.langZh')]]}
                 />
               </SettingRow>
             </SectionBlock>

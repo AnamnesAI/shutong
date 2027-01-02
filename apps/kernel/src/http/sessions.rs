@@ -85,7 +85,10 @@ pub(crate) async fn session_autoimport_api(headers: axum::http::HeaderMap, uri: 
     if !["zcode", "claude_code", "openclaw", "codex", "antigravity", "cindy", "opencode", "gemini_cli", "cursor"]
         .contains(&tool.as_str())
     {
-        return axum::Json(serde_json::json!({"ok": false, "error": format!("不支持的工具: {tool}")}));
+        return axum::Json(crate::api_err::err_json(
+            "UNSUPPORTED_TOOL",
+            format!("unsupported tool: {tool}"),
+        ));
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let req_cwd = q
@@ -135,7 +138,7 @@ pub(crate) async fn session_autoimport_api(headers: axum::http::HeaderMap, uri: 
              "extraction": "deferred"}))
         }
         Ok(Err(err_json)) => axum::Json(err_json),
-        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        Err(e) => axum::Json(crate::api_err::err_json("TASK_FAILED", e.to_string())),
     }
 }
 
@@ -196,7 +199,7 @@ pub(crate) async fn session_upload_api(headers: axum::http::HeaderMap, uri: axum
     let empty = vec![];
     let messages = body["messages"].as_array().unwrap_or(&empty).clone();
     if messages.is_empty() {
-        return axum::Json(serde_json::json!({"ok": false, "error": "messages 为空"}));
+        return axum::Json(crate::api_err::err_json("MESSAGES_REQUIRED", "messages is required"));
     }
     // 空间闸置于模型检查前（纯参数校验先于环境检查，add_document 先例）——
     // 越权 space 在无嵌入模型环境亦可判（crit3_write_document 同款锚）；
@@ -205,16 +208,20 @@ pub(crate) async fn session_upload_api(headers: axum::http::HeaderMap, uri: axum
     //（无模型环境亦可判），闸序不动既有 i4 空间闸锚（2 条越权请求仍先报空间越权）。
     let space = match session_write_space(&headers, &uri, &body) {
         Ok(s) => s,
-        Err(e) => return axum::Json(serde_json::json!({"ok": false, "error": e})),
+        Err(e) => return axum::Json(crate::api_err::err_json("SPACE_FORBIDDEN", e)),
     };
     let n_msgs_gate = messages.len();
     if n_msgs_gate < 3 {
-        return axum::Json(serde_json::json!({"ok": false, "error": format!(
-            "会话消息不足：入库须 ≥3 条消息（当前 {n_msgs_gate} 条）")}));
+        return axum::Json(crate::api_err::err_json(
+            "MESSAGES_TOO_FEW",
+            format!("at least 3 messages are required (got {n_msgs_gate})"),
+        ));
     }
     if n_msgs_gate > 50 {
-        return axum::Json(serde_json::json!({"ok": false, "error": format!(
-            "会话消息超限：入库上限 50 条（当前 {n_msgs_gate} 条），请拆分上传")}));
+        return axum::Json(crate::api_err::err_json(
+            "MESSAGES_TOO_MANY",
+            format!("at most 50 messages are allowed per upload (got {n_msgs_gate})"),
+        ));
     }
     // 脱敏观测：不记录原始 User-Agent、原始 session_id、文件名或私人路径
     let ua_state = session_upload_ua(&headers);
@@ -252,7 +259,7 @@ pub(crate) async fn session_upload_api(headers: axum::http::HeaderMap, uri: axum
              "extraction": "deferred"}))
         }
         Ok(Err(e)) => axum::Json(serde_json::json!({"ok": false, "error": e})),
-        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        Err(e) => axum::Json(crate::api_err::err_json("TASK_FAILED", e.to_string())),
     }
 }
 
@@ -318,7 +325,7 @@ pub(crate) async fn session_import_api(headers: axum::http::HeaderMap, uri: axum
              "extraction": "deferred"}))
         }
         Ok(Err(e)) => axum::Json(serde_json::json!({"ok": false, "error": e})),
-        Err(e) => axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        Err(e) => axum::Json(crate::api_err::err_json("TASK_FAILED", e.to_string())),
     }
 }
 
@@ -335,13 +342,13 @@ pub(crate) async fn sessions_import_batch_api(
         }));
     }
     let Some(arr) = body["items"].as_array() else {
-        return axum::Json(serde_json::json!({"ok": false, "error": "缺少 items 数组"}));
+        return axum::Json(crate::api_err::err_json("ITEMS_REQUIRED", "items array is required"));
     };
     if arr.is_empty() || arr.len() > 50 {
-        return axum::Json(serde_json::json!({
-            "ok": false,
-            "error": format!("items 数量须在 1..=50 之间（当前 {} 条）", arr.len())
-        }));
+        return axum::Json(crate::api_err::err_json(
+            "ITEMS_OUT_OF_RANGE",
+            format!("items count must be between 1 and 50 (got {})", arr.len()),
+        ));
     }
     let items: Vec<(String, String)> = arr
         .iter()
@@ -723,10 +730,10 @@ pub(crate) async fn handoff_emit_api(
 
     match res {
         Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
-        Ok(Err((st, e))) => (st, axum::Json(serde_json::json!({"ok": false, "error": e}))).into_response(),
+        Ok(Err((st, e))) => (st, axum::Json(crate::api_err::err_json("HANDOFF_FAILED", e))).into_response(),
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"ok": false, "error": format!("handoff emit worker error: {e}")})),
+            axum::Json(crate::api_err::err_json("TASK_FAILED", format!("handoff emit worker error: {e}"))),
         )
             .into_response(),
     }
@@ -752,12 +759,12 @@ pub(crate) async fn handoff_claim_api(
         Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
         Ok(Err(e)) => (
             axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"ok": false, "error": e})),
+            axum::Json(crate::api_err::err_json("HANDOFF_CLAIM_FAILED", e)),
         )
             .into_response(),
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"ok": false, "error": format!("handoff claim worker error: {e}")})),
+            axum::Json(crate::api_err::err_json("TASK_FAILED", format!("handoff claim worker error: {e}"))),
         )
             .into_response(),
     }

@@ -25,7 +25,9 @@ fn recall_triggered(prompt: &str) -> bool {
 /// Smart hook recall trigger: combines bilingual keywords with deterministic code/error/entity signals.
 fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
     const EN: &[&str] = &["previous", "prior", "history", "remember", "remind", "decision", "decided",
-        "regression", "release", "connector", "sync", "hook", "thread", "memory", "context", "incident", "review"];
+        "regression", "release", "connector", "sync", "hook", "thread", "memory", "context", "incident", "review",
+        "rollback", "migration", "idempotent", "isolation", "schema", "postmortem", "architecture", "auth"];
+    const EN_PHRASES: &[&str] = &["circuit breaker", "rate limit"];
     const ZH: &[&str] = &["记得", "记忆", "以前", "之前", "历史", "上次", "上回", "早先", "先前",
         "老规矩", "规则", "事故", "复盘", "评审", "回顾", "教训", "踩过", "惯例", "约定",
         "发版", "发布", "查一下", "查下", "架构",
@@ -46,7 +48,11 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
         let after_ok = lp[i + len..].chars().next().map_or(true, |c| !c.is_ascii_alphanumeric());
         before_ok && after_ok
     };
-    if EN.iter().any(|k| lp.match_indices(k).any(|(i, _)| word_at(i, k.len()))) {
+    let is_generic_diff_qa = lp.starts_with("what is the difference between ")
+        || lp.starts_with("explain the difference between ");
+    if !is_generic_diff_qa
+        && EN.iter().chain(EN_PHRASES.iter()).any(|k| lp.match_indices(k).any(|(i, _)| word_at(i, k.len())))
+    {
         return true;
     }
     // Engineering & diagnostic signals: file paths/extensions, error prefixes, tickets, snake_case/CamelCase.
@@ -237,21 +243,64 @@ fn merge_hook_entities(cached: Vec<String>, env_raw: &str) -> Vec<String> {
     out
 }
 
-fn format_handoff_banner(handoff: &Value) -> String {
+fn is_zh_lang_tag(raw: &str) -> bool {
+    let l = raw.trim().to_ascii_lowercase();
+    l == "zh" || l.starts_with("zh-") || l.starts_with("zh_") || l.starts_with("zh.")
+}
+
+fn hook_is_zh() -> bool {
+    let st_lang = std::env::var("ST_LANG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(tag) = st_lang {
+        return is_zh_lang_tag(&tag);
+    }
+    let cfg_path = shutong_home::resolve_data_paths_current().config_file;
+    if let Ok(raw) = std::fs::read_to_string(cfg_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(loc) = v.get("ui_locale").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                return is_zh_lang_tag(loc);
+            }
+        }
+    }
+    let lc = std::env::var("LC_ALL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("LANG")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    matches!(lc, Some(ref tag) if is_zh_lang_tag(tag))
+}
+
+fn format_handoff_banner_lang(handoff: &Value, zh: bool) -> String {
     let payload = handoff["payload_md"].as_str().unwrap_or("").trim();
     if payload.is_empty() {
         return String::new();
     }
     let from_tool = handoff["from_tool"].as_str().unwrap_or("unknown");
     let clipped: String = payload.chars().take(1800).collect();
-    format!("🤝 自动交接上下文（来自 `{from_tool}`，已一次性认领）：\n{clipped}")
+    if zh {
+        format!("🤝 自动交接上下文（来自 `{from_tool}`，已一次性认领）：\n{clipped}")
+    } else {
+        format!("🤝 Auto-handoff context (from `{from_tool}`, claimed once):\n{clipped}")
+    }
 }
 
 fn clamp_chars(text: &str, n: usize) -> String { text.chars().take(n).collect() }
 
 /// 召回注入正文（ 双形态）：chunk 命中 → 「- 文件（日期）: 摘要450字」；
 /// memory 命中 → 「- 记忆·标题（日期）: 摘要450字」；每条命中最多带 2 行联想 related[]
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_recall_context(hits: &[Value]) -> String {
+    format_recall_context_lang(hits, true)
+}
+
+fn format_recall_context_lang(hits: &[Value], zh: bool) -> String {
     let mut lines: Vec<String> = vec![];
     for h in hits.iter().take(5) {
         let text: String = h["text"].as_str().unwrap_or("").split_whitespace()
@@ -259,15 +308,25 @@ fn format_recall_context(hits: &[Value]) -> String {
         let text = clamp_chars(text.trim(), 450);
         if text.is_empty() { continue; }
         let line = if h["kind"].as_str() == Some("memory") {
-            let title = h["title"].as_str().unwrap_or("记忆");
+            let title = h["title"].as_str().unwrap_or(if zh { "记忆" } else { "Memory" });
             let date = h["date"].as_str().unwrap_or("");
-            if date.is_empty() { format!("- 记忆·{title}: {text}") }
-            else { format!("- 记忆·{title}（{date}）: {text}") }
+            if zh {
+                if date.is_empty() { format!("- 记忆·{title}: {text}") }
+                else { format!("- 记忆·{title}（{date}）: {text}") }
+            } else {
+                if date.is_empty() { format!("- Memory · {title}: {text}") }
+                else { format!("- Memory · {title} ({date}): {text}") }
+            }
         } else {
-            let file = h["file"].as_str().unwrap_or("记忆");
+            let file = h["file"].as_str().unwrap_or(if zh { "记忆" } else { "Memory" });
             let date = h["date"].as_str().unwrap_or("");
-            if date.is_empty() { format!("- {file}: {text}") }
-            else { format!("- {file}（{date}）: {text}") }
+            if zh {
+                if date.is_empty() { format!("- {file}: {text}") }
+                else { format!("- {file}（{date}）: {text}") }
+            } else {
+                if date.is_empty() { format!("- {file}: {text}") }
+                else { format!("- {file} ({date}): {text}") }
+            }
         };
         lines.push(line);
         for r in h["related"].as_array().unwrap_or(&vec![]).iter().take(2) {
@@ -275,12 +334,21 @@ fn format_recall_context(hits: &[Value]) -> String {
             let rtitle = r["title"].as_str().unwrap_or("");
             let reason = r["reason"].as_str().unwrap_or("");
             if rel.is_empty() || rtitle.is_empty() { continue; }
-            lines.push(if reason.is_empty() { format!("  ↳ 联想[{rel}] {rtitle}") }
-                       else { format!("  ↳ 联想[{rel}] {rtitle} — {reason}") });
+            if zh {
+                lines.push(if reason.is_empty() { format!("  ↳ 联想[{rel}] {rtitle}") }
+                           else { format!("  ↳ 联想[{rel}] {rtitle} — {reason}") });
+            } else {
+                lines.push(if reason.is_empty() { format!("  ↳ Related [{rel}] {rtitle}") }
+                           else { format!("  ↳ Related [{rel}] {rtitle} — {reason}") });
+            }
         }
     }
     if lines.is_empty() { return String::new(); }
-    format!("相关团队记忆（书童自动召回，引用请注明文件名）：\n{}", lines.join("\n"))
+    if zh {
+        format!("相关团队记忆（书童自动召回，引用请注明文件名）：\n{}", lines.join("\n"))
+    } else {
+        format!("Related Team Memory (auto-recalled by Shutong; cite filenames):\n{}", lines.join("\n"))
+    }
 }
 
 /// 钩子规则段预算解析（纯函数可测）——缺省 2000 字符；`0`=不限；非法回落缺省。
@@ -373,21 +441,29 @@ fn format_session_start(bundle: &Value) -> String {
 /// 规则段共用构建（基础组/路由组完全同一套：稳定排序→滤空 content→
 /// 试放-跳过-尾注回挪；一条都放不下 → None 不输出该段）。基础组传现值 title/尾注
 /// 名词即逐字节复刻旧输出。budget=0 不限全保（保服务端序，与内核文件区块同口径）。
-fn hook_rules_section(rules: &[&Value], budget: usize, title: &str, footer_noun: &str)
+fn hook_rules_section_lang(rules: &[&Value], budget: usize, title: &str, footer_noun: &str, zh: bool)
     -> Option<String> {
     let mut sorted: Vec<&Value> = rules.to_vec();
     if budget > 0 { sorted.sort_by(|a, b| hook_rules_priority_cmp(a, b)); }
     let usable: Vec<&Value> = sorted.into_iter()
         .filter(|r| !r["content"].as_str().unwrap_or("").is_empty()).collect();
     if usable.is_empty() { return None; }
+    let format_item = |r: &Value| -> String {
+        let t = r["title"].as_str().unwrap_or("");
+        let c = r["content"].as_str().unwrap_or("");
+        if zh { format!("- {t}：{c}\n") } else { format!("- {t}: {c}\n") }
+    };
+    let format_footer = |n: usize| -> String {
+        if zh { format!("（另有 {n} 条{footer_noun}未注入）\n") }
+        else { format!("({n} more {footer_noun} not injected)\n") }
+    };
     // 规则段字符数（含标题行与尾注）的度量
     let measure = |kept: &[&Value], dropped_n: usize| -> usize {
         let mut sec = String::from(title);
         for r in kept {
-            sec.push_str(&format!("- {}：{}\n",
-                r["title"].as_str().unwrap_or(""), r["content"].as_str().unwrap_or("")));
+            sec.push_str(&format_item(r));
         }
-        if dropped_n > 0 { sec.push_str(&format!("（另有 {dropped_n} 条{footer_noun}未注入）\n")); }
+        if dropped_n > 0 { sec.push_str(&format_footer(dropped_n)); }
         sec.chars().count()
     };
     let mut kept: Vec<&Value> = Vec::new();
@@ -409,16 +485,15 @@ fn hook_rules_section(rules: &[&Value], budget: usize, title: &str, footer_noun:
     if kept.is_empty() { return None; }
     let mut sec = String::from(title);
     for r in &kept {
-        sec.push_str(&format!("- {}：{}\n",
-            r["title"].as_str().unwrap_or(""), r["content"].as_str().unwrap_or("")));
+        sec.push_str(&format_item(r));
     }
     if !dropped.is_empty() {
-        sec.push_str(&format!("（另有 {} 条{}未注入）\n", dropped.len(), footer_noun));
+        sec.push_str(&format_footer(dropped.len()));
     }
     Some(sec)
 }
 
-fn format_l0_index_section(bundle: &Value, budget: usize) -> Option<String> {
+fn format_l0_index_section_lang(bundle: &Value, budget: usize, zh: bool) -> Option<String> {
     if budget == 0 {
         return None;
     }
@@ -426,7 +501,12 @@ fn format_l0_index_section(bundle: &Value, budget: usize) -> Option<String> {
     if items.is_empty() {
         return None;
     }
-    let mut lines = vec!["🗂️ L0 知识导航索引（按需用 fs_find/search_work_memory 下钻）：".to_string()];
+    let header = if zh {
+        "🗂️ L0 知识导航索引（按需用 fs_find/search_work_memory 下钻）："
+    } else {
+        "🗂️ L0 Knowledge Index (drill down via fs_find/search_work_memory):"
+    };
+    let mut lines = vec![header.to_string()];
     let mut total_chars = lines[0].chars().count();
     for item in items {
         let uri = item["uri"].as_str().unwrap_or("");
@@ -468,8 +548,18 @@ fn format_session_start_with(bundle: &Value, rules_budget: usize) -> String {
 /// 路由组=scope==space 且 space_id 出现在 bundle.spaces[] 且不等于主空间 id（空间名取
 /// spaces[].name，缺则用 id）。路由组为空或一条都放不下 → 不输出该段（ 锚：整体输出
 /// 与现状逐字节相同）。返回 (正文, 路由段是否在场)——总闸据此上调。
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_session_start_with_sp(bundle: &Value, rules_budget: usize, space_rules_budget: usize)
     -> (String, bool) {
+    format_session_start_with_sp_lang(bundle, rules_budget, space_rules_budget, true)
+}
+
+fn format_session_start_with_sp_lang(
+    bundle: &Value,
+    rules_budget: usize,
+    space_rules_budget: usize,
+    zh: bool,
+) -> (String, bool) {
     let mut parts: Vec<String> = vec![];
     if let Some(b) = bundle["briefing_preview"].as_str() {
         if !b.trim().is_empty() { parts.push(b.trim().to_string()); }
@@ -491,8 +581,12 @@ fn format_session_start_with_sp(bundle: &Value, rules_budget: usize, space_rules
                 base.push(r);
             }
         }
-        // 基础组（现行为：标题/尾注/预算/算法全部不变）
-        if let Some(sec) = hook_rules_section(&base, rules_budget, "📋 团队规则栈（会话内生效）：\n", "规则") {
+        let (base_title, base_noun) = if zh {
+            ("📋 团队规则栈（会话内生效）：\n", "规则")
+        } else {
+            ("📋 Team Rules Stack (active in session):\n", "rules")
+        };
+        if let Some(sec) = hook_rules_section_lang(&base, rules_budget, base_title, base_noun, zh) {
             parts.push(sec);
         }
         // 路由组（与基础组同一套算法；空间名取首条路由规则所属空间的 name，缺则 id；
@@ -505,8 +599,12 @@ fn format_session_start_with_sp(bundle: &Value, rules_budget: usize, space_rules
                 .filter(|n| !n.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| first_sid.to_string());
-            let title = format!("📋 项目规则（空间：{space_name}）：\n");
-            if let Some(sec) = hook_rules_section(&route, space_rules_budget, &title, "项目规则") {
+            let (title, noun) = if zh {
+                (format!("📋 项目规则（空间：{space_name}）：\n"), "项目规则")
+            } else {
+                (format!("📋 Project Rules (space: {space_name}):\n"), "project rules")
+            };
+            if let Some(sec) = hook_rules_section_lang(&route, space_rules_budget, &title, noun, zh) {
                 parts.push(sec);
                 route_present = true;
             }
@@ -516,7 +614,7 @@ fn format_session_start_with_sp(bundle: &Value, rules_budget: usize, space_rules
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(1200);
-    if let Some(l0_sec) = format_l0_index_section(bundle, l0_budget) {
+    if let Some(l0_sec) = format_l0_index_section_lang(bundle, l0_budget, zh) {
         parts.push(l0_sec);
     }
     (parts.join("\n\n"), route_present)
@@ -632,13 +730,14 @@ pub(crate) fn hook_cmd(a: &Args) {
             }
             // 渲染（简报 → 基础组 → 路由组）+ 总闸：路由段在场时 6000+路由段预算
             // （预算 0=不设闸）；无路由段闸值仍是 6000（ 锚）
+            let zh = hook_is_zh();
             let (mut ctx, route) =
-                format_session_start_with_sp(&b, hook_rules_budget(), hook_space_rules_budget());
+                format_session_start_with_sp_lang(&b, hook_rules_budget(), hook_space_rules_budget(), zh);
             if !remote && std::env::var("ST_HOOK_HANDOFF").ok().as_deref() != Some("0") {
                 if let Some(c) = cwd.as_deref() {
                     let claimed = post("/api/v2/handoffs/claim", json!({"cwd": c, "to_tool": tool}));
                     if claimed["claimed"].as_bool() == Some(true) {
-                        let banner = format_handoff_banner(&claimed["handoff"]);
+                        let banner = format_handoff_banner_lang(&claimed["handoff"], zh);
                         if !banner.is_empty() {
                             ctx = if ctx.trim().is_empty() { banner } else { format!("{banner}\n\n{ctx}") };
                         }
@@ -672,7 +771,7 @@ pub(crate) fn hook_cmd(a: &Args) {
                         &[("x-st-caller", hook_caller_tag(a.opt("tool").unwrap_or("zcode")))])
                 };
                 hook_context_output("UserPromptSubmit",
-                    &format_recall_context(hits.as_array().unwrap_or(&vec![])))
+                    &format_recall_context_lang(hits.as_array().unwrap_or(&vec![]), hook_is_zh()))
             }
         }
         "Stop" => {
@@ -1331,5 +1430,102 @@ mod route_hook_tests {
         assert!(!recall_triggered("用一句话总结什么是快速排序"));
         assert!(!recall_triggered("写一个 Python 函数计算斐波那契数列"));
         assert!(!recall_triggered("收到，开始吧"));
+    }
+
+    #[test]
+    fn i4_2_english_engineering_triggers_and_negatives() {
+        // Positive triggers from English engineering/architecture terms & phrases
+        assert!(recall_triggered("How should we handle database rollback on failure?"));
+        assert!(recall_triggered("Plan the SQLite schema migration for v2"));
+        assert!(recall_triggered("Is this retry endpoint idempotent?"));
+        assert!(recall_triggered("Check workspace isolation boundaries"));
+        assert!(recall_triggered("Update the table schema before release"));
+        assert!(recall_triggered("Write a postmortem for yesterday's outage"));
+        assert!(recall_triggered("Review the service architecture"));
+        assert!(recall_triggered("How does token auth work here?"));
+        assert!(recall_triggered("Add a circuit breaker to the upstream client"));
+        assert!(recall_triggered("Configure a rate limit on the public API"));
+
+        // Word-boundary non-triggers for new EN terms/phrases
+        assert!(!recall_triggered("Who is the author of this book?"));
+        assert!(!recall_triggered("Draw a schematic diagram"));
+        assert!(!recall_triggered("There is an accurate limitation to note"));
+
+        // Generic English QA, coding, and chitchat negatives must remain false
+        assert!(!recall_triggered("Explain TCP 3-way handshake briefly"));
+        assert!(!recall_triggered("What is 2 + 2?"));
+        assert!(!recall_triggered("Write a Python function to compute Fibonacci"));
+        assert!(!recall_triggered("Give me a bash one-liner to count lines in a file"));
+        assert!(!recall_triggered("Convert 100 USD to cents"));
+        assert!(!recall_triggered("hello"));
+        assert!(!recall_triggered("thanks!"));
+        assert!(!recall_triggered("sounds good, go ahead"));
+    }
+
+    #[test]
+    fn i18n_hook_is_zh_precedence_and_en_formatting() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let st_home = std::env::temp_dir().join(format!("st_i18n_hook_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&st_home).unwrap();
+        std::fs::write(st_home.join("config.json"), r#"{"ui_locale":"zh-CN"}"#).unwrap();
+
+        {
+            let _guard = crate::test_env::EnvGuard::lock(&["ST_HOME", "ST_LANG", "LC_ALL", "LANG"]);
+            std::env::set_var("ST_HOME", &st_home);
+            std::env::remove_var("ST_LANG");
+            std::env::set_var("LC_ALL", "en_US.UTF-8");
+            std::env::set_var("LANG", "en_US.UTF-8");
+            assert!(hook_is_zh(), "config.json ui_locale=zh-CN should resolve true");
+
+            std::env::set_var("ST_LANG", "en");
+            assert!(!hook_is_zh(), "ST_LANG=en should override config.json ui_locale");
+
+            std::env::remove_var("ST_LANG");
+            std::fs::write(st_home.join("config.json"), r#"{}"#).unwrap();
+            assert!(!hook_is_zh(), "LC_ALL=en_US.UTF-8 should resolve false");
+
+            std::env::remove_var("LC_ALL");
+            std::env::set_var("LANG", "zh_CN.UTF-8");
+            assert!(hook_is_zh(), "LANG=zh_CN.UTF-8 should resolve true");
+        }
+
+        let bundle = json!({
+            "briefing_preview": "# Briefing",
+            "space": {"id": "default", "name": "Default"},
+            "spaces": [{"id": "ws", "name": "Work"}],
+            "rules": [
+                {"id": "r1", "scope": "global", "title": "Auth", "content": "Never log keys"},
+                {"id": "r2", "scope": "space", "space_id": "ws", "title": "API", "content": "Keep parity"}
+            ],
+            "l0_index": [
+                {"uri": "mem://memory/m1", "kind": "decision", "title": "Use SQLite", "anchors": ["db"]}
+            ]
+        });
+        let (en_ctx, route) = format_session_start_with_sp_lang(&bundle, 2000, 5000, false);
+        assert!(route);
+        assert!(en_ctx.contains("📋 Team Rules Stack (active in session):"));
+        assert!(en_ctx.contains("- Auth: Never log keys"));
+        assert!(en_ctx.contains("📋 Project Rules (space: Work):"));
+        assert!(en_ctx.contains("🗂️ L0 Knowledge Index"));
+
+        let banner_en = format_handoff_banner_lang(&json!({"from_tool": "codex", "payload_md": "step 1"}), false);
+        assert!(banner_en.contains("🤝 Auto-handoff context (from `codex`, claimed once):"));
+
+        let hits = vec![json!({
+            "kind": "memory",
+            "title": "Sync rule",
+            "date": "2026-09-14",
+            "text": "Always check lockstep",
+            "related": [{"relation": "supports", "title": "Doc A", "reason": "same scope"}]
+        })];
+        let recall_en = format_recall_context_lang(&hits, false);
+        assert!(recall_en.starts_with("Related Team Memory (auto-recalled by Shutong; cite filenames):"));
+        assert!(recall_en.contains("- Memory · Sync rule (2026-09-14): Always check lockstep"));
+        assert!(recall_en.contains("↳ Related [supports] Doc A — same scope"));
+
+        let _ = std::fs::remove_dir_all(&st_home);
     }
 }

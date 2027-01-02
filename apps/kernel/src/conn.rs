@@ -1106,6 +1106,7 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUTS: &[&[u8]] = &[
     include_bytes!("adjudicate.rs"),
     include_bytes!("agent.rs"),
     include_bytes!("alias.rs"),
+    include_bytes!("api_err.rs"),
     include_bytes!("api_kg.rs"),
     include_bytes!("api_mem.rs"),
     include_bytes!("api_native.rs"),
@@ -1140,6 +1141,7 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUTS: &[&[u8]] = &[
     include_bytes!("memory/write.rs"),
     include_bytes!("model_catalog.rs"),
     include_bytes!("obs.rs"),
+    include_bytes!("prompts.rs"),
     include_bytes!("queue.rs"),
     include_bytes!("related.rs"),
     include_bytes!("resident_flat.rs"),
@@ -1173,6 +1175,7 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUT_PATHS: &[&str] = &[
     "apps/kernel/src/adjudicate.rs",
     "apps/kernel/src/agent.rs",
     "apps/kernel/src/alias.rs",
+    "apps/kernel/src/api_err.rs",
     "apps/kernel/src/api_kg.rs",
     "apps/kernel/src/api_mem.rs",
     "apps/kernel/src/api_native.rs",
@@ -1207,6 +1210,7 @@ pub(crate) const RUNTIME_FINGERPRINT_INPUT_PATHS: &[&str] = &[
     "apps/kernel/src/memory/write.rs",
     "apps/kernel/src/model_catalog.rs",
     "apps/kernel/src/obs.rs",
+    "apps/kernel/src/prompts.rs",
     "apps/kernel/src/queue.rs",
     "apps/kernel/src/related.rs",
     "apps/kernel/src/resident_flat.rs",
@@ -1625,6 +1629,22 @@ pub(crate) fn init_empty_storage() {
         }
         kernel.execute_batch("PRAGMA user_version = 5;").expect("迁移:置版本号 v5");
     }
+    // Idempotently ensure spaces.language exists on kernel.db without modifying user_version.
+    {
+        let has_tbl: i64 = kernel.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('spaces')",
+            [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
+        if has_tbl > 0 {
+            let has_lang: i64 = kernel.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('spaces') WHERE name='language'",
+                [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
+            if has_lang == 0 {
+                kernel.execute_batch(
+                    "ALTER TABLE spaces ADD COLUMN language TEXT NOT NULL DEFAULT '';")
+                    .expect("kernel.db:spaces.language");
+            }
+        }
+    }
     // v6：同步 MVP——memories.rev + 客户端 outbox + 服务端幂等 inbox + 设备元数据
     // 无条件幂等执行（全守卫，防 sver 状态不一致导致漏建）；版本号写入加 sver 门
     // （F 修2）：无条件回写 6 会把高版本库打回 6（版本只升不降）
@@ -1843,6 +1863,14 @@ pub(crate) fn init_empty_storage() {
            id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
          INSERT OR IGNORE INTO spaces(id,name,created_at)
            VALUES('default','默认空间', datetime('now'));").ok();
+    let has_space_lang: i64 = memory.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('spaces') WHERE name='language'",
+        [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
+    if has_space_lang == 0 {
+        memory.execute_batch(
+            "ALTER TABLE spaces ADD COLUMN language TEXT NOT NULL DEFAULT '';")
+            .expect("memory.db:spaces.language");
+    }
     let has_space: i64 = memory.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name='space_id'",
         [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);

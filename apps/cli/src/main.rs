@@ -18,6 +18,8 @@ mod commands;
 mod connect;
 mod eval;
 mod hook;
+mod i18n;
+use i18n::{is_zh, t, Locale};
 mod questions;
 mod setup;
 mod token;
@@ -45,10 +47,18 @@ pub(crate) fn die(msg: &str) -> ! {
     // 编排方拿不到失败）。钩子契约不变：ST_HOOK_SILENT 由 hook_cmd 入口自设，钩子
     // 态任何失败（含未初始化）静默退出 0，记忆系统故障绝不阻塞编码。
     if std::env::var("ST_HOOK_SILENT").is_ok() {
-        if msg.contains("未初始化") {
-            eprintln!("ℹ️ 书童未初始化（首次使用请在 App 完成向导），本次跳过");
-        } else {
+        if msg.contains("未初始化") || msg.contains("not initialized") {
+            eprintln!(
+                "{}",
+                t(
+                    "ℹ️ Shutong is not initialized (complete setup in the App first); skipping",
+                    "ℹ️ 书童未初始化（首次使用请在 App 完成向导），本次跳过",
+                )
+            );
+        } else if is_zh() {
             eprintln!("ℹ️ 钩子尽力而为跳过: {msg}");
+        } else {
+            eprintln!("ℹ️ Hook best-effort skip: {msg}");
         }
         exit(0)
     }
@@ -63,7 +73,7 @@ pub(crate) fn pretty(v: &Value) -> String {
 /// ok:false 业务失败判定（纯函数）——内核业务失败返回 200+{ok:false,error}
 fn biz_fail_reason(v: &Value) -> Option<String> {
     (v.get("ok").and_then(|x| x.as_bool()) == Some(false))
-        .then(|| v["error"].as_str().unwrap_or("未知错误").to_string())
+        .then(|| v["error"].as_str().unwrap_or(t("unknown error", "未知错误")).to_string())
 }
 
 /// error 对象判定（纯函数）——检索面内核守卫/降级返回
@@ -84,13 +94,25 @@ fn bridge_err_detail(v: &Value) -> Option<String> {
 
 /// wiki read 输出（纯函数）——未命中 found:false 打内核 hint（旧实现
 /// 打印空行 exit 0，hint 被 CLI 层丢弃）；旧内核无 found 键时保持原 content 直出兼容。
-fn wiki_read_out(v: &Value, entity: &str) -> String {
+fn wiki_read_out_for(v: &Value, entity: &str, locale: Locale) -> String {
     if v["found"].as_bool() == Some(false) {
-        let hint = v["hint"].as_str().unwrap_or("无此 wiki 页");
-        return format!("（无此 wiki 页：{entity}——{hint}）");
+        return match locale {
+            Locale::Zh => {
+                let hint = v["hint"].as_str().unwrap_or("无此 wiki 页");
+                format!("（无此 wiki 页：{entity}——{hint}）")
+            }
+            Locale::En => {
+                let hint = v["hint"].as_str().unwrap_or("no such wiki page");
+                format!("(No such wiki page: {entity} — {hint})")
+            }
+        };
     }
     v["content"].as_str().map(|s| s.to_string())
         .unwrap_or_else(|| pretty(v))
+}
+
+fn wiki_read_out(v: &Value, entity: &str) -> String {
+    wiki_read_out_for(v, entity, i18n::locale())
 }
 
 /// 写命令统一收口——响应打印后 ok:false 必须 die（exit 2），对齐 remember/
@@ -207,21 +229,44 @@ const T3_REMOTE_BLOCKED: &[&str] = &["review", "evolve", "forget --restore", "fo
 /// （exit 2），替代 Go 网关裸 404；本机形态恒 None。
 /// 拦截理由按命令分型（无工具面/跨机路径/主机落盘/运维面），文案如实区分
 /// import_session 等工具面存在但跨机语义不成立的命令不得谎称「无工具面」。
-fn remote_unavailable_note(name: &str, remote: bool) -> Option<String> {
+fn remote_unavailable_note_for(name: &str, remote: bool, locale: Locale) -> Option<String> {
     if !remote || !T3_REMOTE_BLOCKED.contains(&name) { return None; }
-    let why = match name {
-        "sessions import" => "--file 路径按内核主机磁盘解析，客户端机器上的会话文件跨机不可达",
-        "sessions rename" | "sessions delete" => "会话改名/删除为写治理端点，仅本机内核可用，无对应 MCP 工具面",
-        "export" => "导出文件落在内核主机磁盘（--out 为主机路径），客户端机器取不到产物",
-        "queue" | "skill" | "ingest" => "内核主机运维面（主机路径/宿主配置写入），远程身份无可用工具面",
-        "crystal --run" => "结晶管线入队端点无对应 MCP 工具面",
-        "wiki-export" => "导出文件落在内核主机磁盘（data/exports，与 export 同性质），客户端机器取不到产物",
-        "wiki batch" => "批量候选端点 /api/wiki_top_entities 无 MCP 工具面（单页生成 wiki_gen 已通道化，可逐实体调用）",
-        "wiki topics" => "MCP 工具面 wiki_topics 已开放（宿主 MCP 客户端可直用），CLI 渲染面暂未通道化",
-        "eval" => "检索执行直打 /api/search（评测引擎不走 MCP 通道）——开发回归工具",
-        _ => "无对应 MCP 工具面",
-    };
-    Some(format!("该命令（{name}）在远程薄客户端暂不可用（/api 通道未开放）——{why}，请在本机内核形态使用"))
+    match locale {
+        Locale::Zh => {
+            let why = match name {
+                "sessions import" => "--file 路径按内核主机磁盘解析，客户端机器上的会话文件跨机不可达",
+                "sessions rename" | "sessions delete" => "会话改名/删除为写治理端点，仅本机内核可用，无对应 MCP 工具面",
+                "export" => "导出文件落在内核主机磁盘（--out 为主机路径），客户端机器取不到产物",
+                "queue" | "skill" | "ingest" => "内核主机运维面（主机路径/宿主配置写入），远程身份无可用工具面",
+                "crystal --run" => "结晶管线入队端点无对应 MCP 工具面",
+                "wiki-export" => "导出文件落在内核主机磁盘（data/exports，与 export 同性质），客户端机器取不到产物",
+                "wiki batch" => "批量候选端点 /api/wiki_top_entities 无 MCP 工具面（单页生成 wiki_gen 已通道化，可逐实体调用）",
+                "wiki topics" => "MCP 工具面 wiki_topics 已开放（宿主 MCP 客户端可直用），CLI 渲染面暂未通道化",
+                "eval" => "检索执行直打 /api/search（评测引擎不走 MCP 通道）——开发回归工具",
+                _ => "无对应 MCP 工具面",
+            };
+            Some(format!("该命令（{name}）在远程薄客户端暂不可用（/api 通道未开放）——{why}，请在本机内核形态使用"))
+        }
+        Locale::En => {
+            let why = match name {
+                "sessions import" => "--file paths are resolved on the kernel host disk; client-machine files are unreachable across hosts",
+                "sessions rename" | "sessions delete" => "session rename/delete are host-only write governance endpoints without MCP tools",
+                "export" => "export files are written on the kernel host disk (--out is a host path)",
+                "queue" | "skill" | "ingest" => "kernel host operations (host paths / host config writes) with no remote MCP tool surface",
+                "crystal --run" => "crystal pipeline enqueue endpoint has no MCP tool",
+                "wiki-export" => "export files are written on the kernel host disk (data/exports)",
+                "wiki batch" => "batch candidate endpoint /api/wiki_top_entities has no MCP tool (use `wiki gen` per entity instead)",
+                "wiki topics" => "MCP tool `wiki_topics` is available for MCP clients, but the CLI renderer is not yet channeled",
+                "eval" => "eval hits /api/search directly (not channeled over MCP) — host-only dev regression tool",
+                _ => "no corresponding MCP tool",
+            };
+            Some(format!("Command `{name}` is unavailable in remote thin-client mode (/api is closed) — {why}; run on the kernel host"))
+        }
+    }
+}
+
+fn remote_unavailable_note(name: &str, remote: bool) -> Option<String> {
+    remote_unavailable_note_for(name, remote, i18n::locale())
 }
 
 /// mcp_call 传输/协议失败形态判定（纯函数可测）——client.rs mcp_call 网络失败
@@ -231,14 +276,26 @@ fn remote_unavailable_note(name: &str, remote: bool) -> Option<String> {
 fn mcp_transport_fail_note(v: &Value) -> Option<String> {
     (v.get("ok").and_then(|x| x.as_bool()) == Some(false)
         && v.get("error").and_then(|e| e.as_str()) == Some("mcp 无结果"))
-        .then(|| format!("mcp 无结果（远端不可达/身份无效/工具缺失）: {}", v["raw"]))
+        .then(|| {
+            if is_zh() {
+                format!("mcp 无结果（远端不可达/身份无效/工具缺失）: {}", v["raw"])
+            } else {
+                format!("mcp empty result (remote unreachable / invalid auth / missing tool): {}", v["raw"])
+            }
+        })
 }
 
 /// CLI 远端通道收口——mcp_call 结果先过传输失败守卫再交渲染层（列表类命令
 /// 否则把失败吞成「（队列为空）」，C1 走查⑤同族）；业务失败形态原样返回。
 fn mcp_call_cli(tool: &str, args: Value) -> Value {
     let v = mcp_call(tool, args);
-    if let Some(e) = mcp_transport_fail_note(&v) { die(&format!("远程 MCP 通道失败: {e}")); }
+    if let Some(e) = mcp_transport_fail_note(&v) {
+        die(&if is_zh() {
+            format!("远程 MCP 通道失败: {e}")
+        } else {
+            format!("Remote MCP channel failed: {e}")
+        });
+    }
     v
 }
 
@@ -259,7 +316,10 @@ fn sessions_get_or_mcp(
     path: &str,
     params: &[(&str, String)],
 ) -> Value {
-    const UPGRADE_HINT: &str = "内核版本低于 0.6.222，请升级服务端内核后使用会话全文检索";
+    let upgrade_hint = t(
+        "Kernel version is below 0.6.222; please upgrade the server kernel to use full-text session search",
+        "内核版本低于 0.6.222，请升级服务端内核后使用会话全文检索",
+    );
     if remote {
         let is_export = tool_args.get("export_key").is_some();
         let v = client::mcp_call(tool, tool_args);
@@ -270,35 +330,54 @@ fn sessions_get_or_mcp(
             || raw_err.contains("Method not found")
             || raw_err.contains("-32601")
         {
-            die(UPGRADE_HINT);
+            die(upgrade_hint);
         }
         if let Some(e) = mcp_transport_fail_note(&v) {
-            die(&format!("远程 MCP 通道失败: {e}"));
+            die(&if is_zh() {
+                format!("远程 MCP 通道失败: {e}")
+            } else {
+                format!("Remote MCP channel failed: {e}")
+            });
         }
         if let Some(err) = v.get("error").and_then(|e| e.as_str()).filter(|s| !s.is_empty()) {
             if tool == "search_sessions"
                 && is_export
                 && err.contains("检索关键词不能为空")
             {
-                die("远程服务端内核尚不支持会话导出（export_key），请升级至最新内核");
+                die(t(
+                    "Remote server kernel does not support session export (export_key) yet; please upgrade to the latest kernel",
+                    "远程服务端内核尚不支持会话导出（export_key），请升级至最新内核",
+                ));
             }
-            die(&format!("内核错误: {err}"));
+            die(&if is_zh() {
+                format!("内核错误: {err}")
+            } else {
+                format!("Kernel error: {err}")
+            });
         }
         v
     } else {
         let (status, v) = client::get_status(path, params);
         if status == 404 {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()).filter(|s| !s.is_empty()) {
-                die(&format!("内核错误 404: {err}"));
+                die(&if is_zh() {
+                    format!("内核错误 404: {err}")
+                } else {
+                    format!("Kernel error 404: {err}")
+                });
             }
-            die(UPGRADE_HINT);
+            die(upgrade_hint);
         }
         if status >= 400 {
             let msg = v["error"]
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| v.to_string());
-            die(&format!("内核错误 {status}: {msg}"));
+            die(&if is_zh() {
+                format!("内核错误 {status}: {msg}")
+            } else {
+                format!("Kernel error {status}: {msg}")
+            });
         }
         v
     }
@@ -309,7 +388,11 @@ fn post_checked_or_mcp(remote: bool, tool: &str, path: &str, body: Value) -> Val
     let v = post_or_mcp(remote, tool, path, body);
     println!("{}", pretty(&v));
     if let Some(e) = biz_fail_reason(&v) {
-        die(&format!("内核业务失败: {e}"));
+        die(&if is_zh() {
+            format!("内核业务失败: {e}")
+        } else {
+            format!("Kernel business failure: {e}")
+        });
     }
     v
 }
@@ -323,7 +406,11 @@ fn verify_passed(rep: &Value) -> bool {
 
 fn py_only(cmd: &str, reason: &str) -> ! {
     // 旧生产线已退役归档 历史 Python 脚本——此命令暂未移植，需要时从归档手动跑
-    eprintln!("⚠️  `{cmd}` {reason}——该命令尚未 Rust 化（当前未在 Rust CLI 中提供）");
+    if is_zh() {
+        eprintln!("⚠️  `{cmd}` {reason}——该命令尚未 Rust 化（当前未在 Rust CLI 中提供）");
+    } else {
+        eprintln!("⚠️  `{cmd}` ({reason}) — not available in the Rust CLI");
+    }
     std::process::exit(2);
 }
 
@@ -366,7 +453,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "accept", "admin", "agents", "allow-downgrade", "apply", "archive", "archived", "backlog", "budget", "capsule", "channel", "confirm", "cursor",
     "days", "deep", "delete", "dir", "dry-run", "enqueue", "event", "event-date", "execute", "export",
     "export-questions", "feed", "feedback", "file", "force", "format", "fresh", "from-dir", "frozen", "full", "id", "ignore",
-    "importance", "input", "interval", "json", "keep", "key", "kind", "labels", "limit", "llm", "local",
+    "importance", "input", "interval", "json", "keep", "key", "kind", "labels", "lang", "limit", "llm", "local",
     "lock-model", "max-age-days", "max-tokens", "merge", "mode", "mrl", "n", "no-ghosts", "no-noise", "no-retitle", "note", "on-dup",
     "once", "out", "output", "params", "profile", "quiet", "rating", "rebuild", "recent", "redact",
     "register-expected", "reject", "repin", "resolve", "rerank", "restore", "run", "scope", "search-kind", "server", "set",
@@ -378,12 +465,20 @@ const KNOWN_FLAGS: &[&str] = &[
 /// 键，含 `--k=v` 形态的 k）查 KNOWN_FLAGS，未命中逐条产一行警告。警告不 die：
 /// 向后兼容脚本链里偶尔传环境特定参数；旧二进制误用（跑新参数）是本告警的头号场景
 /// （B10 插曲：旧 binary 静默忽略 --register-expected 落回普通 eval）。
-fn unknown_flag_warnings(provided: &[String]) -> Vec<String> {
+fn unknown_flag_warnings_for(provided: &[String], locale: Locale) -> Vec<String> {
     provided.iter()
         .filter(|k| !KNOWN_FLAGS.contains(&k.as_str()))
-        .map(|k| format!(
-            "⚠ 未知的参数 --{k}（本版本不认识该参数：可能拼错，或正在用旧二进制跑新参数——行为可能不符合预期）"))
+        .map(|k| match locale {
+            Locale::Zh => format!(
+                "⚠ 未知的参数 --{k}（本版本不认识该参数：可能拼错，或正在用旧二进制跑新参数——行为可能不符合预期）"),
+            Locale::En => format!(
+                "⚠ Unknown flag --{k} (unrecognized in this version: possible typo, or running an older binary with newer flags)"),
+        })
         .collect()
+}
+
+fn unknown_flag_warnings(provided: &[String]) -> Vec<String> {
+    unknown_flag_warnings_for(provided, i18n::locale())
 }
 
 fn parse(argv: &[String]) -> Args {
@@ -441,163 +536,400 @@ pub(crate) fn snip(s: &str, n: usize) -> String {
 // 未来加命令须同步补 COMMANDS（t5 commands_registry_self_consistent 守结构完整）。
 
 /// 单命令文档条目
-struct CmdDoc { name: &'static str, group: &'static str, brief: &'static str,
-                detail: &'static str, example: &'static str }
+struct CmdDoc {
+    name: &'static str,
+    group: &'static str,
+    group_en: &'static str,
+    brief: &'static str,
+    brief_en: &'static str,
+    detail: &'static str,
+    detail_en: &'static str,
+    example: &'static str,
+    example_en: &'static str,
+}
 
 /// 六域分组（渲染顺序即此表顺序）
 const GROUPS: &[&str] = &["记忆管理", "检索与知识", "知识库卷宗", "会话", "队列与任务", "接入与运维"];
+const GROUPS_EN: &[&str] = &["Memory", "Search & Knowledge", "Knowledge Base", "Sessions", "Queue & Jobs", "Setup & Ops"];
 
 const COMMANDS: &[CmdDoc] = &[
     // ── 记忆管理 ──
-    CmdDoc { name: "remember", group: "记忆管理", brief: "存一条新记忆（七类类型/重要度）",
+    CmdDoc { name: "remember", group: "记忆管理", group_en: "Memory",
+        brief: "存一条新记忆（七类类型/重要度）",
+        brief_en: "Store a new memory (7 types / importance)",
         detail: "【用途】写入一条新记忆（工作记忆主通道）。\n【参数】<content>（位置 0，必填）；--title 文本（默认空）；--type fact|decision|lesson|preference|plan|procedure|context（默认 fact，白名单外直接报错）；--importance 0~1 小数（默认 0.5）；--event-date YYYY-MM-DD（默认空，事件双时间轴的事件日）。\n【语义定义】双通道：本机形态 POST /api/remember；远程薄客户端形态经 /mcp tools/call 的 remember 工具（内核同端点代理，参数同形：--event-date→event_date、--importance→importance）；响应 ok:false 时退出码 2；labels/source-ref/on-dup 暂不支持——传了只告警忽略（复杂写入走 Python 侧）。\n【注意】远程薄客户端形态走 /mcp 通道（网关白名单+身份 key 单点收口，/api 直打在域名网关 404）；七类类型口径见 setup 注入的 AGENTS.md 分类指南。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli remember \"增量同步通道保留：export+import 幂等可重跑\" --type decision --title \"增量同步\"\nst-cli remember \"守卫须真实流量验证\" --importance 0.8 --event-date 2026-10-20" },
-    CmdDoc { name: "recall", group: "记忆管理", brief: "记忆混合检索，命中带证据块",
+        detail_en: "[Purpose] Write a new memory (primary working-memory channel).\n[Args] <content> (pos 0, required); --title <text> (default empty); --type fact|decision|lesson|preference|plan|procedure|context (default fact); --importance 0..1 (default 0.5); --event-date YYYY-MM-DD.\n[Semantics] Dual-channel: local POST /api/remember; remote thin-client via /mcp `remember` tool; exits 2 on ok:false. labels/source-ref/on-dup are ignored with a warning.\n[Notes] Remote thin-client uses /mcp (gateway blocks /api/* with 404).\n[Testing] Set ST_CLI_BASE (e.g. http://127.0.0.1:8432) for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli remember \"增量同步通道保留：export+import 幂等可重跑\" --type decision --title \"增量同步\"\nst-cli remember \"守卫须真实流量验证\" --importance 0.8 --event-date 2026-10-20",
+        example_en: "st-cli remember \"Keep incremental sync idempotent\" --type decision --title \"Incremental Sync\"\nst-cli remember \"Verify guards with real traffic\" --importance 0.8 --event-date 2026-10-20" },
+    CmdDoc { name: "recall", group: "记忆管理", group_en: "Memory",
+        brief: "记忆混合检索，命中带证据块",
+        brief_en: "Hybrid memory recall with evidence chunks",
         detail: "【用途】面向记忆面的混合检索，命中返回 id/标题/摘要与证据块数。\n【参数】<query>（位置 0，必填）；-n 条数（默认 5）。\n【语义定义】GET /api/recall_evidence；响应含 error 字段即报错退出；与 search 的区别在命中面（记忆 vs 语料块+记忆）。\n【注意】无结果时输出「（无结果）」正常退出。",
-        example: "st-cli recall \"api-gateway 限流配置\" -n 3" },
-    CmdDoc { name: "improve", group: "记忆管理", brief: "对记忆打分与反馈（调重要度）",
+        detail_en: "[Purpose] Hybrid recall over memories, returning id/title/snippet and evidence counts.\n[Args] <query> (pos 0, required); -n <limit> (default 5).\n[Semantics] GET /api/recall_evidence (or /mcp `recall_with_evidence`); exits on error field.\n[Notes] Prints \"(No results)\" and exits 0 when empty.",
+        example: "st-cli recall \"api-gateway 限流配置\" -n 3",
+        example_en: "st-cli recall \"api-gateway rate limit\" -n 3" },
+    CmdDoc { name: "improve", group: "记忆管理", group_en: "Memory",
+        brief: "对记忆打分与反馈（调重要度）",
+        brief_en: "Rate and give feedback on a memory",
         detail: "【用途】对单条记忆打分/写反馈。\n【参数】--id 记忆id（必填）；--rating 1|-1（默认 0=仅记反馈）；--feedback 文本（默认空）。\n【语义定义】POST /api/improve；内核语义：1=有益（importance+0.15）、-1=无用（-0.2，连续 2 次出 outdated flag）；ok:false 报错退出。\n【注意】评级与反馈可独立使用。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli improve --id mem_123 --rating 1 --feedback \"评审时帮上忙\"" },
-    CmdDoc { name: "forget", group: "记忆管理", brief: "遗忘清理：预览计划/执行/恢复归档",
+        detail_en: "[Purpose] Rate or leave feedback on a single memory.\n[Args] --id <memory_id> (required); --rating 1|-1 (default 0); --feedback <text>.\n[Semantics] POST /api/improve (or /mcp `improve_memory`); 1=helpful (+0.15 importance), -1=unhelpful (-0.2, 2 consecutive triggers outdated flag).\n[Notes] Rating and feedback can be used independently.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli improve --id mem_123 --rating 1 --feedback \"评审时帮上忙\"",
+        example_en: "st-cli improve --id mem_123 --rating 1 --feedback \"Helpful during review\"" },
+    CmdDoc { name: "forget", group: "记忆管理", group_en: "Memory",
+        brief: "遗忘清理：预览计划/执行/恢复归档",
+        brief_en: "Stale memory cleanup, archive list, or restore",
         detail: "【用途】过期/低分记忆的清理与归档管理。\n【参数】--execute（布尔，真删）；--archived（布尔，列归档清单）；--restore <id>（恢复一条归档）。\n【语义定义】无参=干跑出清理计划（dry_run）并提示执行命令；--execute 才真删；决策/偏好/计划/流程/教训等保护类型不自动删（内核语义）；--restore 重嵌入保持可检索（POST /api/v2/memories/restore）；--archived 走 GET /api/v2/memories/archive。\n【注意】执行前后都建议先干跑核对计划再 --execute。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli forget\nst-cli forget --execute" },
-    CmdDoc { name: "pending", group: "记忆管理", brief: "待确认记忆队列：查看/转正/拒绝",
+        detail_en: "[Purpose] Clean up stale/low-score memories and manage archives.\n[Args] --execute (apply deletion); --archived (list archived); --restore <id> (restore archived memory).\n[Semantics] Default is dry-run plan; --execute applies deletion; protected types are never auto-deleted.\n[Notes] Always review dry-run plan before running --execute.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli forget\nst-cli forget --execute",
+        example_en: "st-cli forget\nst-cli forget --execute" },
+    CmdDoc { name: "pending", group: "记忆管理", group_en: "Memory",
+        brief: "待确认记忆队列：查看/转正/拒绝",
+        brief_en: "Pending memories queue: list/accept/reject",
         detail: "【用途】萃取候选中置信分流到待确认队列的记忆的处置入口。\n【参数】--accept <id>（转正入库）；--reject <id>（拒绝）。\n【语义定义】无参 GET /api/pending 列队（id/类型/标题）；处置走 POST /api/pending_resolve（accept true/false，经 remember_core 重复检测）；ok:false 报错退出。\n【注意】队列为空输出「（队列为空）」正常退出。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli pending --accept p_1" },
-    CmdDoc { name: "review", group: "记忆管理", brief: "衰减记忆两段式回顾（确认/归档）",
+        detail_en: "[Purpose] Inspect and resolve extracted candidate memories in the pending queue.\n[Args] --accept <id>; --reject <id>.\n[Semantics] Without args lists pending items; --accept/--reject resolves via POST /api/pending_resolve (or /mcp `resolve_pending_memory`).\n[Notes] Exits 0 with \"(Queue empty)\" when empty.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli pending --accept p_1",
+        example_en: "st-cli pending --accept p_1" },
+    CmdDoc { name: "review", group: "记忆管理", group_en: "Memory",
+        brief: "衰减记忆两段式回顾（确认/归档）",
+        brief_en: "Two-step review of decaying memories",
         detail: "【用途】衰减记忆回顾队列的两段式处置：先列队，再逐条确认保留或归档。\n【参数】--confirm <id>（确认保留）；--archive <id>（归档）。\n【语义定义】无参 GET /api/review_queue（id/衰减值/标题）；处置走 POST /api/review_confirm（keep true/false）；ok:false 报错退出。\n【注意】列表尾部直接提示下一步命令。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli review\nst-cli review --confirm r_9" },
-    CmdDoc { name: "flags", group: "记忆管理", brief: "矛盾/过时标记的处理（解决/忽略）",
+        detail_en: "[Purpose] Review decaying memories: list queue, then confirm or archive.\n[Args] --confirm <id>; --archive <id>.\n[Semantics] Host-only (/api/review_queue, /api/review_confirm); blocked in remote thin-client mode.\n[Notes] Next-step commands are printed after the queue listing.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli review\nst-cli review --confirm r_9",
+        example_en: "st-cli review\nst-cli review --confirm r_9" },
+    CmdDoc { name: "flags", group: "记忆管理", group_en: "Memory",
+        brief: "矛盾/过时标记的处理（解决/忽略）",
+        brief_en: "Conflict/outdated flags: list/resolve/ignore",
         detail: "【用途】矛盾/过时等标记（flag）队列的查看与处置。\n【参数】--resolve <id>（置 resolved）；--ignore <id>（置 ignored）。\n【语义定义】无参 GET /api/flags（id/类别/原因摘要）；处置走 POST /api/flag_resolve；ok:false 报错退出（对不存在 id 不得打印成功）。\n【注意】flag 由 improve 连续差评/矛盾判定等内核链路产生。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli flags --resolve f_2" },
-    CmdDoc { name: "evolve", group: "记忆管理", brief: "记忆演化链查询与冲突审裁",
+        detail_en: "[Purpose] List and resolve contradiction/outdated flags.\n[Args] --resolve <id>; --ignore <id>.\n[Semantics] Dual-channel: GET /api/flags & POST /api/flag_resolve (or /mcp `list_flags`/`resolve_flag`). Exits 2 on ok:false.\n[Notes] Flags are raised by repeated negative ratings or conflict detection.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli flags --resolve f_2",
+        example_en: "st-cli flags --resolve f_2" },
+    CmdDoc { name: "evolve", group: "记忆管理", group_en: "Memory",
+        brief: "记忆演化链查询与冲突审裁",
+        brief_en: "Memory evolution chains and conflict adjudication",
         detail: "【用途】记忆演化链查询、新旧结论冲突审裁。\n【参数】chain <id>；adjudicate <a> <b> <action> [--keep id] [--note 说明]；apply <plan_id>。\n【语义定义】chain 从 memory_graph 的 evolves 边走连通分量（上限 50），已删成员打印「（已删除）」占位不断链；adjudicate 仅建审裁预演计划返回 plan_id（keep_memory/keep_both_linked/mark_unrelated 等 action）；apply 按 plan_id 执行——审裁两段式：先预演后确认。\n【注意】内核无专用演化链端点，chain 为客户端连通分量推导。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli evolve chain mem_1\nst-cli evolve adjudicate mem_a mem_b keep_memory --keep mem_a --note \"新结论取代旧版\"" },
+        detail_en: "[Purpose] Inspect memory evolution chains and adjudicate conflicts.\n[Args] chain <id>; adjudicate <a> <b> <action> [--keep id] [--note text]; apply <plan_id>.\n[Semantics] Host-only; `adjudicate` creates a dry-run plan_id and `apply` executes it.\n[Notes] `chain` traverses `evolves` edges locally up to 50 nodes.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli evolve chain mem_1\nst-cli evolve adjudicate mem_a mem_b keep_memory --keep mem_a --note \"新结论取代旧版\"",
+        example_en: "st-cli evolve chain mem_1\nst-cli evolve adjudicate mem_a mem_b keep_memory --keep mem_a --note \"New conclusion supersedes old\"" },
     // ── 检索与知识 ──
-    CmdDoc { name: "search", group: "检索与知识", brief: "混合检索语料与记忆（RRF 融合）",
+    CmdDoc { name: "search", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "混合检索语料与记忆（RRF 融合）",
+        brief_en: "Hybrid search over corpus and memories (RRF)",
         detail: "【用途】主力检索：混合召回语料块与记忆，RRF 融合排序。\n【参数】<query>（位置 0，必填）；-n 条数（默认 5）；--mode hybrid|vector|bm25（默认 hybrid）；--json（原始 JSON 输出）；--rerank（深精排）；--timing（五段耗时）；--trim（瘦身模式：正文截 200 字+剥联想字段，超长条带 text_truncated:true）。\n【语义定义】双通道：本机形态 POST /api/search；远程薄客户端形态经 /mcp search_work_memory 工具（内核同端点代理，参数 schema 同名同型：query/top_n 数值/mode/deep_rerank/timing/trim；kind 是工具面参数 CLI 旗标面未暴露）；mode 定义：hybrid=向量+关键词融合、vector=纯向量、bm25=纯关键词；--rerank 发 deep_rerank（内核参数真名，记忆管道深重排）；--timing 输出嵌入/载入/扫描/重排/融合五段耗时；--trim 同名透传内核 trim 参数（agent 初筛推荐）；query 空串/纯空白内核 400。\n【注意】远程薄客户端形态走 /mcp 通道（网关白名单+身份 key 收口）；检索指南见 AGENTS.md 注入区块（支持工单号/SHA/类名/自然语言）。",
-        example: "st-cli search \"api-gateway 回调 schema\" -n 3 --mode hybrid\nst-cli search \"路由匹配 规则\" --rerank --json --trim" },
-    CmdDoc { name: "graph", group: "检索与知识", brief: "图谱辅助检索（实体命中取语料）",
+        detail_en: "[Purpose] Primary hybrid search across corpus chunks and memories with RRF fusion.\n[Args] <query> (pos 0, required); -n <N> (default 5); --mode hybrid|vector|bm25; --capsule <db>; --kind all|memory|chunk|entity; --json; --rerank; --timing; --trim.\n[Semantics] Dual-channel: local POST /api/search; remote via /mcp `search_work_memory`.\n[Notes] `--trim` truncates body text and strips extra fields for fast agent screening.",
+        example: "st-cli search \"api-gateway 回调 schema\" -n 3 --mode hybrid\nst-cli search \"路由匹配 规则\" --rerank --json --trim",
+        example_en: "st-cli search \"api-gateway callback schema\" -n 3 --mode hybrid\nst-cli search \"routing rules\" --rerank --json --trim" },
+    CmdDoc { name: "graph", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "图谱辅助检索（实体命中取语料）",
+        brief_en: "Graph-assisted search via entity hits",
         detail: "【用途】图谱辅助检索：实体语义命中后取支撑语料块。\n【参数】<query>（位置 0，必填）；-n 条数（默认 3）。\n【语义定义】双通道：本机形态 POST /api/graph_search；远程薄客户端形态经 /mcp graph_search 工具（同端点代理，query/top_n 数值同形；机器 cli_token 走 root 轨，身份作用域面该工具不可用的限制不适用 CLI 通道）；适合多跳/关系类问题（先实体后语料两段式）。\n【注意】无结果输出「（无结果）」正常退出；语料支撑自 kernel.db chunks 活表实时检索，与 search 同语料源。",
-        example: "st-cli graph \"api-gateway\" -n 5" },
-    CmdDoc { name: "kg", group: "检索与知识", brief: "知识图谱统计与去重瘦身（kg stats|slim）",
+        detail_en: "[Purpose] Graph-assisted search: matches entities semantically then fetches supporting chunks.\n[Args] <query> (pos 0, required); -n <N> (default 3).\n[Semantics] Dual-channel: local POST /api/graph_search; remote via /mcp `graph_search`.\n[Notes] Best for multi-hop / relational queries.",
+        example: "st-cli graph \"api-gateway\" -n 5",
+        example_en: "st-cli graph \"api-gateway\" -n 5" },
+    CmdDoc { name: "kg", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "知识图谱统计与去重瘦身（kg stats|slim）",
+        brief_en: "Knowledge graph stats and deduplication (stats|slim)",
         detail: "【用途】知识图谱规模统计与同空间实体去重瘦身。\n【参数】stats（无额外参数）；slim [--space <id>] [--limit <N>] [--apply] [--json]（limit 范围 1..=200）。\n【语义定义】stats 双通道：本机形态 GET /api/stats，远程薄客户端形态经 /mcp kg_stats 工具（同端点代理，无参；该工具在身份作用域面有跨空间计数裁剪，CLI /mcp 通道恒走机器 cli_token（root 轨）响应全量）。slim 走 POST /api/v2/kg/slim（仅限 owner/root 本机形态，无 MCP 工具面）：默认 dry-run 预览同空间重复实体合并候选（from -> to），传入 --apply 才执行两段式事务合并（归档源实体并保留历史边，不物理删除）。\n【注意】执行 --apply 前建议先做冷备份并先干跑核对候选清单；图谱全景实体/边明细走 entities 或 MCP 实体工具。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli kg stats\nst-cli kg slim --limit 50\nst-cli kg slim --space default --apply" },
-    CmdDoc { name: "wiki", group: "检索与知识", brief: "实体 Wiki 页列表/读取/生成",
+        detail_en: "[Purpose] Knowledge graph statistics and same-space entity deduplication.\n[Args] stats; slim [--space <id>] [--limit <N>] [--apply] [--json] (limit 1..=200).\n[Semantics] `stats` is dual-channel (GET /api/stats or /mcp `kg_stats`). `slim` is host-only (POST /api/v2/kg/slim): defaults to dry-run, `--apply` merges duplicates.\n[Notes] Back up kernel data before running `slim --apply`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli kg stats\nst-cli kg slim --limit 50\nst-cli kg slim --space default --apply",
+        example_en: "st-cli kg stats\nst-cli kg slim --limit 50\nst-cli kg slim --space default --apply" },
+    CmdDoc { name: "wiki", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "实体 Wiki 页列表/读取/生成",
+        brief_en: "Entity wiki pages: list/read/gen/batch/topics",
         detail: "【用途】实体知识页（wiki）的列表、读取与生成。\n【参数】list；read <实体>；gen <实体> [--force]；batch [n] [--force]（n 默认 15）；topics [--rebuild]。\n【语义定义】list 走 GET /api/wiki_list（实体名+大小）；read 走 POST /api/wiki_read（未命中 found:false 打提示并指路 wiki list）；gen 走 POST /api/wiki_gen（已存在页须 --force 才重生）；batch 取 top 实体逐个生成（失败跳过并计数）；topics 输出主题投影（GET /api/v2/wiki/topics，--rebuild 触发重建）。双通道：远程薄客户端形态 list/read/gen 分别经 /mcp wiki_list/wiki_read/wiki_gen 工具（同端点代理，参数同形，响应形状一致）；batch/topics 走 /api 面，远程薄客户端形态预检拦截（batch 候选端点 /api/wiki_top_entities 无 MCP 工具面；topics 的 MCP 工具面 wiki_topics 已开放但 CLI 渲染面未通道化，宿主 MCP 客户端可直用）。\n【注意】未知子命令直接报错退出。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli wiki read api-gateway\nst-cli wiki gen api-gateway --force" },
-    CmdDoc { name: "wiki-export", group: "检索与知识", brief: "导出全部 Wiki 页（obsidian/okf）",
+        detail_en: "[Purpose] List, read, generate, and inspect entity wiki pages.\n[Args] list; read <entity>; gen <entity> [--force]; batch [n] [--force]; topics [--rebuild].\n[Semantics] `list`/`read`/`gen` are dual-channel (/mcp `wiki_list`/`wiki_read`/`wiki_gen`); `batch`/`topics` are host-only.\n[Notes] Unknown subcommands exit with error.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli wiki read api-gateway\nst-cli wiki gen api-gateway --force",
+        example_en: "st-cli wiki read api-gateway\nst-cli wiki gen api-gateway --force" },
+    CmdDoc { name: "wiki-export", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "导出全部 Wiki 页（obsidian/okf）",
+        brief_en: "Export all wiki pages (obsidian/okf)",
         detail: "【用途】全部实体 Wiki 页批量导出。\n【参数】--format obsidian|okf（默认 obsidian，白名单外报错）。\n【语义定义】POST /api/v2/export/wiki；导出文件写在内核主机磁盘（data/exports），远程薄客户端形态预检拦截（客户端机器取不到产物，与 export 同性质，退出码 2）；响应 ok:false 退出码 2。\n【注意】与 export（记忆/语料/会话 JSONL）是两个命令。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli wiki-export --format obsidian" },
-    CmdDoc { name: "crystal", group: "检索与知识", brief: "知识结晶查看与结晶管线触发",
+        detail_en: "[Purpose] Batch export all entity wiki pages.\n[Args] --format obsidian|okf (default obsidian).\n[Semantics] Host-only POST /api/v2/export/wiki; writes to kernel host disk (data/exports); blocked in remote mode.\n[Notes] Distinct from `export` (JSONL archive).\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli wiki-export --format obsidian",
+        example_en: "st-cli wiki-export --format obsidian" },
+    CmdDoc { name: "crystal", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "知识结晶查看与结晶管线触发",
+        brief_en: "List knowledge crystals or trigger pipeline",
         detail: "【用途】知识结晶（洞察沉淀）的查看与生成。\n【参数】--run（布尔，触发结晶管线）。\n【语义定义】双通道：无参本机形态 GET /api/crystals 列前 5 条（id+内容摘要）、远程薄客户端形态经 /mcp list_crystals 工具（同端点代理，机器 cli_token 可用）；--run 入队内核原生结晶管线（POST /api/v2/crystals/run，异步执行，进度看 queue list 或 App 队列页）——该端点无 MCP 工具面，远程薄客户端形态预检拦截。\n【注意】--run 是入队不是同步执行；远程形态只支持无参查看。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli crystal --run" },
-    CmdDoc { name: "extract", group: "检索与知识", brief: "从文件/文本萃取候选记忆",
+        detail_en: "[Purpose] View knowledge crystals or enqueue the crystallization pipeline.\n[Args] --run (boolean, enqueue crystallization job).\n[Semantics] Listing is dual-channel (GET /api/crystals or /mcp `list_crystals`); `--run` is host-only.\n[Notes] `--run` enqueues an async job; check progress with `st-cli queue list`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli crystal --run",
+        example_en: "st-cli crystal --run" },
+    CmdDoc { name: "extract", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "从文件/文本萃取候选记忆",
+        brief_en: "Extract candidate memories from file or text",
         detail: "【用途】把一篇文档/一段文本走记忆萃取（LLM 候选→噪声过滤→指纹止重→置信分流）。\n【参数】<文件路径或文本>（位置 0，必填）。\n【语义定义】参数按文件路径可读则读全文，否则按字面文本处理（文件读取发生在客户端本机，content 随体上行，跨机语义成立）；双通道：本机形态 POST /api/extract_memories（doc_type 固定 design）、远程薄客户端形态经 /mcp extract_memories 工具（同端点代理，content/doc_type 同形）；候选按置信分流 auto 入库 / pending 待确认；拒绝/转正过的同文候选按分空间指纹表抑制，不再重复进入分类/入库与 pending 人工处置（萃取主 LLM 调用在过滤之前，不因此节省）。\n【注意】萃取结果去 pending 队列处置。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli extract ./docs/README.md" },
-    CmdDoc { name: "audit", group: "检索与知识", brief: "审计日志查询（谁何时做了什么）",
+        detail_en: "[Purpose] Extract candidate memories from a document or text snippet.\n[Args] <file-or-text> (pos 0, required).\n[Semantics] Reads local file if readable, else sends literal text; dual-channel (POST /api/extract_memories or /mcp `extract_memories`).\n[Notes] Review mid-confidence candidates via `st-cli pending`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli extract ./docs/README.md",
+        example_en: "st-cli extract ./docs/README.md" },
+    CmdDoc { name: "audit", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "审计日志查询（谁何时做了什么）",
+        brief_en: "Query kernel audit log",
         detail: "【用途】内核审计日志查询。\n【参数】--limit 条数（默认 30）。\n【语义定义】GET /api/audit_log；每行输出 时间/用户/动作/目标id；无对应 MCP 工具面，远程薄客户端形态预检拦截（退出码 2），请在本机内核形态使用。\n【注意】只读命令，无写操作。",
-        example: "st-cli audit --limit 50" },
-    CmdDoc { name: "briefing", group: "检索与知识", brief: "每日简报（洞察/标记/语料动态）",
+        detail_en: "[Purpose] Query the kernel audit log.\n[Args] --limit <N> (default 30).\n[Semantics] Host-only GET /api/audit_log; blocked in remote thin-client mode.\n[Notes] Read-only operation.",
+        example: "st-cli audit --limit 50",
+        example_en: "st-cli audit --limit 50" },
+    CmdDoc { name: "briefing", group: "检索与知识", group_en: "Search & Knowledge",
+        brief: "每日简报（洞察/标记/语料动态）",
+        brief_en: "Daily briefing (insights, flags, corpus)",
         detail: "【用途】每日工作简报。\n【参数】--days 天数（默认 7）。\n【语义定义】双通道：本机形态 GET /api/briefing；远程薄客户端形态经 /mcp get_briefing 工具（同端点代理，days 透传——分发层 GET 参数裸序列化不做 schema 裁剪，端点语义 days 暂未生效，远端查询串与本地逐字节同形）；当前返回缓存简报。get_briefing 在身份作用域面 SPACE_UNSUPPORTED（身份不可用），CLI /mcp 通道恒走机器 cli_token（root 轨）不受影响。\n【注意】每日工作开始时先看简报是团队约定用法。",
-        example: "st-cli briefing --days 7" },
+        detail_en: "[Purpose] Display the daily working briefing.\n[Args] --days <N> (default 7).\n[Semantics] Dual-channel: GET /api/briefing or /mcp `get_briefing`.\n[Notes] Recommended at the start of a work session.",
+        example: "st-cli briefing --days 7",
+        example_en: "st-cli briefing --days 7" },
     // ── 知识库卷宗 ──
-    CmdDoc { name: "doc-new", group: "知识库卷宗", brief: "手写知识库新建/同名覆写（kb 模式）",
+    CmdDoc { name: "doc-new", group: "知识库卷宗", group_en: "Knowledge Base",
+        brief: "手写知识库新建/同名覆写（kb 模式）",
+        brief_en: "Create or overwrite a KB document (kb mode)",
         detail: "【用途】手写知识库文档新建入口（kb 模式：type=lib、稳定文件名、标题进 slug）。\n【参数】<标题>（位置 0，必填）；--file 路径（读文件全文为 content）与 --text 内容（字面正文）二选一——同给报错、都缺报错。\n【语义定义】双通道：本机形态 POST /api/add_document（title+content+type=note+kb=true）；远程薄客户端形态经 /mcp add_document 工具（内核同端点代理，title/content/type/kb 与本地请求体同名同形）；同名幂等覆写更新（响应 mode: created/updated）；lib/重名判定在内核端点，CLI 不重复判型。\n【注意】远程薄客户端形态走 /mcp 通道（网关白名单+身份 key 收口）；新卷用本命令，旧卷改内容用 doc-write。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli doc-new <标题> (--file 路径|--text 内容)\nst-cli doc-new \"评审规范\" --file ./review-spec.md" },
-    CmdDoc { name: "doc-write", group: "知识库卷宗", brief: "知识库卷宗全量覆写（仅 lib 卷）",
+        detail_en: "[Purpose] Create or idempotently overwrite a knowledge base document (kb mode, type=lib).\n[Args] <title> (pos 0, required); --file <path> OR --text <content> (mutually exclusive, one required).\n[Semantics] Dual-channel: POST /api/add_document or /mcp `add_document`.\n[Notes] Use `doc-new` for new docs; `doc-write` to overwrite existing lib docs.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli doc-new <标题> (--file 路径|--text 内容)\nst-cli doc-new \"评审规范\" --file ./review-spec.md",
+        example_en: "st-cli doc-new <title> (--file path|--text content)\nst-cli doc-new \"Review Spec\" --file ./review-spec.md" },
+    CmdDoc { name: "doc-write", group: "知识库卷宗", group_en: "Knowledge Base",
+        brief: "知识库卷宗全量覆写（仅 lib 卷）",
+        brief_en: "Full overwrite of a lib KB document",
         detail: "【用途】知识库卷宗（chunks.type=lib 的手写成品）全量覆写更新。\n【参数】<知识库文档>（位置 0，必填）；--file 路径 与 --text 内容 二选一——同给报错、都缺报错。\n【语义定义】双通道：本机形态 POST /api/write_document（file+content）；远程薄客户端形态经 /mcp write_document 工具（内核同端点代理，file/content 同名同形）；仅 type=lib 知识库卷可覆写，非 lib 内核拒「会话语料不可改」；覆写是全量替换非增量追加；CLI 不判型（判定在内核端点）。\n【注意】远程薄客户端形态走 /mcp 通道（网关白名单+身份 key 收口）；新卷用 doc-new，旧卷改内容用本命令。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli doc-write <知识库文档> (--file 路径|--text 内容)\nst-cli doc-write lib-team-rules.md --text \"新正文\"" },
-    CmdDoc { name: "doc-link", group: "知识库卷宗", brief: "登记增补篇→母卷关系（附注）",
+        detail_en: "[Purpose] Full overwrite of an existing knowledge base document (chunks.type=lib).\n[Args] <doc_file> (pos 0, required); --file <path> OR --text <content> (mutually exclusive, one required).\n[Semantics] Dual-channel: POST /api/write_document or /mcp `write_document`.\n[Notes] Full replacement, not append; non-lib corpus files are rejected by kernel.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli doc-write <知识库文档> (--file 路径|--text 内容)\nst-cli doc-write lib-team-rules.md --text \"新正文\"",
+        example_en: "st-cli doc-write <doc_file> (--file path|--text content)\nst-cli doc-write lib-team-rules.md --text \"New content\"" },
+    CmdDoc { name: "doc-link", group: "知识库卷宗", group_en: "Knowledge Base",
+        brief: "登记增补篇→母卷关系（附注）",
+        brief_en: "Link a supplement doc to a parent KB doc",
         detail: "【用途】登记知识库增补关系：增补篇指向母卷。\n【参数】<增补篇>（位置 0，必填）；<母卷>（位置 1，必填）；--note 说明（默认空，值参）。\n【语义定义】双通道：本机形态 POST /api/doc_supplement（action=register，child+parent+note）；远程薄客户端形态经 /mcp doc_link_supplement 工具（同端点代理，action/child/parent/note 同名同形）；ok:false 报错退出。\n【注意】文件名是稳定 slug 名，同 doc-new 产出的卷名。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli doc-link 增补篇.md 母卷.md --note \"v1.1 补充\"" },
-    CmdDoc { name: "doc-unlink", group: "知识库卷宗", brief: "解除增补篇与母卷的关系",
+        detail_en: "[Purpose] Register a supplement-to-parent document link.\n[Args] <child> (pos 0, required); <parent> (pos 1, required); --note <text>.\n[Semantics] Dual-channel: POST /api/doc_supplement or /mcp `doc_link_supplement` (action=register).\n[Notes] Filenames are stable slugs produced by `doc-new`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli doc-link 增补篇.md 母卷.md --note \"v1.1 补充\"",
+        example_en: "st-cli doc-link supplement.md parent.md --note \"v1.1 addendum\"" },
+    CmdDoc { name: "doc-unlink", group: "知识库卷宗", group_en: "Knowledge Base",
+        brief: "解除增补篇与母卷的关系",
+        brief_en: "Unlink a supplement doc from its parent",
         detail: "【用途】解除知识库增补关系。\n【参数】<增补篇>（位置 0，必填）。\n【语义定义】双通道：本机形态 POST /api/doc_supplement（action=unregister，child）；远程薄客户端形态经 /mcp doc_link_supplement 工具（同端点代理，action/child 同名同形）；ok:false 报错退出。\n【注意】只解除关系，不删除增补篇本身。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli doc-unlink 增补篇.md" },
-    CmdDoc { name: "doc-sync", group: "知识库卷宗", brief: "知识库 Markdown 双向受控同步（哈希乐观锁）",
+        detail_en: "[Purpose] Remove a supplement-to-parent document link.\n[Args] <child> (pos 0, required).\n[Semantics] Dual-channel: POST /api/doc_supplement or /mcp `doc_link_supplement` (action=unregister).\n[Notes] Only removes the link; does not delete the document.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli doc-unlink 增补篇.md",
+        example_en: "st-cli doc-unlink supplement.md" },
+    CmdDoc { name: "doc-sync", group: "知识库卷宗", group_en: "Knowledge Base",
+        brief: "知识库 Markdown 双向受控同步（哈希乐观锁）",
+        brief_en: "Two-way controlled Markdown sync for KB docs",
         detail: "【用途】将 type=lib 知识库卷与本地 Markdown 目录做三方哈希比对同步（Pull/Push/Conflict，冲突绝不静默覆盖）。\n【参数】--dir <目录>（默认 ./shutong-docs）；--dry-run（仅预览同步计划）。\n【语义定义】本机内核形态执行，基于 .shutong-sync-state.json 乐观锁检测三方冲突；远程薄客户端形态预检拦截（本地目录与内核主机不在同机，退出码 2）。\n【注意】仅同步 type=lib 知识库文档，遇到三方冲突时跳过并保留双方内容。\n【测试】连测试内核须设 ST_CLI_BASE；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli doc-sync --dir ./docs-sync --dry-run" },
+        detail_en: "[Purpose] Three-way hash-checked sync between type=lib KB docs and a local Markdown directory.\n[Args] --dir <dir> (default ./shutong-docs); --dry-run (preview plan only).\n[Semantics] Host-only; uses .shutong-sync-state.json optimistic locking and never silently overwrites conflicts.\n[Notes] Syncs type=lib documents only.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli doc-sync --dir ./docs-sync --dry-run",
+        example_en: "st-cli doc-sync --dir ./docs-sync --dry-run" },
     // ── 会话 ──
-    CmdDoc { name: "sessions", group: "会话", brief: "会话扫描、检索、导出交接、治理、推送与后台同步",
+    CmdDoc { name: "sessions", group: "会话", group_en: "Sessions",
+        brief: "会话扫描、检索、导出交接、治理、推送与后台同步",
+        brief_en: "Scan, search, export, manage, push & watch sessions",
         detail: "【用途】AI 工具会话文件的发现、全文检索、轻量交接导出、重命名/删除治理、一次性推送与后台无感增量同步（支持 zcode/opencode/antigravity/gemini_cli/codex/cursor/cindy SQLite+JSONL/claude_code/openclaw）。\n【参数】scan [--tool all|zcode|opencode|antigravity|gemini_cli|codex|cursor|cindy|claude_code|openclaw]（默认 all）[--limit N]（默认 10）[--local 扫本机目录]；search <关键词> [--tool ...] [--space ...] [--scope all|conversation|user] [--since 7d|YYYY-MM-DD] [--sort relevance|newest] [--limit N] [--cursor C] [--fresh] [--json]；status [--space ...] [--json]；export <session_key> [--format handoff|md|json] [--redact] [--recent N] [--out <路径>] [--json]；rename <session_key> --title <新标题>；delete <session_key> [--execute]；import --file <路径>（必填）[--tool <工具名>]；push [--tool <工具名>|all] [--file <本机路径或 sqlite://>] [--limit N] [--space <空间>] [--full 全量分片上传]；watch [install|uninstall|status [--json]] [--once] [--dry-run] [--force] [--interval N] [--quiet N] [--max-age-days N] [--tool <工具名>|all] [--limit N] [--space <空间>] [--verbose]。\n【语义定义】scan（不加 --local）走 GET /api/session_scan 列内核主机目录（远程薄客户端经 /mcp scan_sessions 工具代理，加 --local 则直接扫当前客户端本机目录，ZCode/OpenCode/Cindy 只读直读 SQLite 库并返回 sqlite:// URI）；search/status/export 本机走 GET /api/v2/sessions/search、/status、/export，远程走 /mcp search_sessions（严格按授权空间过滤，export 支持 handoff/md/json + --redact 脱敏）；rename/delete 为本机治理端点（delete 须传 --execute 才真删，保留已提炼 L1 记忆）；import 走 POST /api/session_import（只支持落盘文本会话，sqlite:// 会被拒）；push 在本机或远程均通过 upload_session / POST /api/session_upload 幂等上传本地解析后的会话（支持 sqlite:// URI）；watch 通过 v2 状态账本、字节偏移增量 tailing 与批次内容哈希实现无感增量同步（48+3 尾窗、failed_mtime 3 次失败冷却可由 --force 绕过），watch install 生成并加载 macOS LaunchAgent（不写入任何密钥）。\n【注意】薄客户端建议运行 `st-cli sessions watch install` 开启后台无感自动同步。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli sessions scan --local --tool all --limit 20\nst-cli sessions search \"ERR_CONNECTION_RESET\" --scope conversation --limit 10\nst-cli sessions export codex:abc123 --format handoff --redact\nst-cli sessions rename codex:abc123 --title \"会话 V3 对标改造\"\nst-cli sessions delete codex:abc123 --execute\nst-cli sessions sync-meta --export\nst-cli sessions status --json\nst-cli sessions push --tool zcode --limit 5 --full\nst-cli sessions watch --once --force --verbose" },
-    CmdDoc { name: "hook", group: "会话", brief: "宿主钩子内部入口（stdin JSON 进）",
+        detail_en: "[Purpose] Discover, search, export, rename/delete, push, and background-watch AI tool sessions.\n[Args] scan [--tool ...] [--limit N] [--local]; search <query> [--tool ...] [--space ...] [--scope all|conversation|user] [--since ...] [--sort ...] [--limit N] [--cursor C] [--fresh] [--json]; status [--space ...] [--json]; export <session_key> [--format handoff|md|json] [--redact] [--recent N] [--out <path>] [--json]; rename <session_key> --title <title>; delete <session_key> [--execute]; import --file <path> [--tool ...]; push [--tool ...] [--file ...] [--limit N] [--space ...] [--full]; watch [install|uninstall|status [--json]] [--once] [--dry-run] [--force] [--interval N] [--quiet N] [--max-age-days N] [--tool ...] [--limit N] [--space ...] [--verbose].\n[Semantics] `scan`/`search`/`status`/`export`/`push` are dual-channel; `rename`/`delete`/`import` are host-only; `watch install` sets up a macOS LaunchAgent.\n[Notes] Thin clients should run `st-cli sessions watch install` for automatic background sync.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli sessions scan --local --tool all --limit 20\nst-cli sessions search \"ERR_CONNECTION_RESET\" --scope conversation --limit 10\nst-cli sessions export codex:abc123 --format handoff --redact\nst-cli sessions rename codex:abc123 --title \"会话 V3 对标改造\"\nst-cli sessions delete codex:abc123 --execute\nst-cli sessions sync-meta --export\nst-cli sessions status --json\nst-cli sessions push --tool zcode --limit 5 --full\nst-cli sessions watch --once --force --verbose",
+        example_en: "st-cli sessions scan --local --tool all --limit 20\nst-cli sessions search \"ERR_CONNECTION_RESET\" --scope conversation --limit 10\nst-cli sessions export codex:abc123 --format handoff --redact\nst-cli sessions rename codex:abc123 --title \"Session V3 refactor\"\nst-cli sessions delete codex:abc123 --execute\nst-cli sessions sync-meta --export\nst-cli sessions status --json\nst-cli sessions push --tool zcode --limit 5 --full\nst-cli sessions watch --once --force --verbose" },
+    CmdDoc { name: "hook", group: "会话", group_en: "Sessions",
+        brief: "宿主钩子内部入口（stdin JSON 进）",
+        brief_en: "Internal host lifecycle hook entrypoint",
         detail: "【用途】宿主（zcode/codex 等）钩子事件的处理入口，由 setup 接线后自动调用。\n【参数】--event SessionStart|UserPromptSubmit|Stop（必填，缺省直接报用法）；--tool 宿主名（Stop 归档用，默认 zcode）。\n【语义定义】stdin 收宿主 JSON（上限 1MB）；钩子态总开关 ST_HOOK_SILENT——本进程任何失败静默退出 0（记忆系统故障绝不阻塞编码）；SessionStart 注入简报+规则栈、UserPromptSubmit 按中英触发词召回（kind=all）、Stop 归档会话；远端形态经 /mcp 工具面（本机扫描+上传）；stdout 恒干净，非空才输出 additionalContext JSON（上限 6000 字）。\n【注意】一般不手动调用；若本机已安装或常驻运行覆盖同 tool 的 `sessions watch`，Stop 会自动避让跳过上传（由 watch 统一做全量增量切片），设 ST_HOOK_STOP_FORCE=1 可强制上传；排障可配 ST_HOOK_LOCAL=1 强制走本机路径。",
-        example: "st-cli hook --event Stop --tool zcode（宿主自动调用形态）" },
+        detail_en: "[Purpose] Internal lifecycle hook entrypoint invoked by host runners configured via `setup`.\n[Args] --event SessionStart|UserPromptSubmit|Stop (required); --tool <host> (default zcode).\n[Semantics] Reads host JSON from stdin (1MB cap). Under ST_HOOK_SILENT, any failure exits 0 so memory issues never block coding.\n[Notes] Stop automatically yields when `sessions watch` covers the same tool (override with ST_HOOK_STOP_FORCE=1).",
+        example: "st-cli hook --event Stop --tool zcode（宿主自动调用形态）",
+        example_en: "st-cli hook --event Stop --tool zcode (invoked automatically by host)" },
     // ── 队列与任务 ──
-    CmdDoc { name: "queue", group: "队列与任务", brief: "后台任务队列：查看/入队/取消/统计",
+    CmdDoc { name: "queue", group: "队列与任务", group_en: "Queue & Jobs",
+        brief: "后台任务队列：查看/入队/取消/统计",
+        brief_en: "Background job queue: list/add/cancel/stats",
         detail: "【用途】内核后台任务队列的操作面。\n【参数】list；add <kind>（可带旗标参数）；cancel <任务id>（数字）；stats。\n【语义定义】add 的 args 白名单：review_auto 可加 --backlog（忽略宽限期清积压）与 --dry-run（只出预演清单零写入）；wiki_roll 可加 --dry-run（只出陈旧度选型报告零重生）；entities_rebuild 可加 --report（只出机器名分布报告零写入）；chunks_dedup 可加 --dry-run（缺省即干跑，只出清洗报告零写入）/ --execute（真删，须先有新鲜冷备份否则拒绝执行）/ --vacuum（随 --execute 物理回收空间），其余 kind 服务端拒绝 args；cancel 支持 -1 这类负数短参；run 子命令已由内核原生队列替代；写子命令 ok:false 报错退出。任务队列是内核主机运维面（MCP queue_add/queue_jobs 等身份面整面拒），远程薄客户端形态预检拦截（退出码 2），请在本机内核形态使用。\n【注意】任务状态图符：⏳排队/▶️运行/✅完成/❌失败/🛑killed/🚫取消。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli queue list\nst-cli queue add review_auto --backlog\nst-cli queue cancel 12" },
+        detail_en: "[Purpose] Manage the kernel background job queue.\n[Args] list; add <kind> [--backlog] [--dry-run] [--report] [--execute] [--vacuum]; cancel <job_id>; stats.\n[Semantics] Host-only (/api/queue*); blocked in remote thin-client mode.\n[Notes] Status icons: ⏳queued / ▶️running / ✅done / ❌failed / 🛑killed / 🚫cancelled.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli queue list\nst-cli queue add review_auto --backlog\nst-cli queue cancel 12",
+        example_en: "st-cli queue list\nst-cli queue add review_auto --backlog\nst-cli queue cancel 12" },
     // ── 接入与运维 ──
-    CmdDoc { name: "setup", group: "接入与运维", brief: "宿主一键接线（MCP+钩子+指令）",
+    CmdDoc { name: "setup", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "宿主一键接线（MCP+钩子+指令）",
+        brief_en: "One-command host wiring (MCP + hooks + rules)",
         detail: "【用途】AI 宿主一键接线：MCP 工具 + 三事件钩子 + AGENTS.md 指令注入三件套。\n【参数】--tool zcode|codex|claude_code|cursor|gemini_cli|openclaw|all|none（默认 all）；--server URL（默认当前 base 解析链，远程客户端形态自动指向远端）；--token T（默认凭据链：--token > env/auth.json/镜像/client.json > tokens.json 兜底）；--agents PATH（覆盖 zcode 的 AGENTS.md 位置）。\n【语义定义】幂等注入与迁移：托管区块/钩子组重复执行不叠加、旧形态自动迁移；只动 shutong 自己的条目，写前备份 .bak-shutong；远程形态持久化 client.json（裸钩子命令干净环境可解析）；--tool none 仅持久化不接线；完成后宿主须重启加载 MCP 与钩子。\n【注意】codex 首次接线须在 Codex 内跑一次 /hooks 审核信任新钩子。",
-        example: "st-cli setup --tool zcode\nst-cli setup --tool all --server https://host.example.com:8431" },
-    CmdDoc { name: "token", group: "接入与运维", brief: "内核访问令牌签发与列表（本机）",
+        detail_en: "[Purpose] Wire AI hosts with MCP tools, 3-event lifecycle hooks, and managed instruction blocks.\n[Args] --tool zcode|codex|claude_code|cursor|gemini_cli|openclaw|opencode|windsurf|antigravity|all|none (default all); --profile core|full; --lang en|zh-CN; --server URL; --token T; --agents PATH.\n[Semantics] Idempotent injection & migration; creates .bak-shutong backups before writing; persists client.json in remote mode.\n[Notes] Restart the host after setup to load MCP & hooks.",
+        example: "st-cli setup --tool zcode\nst-cli setup --tool all --server https://host.example.com:8431",
+        example_en: "st-cli setup --tool zcode\nst-cli setup --tool all --server https://host.example.com:8431" },
+    CmdDoc { name: "token", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "内核访问令牌签发与列表（本机）",
+        brief_en: "Issue & list kernel access tokens (local)",
         detail: "【用途】内核访问令牌（st_ 前缀）的签发与查看；doctor-keychain 只读诊断钥匙串污染。\n【参数】add <用户名> [--admin|--viewer] [--spaces sp_a,default]；list；doctor-keychain。\n【语义定义】直读写本机 tokens.json（flock 互斥+原子替换+0600，v2 信封/平铺双形态兼容）；角色缺省 member；--spaces 逗号分隔空间列表，未声明时 admin=全空间、其余角色仅 default；远程薄客户端形态直接报错（本机令牌对远端内核无效，须在主机执行）；doctor-keychain 只读列出钥匙串 shutong.* 条目并标记疑似测试假值（k_/FAKE 前缀或长度<30），不写不删——清理须 owner 逐条人工确认。\n【注意】令牌真值能进钥匙串则文件只留 kc: 引用；签发后令牌只显示一次；隔离验证请先 source scripts/blackbox_env.sh 隔离环境。",
-        example: "st-cli token add alice --admin\nst-cli token list\nst-cli token doctor-keychain" },
-    CmdDoc { name: "connect", group: "接入与运维", brief: "远程薄客户端接入（写 client.json）",
+        detail_en: "[Purpose] Issue and list local kernel access tokens (`st_` prefix), or diagnose keychain entries.\n[Args] add <user> [--admin|--viewer] [--spaces sp_a,default]; list; doctor-keychain.\n[Semantics] Host-only; reads/writes tokens.json with flock + atomic rename + 0600.\n[Notes] Secret is shown once on creation; isolate black-box tests with `source scripts/blackbox_env.sh`.",
+        example: "st-cli token add alice --admin\nst-cli token list\nst-cli token doctor-keychain",
+        example_en: "st-cli token add alice --admin\nst-cli token list\nst-cli token doctor-keychain" },
+    CmdDoc { name: "connect", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "远程薄客户端接入（写 client.json）",
+        brief_en: "Connect remote thin client (writes client.json)",
         detail: "【用途】把本机接入远程书童主机：兑换/验证身份后写 ~/.shutong/client.json（0600），之后 st-cli/st-mcp/setup 全链路自动指向远端。\n【参数】<配对链接|服务器URL>（位置 0，必填）；--key 身份key（直连 URL 必给，配对链接免）；--space 空间（默认取 whoami 首空间）；--repin（显式重钉角色）。\n【语义定义】配对链接（?pair= 或 /api/v2/remote_pair/redeem?token= 形态）一次性兑换；whoami 验证身份（user/role/spaces）；角色钉住纵深防御：同 base 的服务端声明抬升（角色升高或空间集扩张）拒绝更新，--repin 才放行。\n【注意】双凭据池：机器 cli_token 走 /mcp 通道（setup 接线/doctor 体检），tokens.json 身份 key 走 /remote-api 面（本命令 --key）——不可互替；反代 SSO 域名 /remote-api 会被 302 登录页拦截（connect 会明确提示），CLI 接入改用 setup.sh（bash setup.sh host.example.com）。记忆只记录在主机端，本机模型自带；接好后跑 setup 写宿主 MCP 配置。",
-        example: "st-cli connect \"https://host.example.com/?pair=example\"" },
-    CmdDoc { name: "doctor", group: "接入与运维", brief: "环境体检（本机/远程双形态）",
+        detail_en: "[Purpose] Connect this machine to a remote Shutong host and write ~/.shutong/client.json (0600).\n[Args] <pair-url|server-url> (pos 0, required); --key <identity-key>; --space <space>; --repin.\n[Semantics] Redeems one-time pairing links or verifies identity via /remote-api/v1/whoami; refuses role/space escalation unless `--repin` is passed.\n[Notes] Uses two credential pools: machine cli_token (/mcp) and identity key (/remote-api). Behind SSO proxies, use setup.sh.",
+        example: "st-cli connect \"https://host.example.com/?pair=example\"",
+        example_en: "st-cli connect \"https://host.example.com/?pair=example\"" },
+    CmdDoc { name: "doctor", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "环境体检（本机/远程双形态）",
+        brief_en: "Environment health check (local & remote)",
         detail: "【用途】链路健康体检。\n【参数】无参数。\n【语义定义】本机形态：GET /api/doctor 检查项 + 关键锁持有者探测（端点缺失软跳过）；远程薄客户端形态：远端可达/身份、MCP 工具面 /mcp（tools/list）、只读工具实调 kg_stats；反代 SSO 域名形态的身份探测降级为提示（CLI 通道不依赖它）；不健康退出码 1。\n【注意】远程体检不依赖 /remote-api 网页登录态。",
-        example: "st-cli doctor" },
-    CmdDoc { name: "verify", group: "接入与运维", brief: "主张核查（整段/句级管线，verdict 门）",
+        detail_en: "[Purpose] Run end-to-end health checks.\n[Args] None.\n[Semantics] Local: GET /api/doctor + lock probes. Remote: reachability/whoami, /mcp tools/list, and live `kg_stats` call. Exits 1 if unhealthy.\n[Notes] Remote checks do not depend on /remote-api web login state.",
+        example: "st-cli doctor",
+        example_en: "st-cli doctor" },
+    CmdDoc { name: "verify", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "主张核查（整段/句级管线，verdict 门）",
+        brief_en: "Verify claims against memory (verdict gate)",
         detail: "【用途】发前核查：把结论文本对照记忆库核查是否被支撑。\n【参数】<结论文本>（位置 0，无 --file 时的整段核查）；--file <报告路径>（整篇报告句级核查）；--llm（句级 LLM 判定）；--json（原始 JSON 输出）。\n【语义定义】双通道：本机形态 POST /api/claims_check、远程薄客户端形态经 /mcp claims_check 工具（同端点代理，text/sentences/llm 同形，句级响应形状一致）；无 --file 走整段核查；--file 读全文后 sentences=true 句级管线（拆句→混合召回→裁定），汇总 OK/SUPERSEDED/CONTESTED/UNSUPPORTED；verdict 门：仅 pass 放行，block/缺 verdict（错误形态或旧内核）一律退出码 2，可被编排方捕获。\n【注意】文件为空直接报错；--file 与位置参数二选一，给 --file 优先。",
-        example: "st-cli verify \"api-gateway 限流阈值不可低于上游连接池上限\"\nst-cli verify --file report.md --llm" },
-    CmdDoc { name: "serve", group: "接入与运维", brief: "已退役占位：内核即全服务",
+        detail_en: "[Purpose] Verify claims or a report against stored memories.\n[Args] <text> (pos 0); --file <report_path> (sentence-level pipeline); --llm; --json.\n[Semantics] Dual-channel: POST /api/claims_check or /mcp `claims_check`. Exits 2 unless verdict is `pass`.\n[Notes] Empty files fail immediately; `--file` takes precedence over positional text.",
+        example: "st-cli verify \"api-gateway 限流阈值不可低于上游连接池上限\"\nst-cli verify --file report.md --llm",
+        example_en: "st-cli verify \"api-gateway rate limit must not be below upstream pool size\"\nst-cli verify --file report.md --llm" },
+    CmdDoc { name: "serve", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "已退役占位：内核即全服务",
+        brief_en: "Retired placeholder: kernel serves all",
         detail: "【用途】历史命令占位，已退役。\n【参数】无参数，执行即报错退出。\n【语义定义】内核即全服务：App 启动即得 8431 端口；远程 MCP 走 /mcp 域名通道，无需独立 serve。\n【注意】保留命令名只为给老脚本明确报错指引。",
-        example: "st-cli serve（恒报错：见退役提示）" },
-    CmdDoc { name: "upgrade", group: "接入与运维", brief: "本机升级、冷快照还原点与双回滚",
+        detail_en: "[Purpose] Retired legacy command placeholder.\n[Args] None (always exits with error).\n[Semantics] Kernel serves port 8431 directly; remote MCP uses /mcp.\n[Notes] Kept only to give legacy scripts a clear migration error.",
+        example: "st-cli serve（恒报错：见退役提示）",
+        example_en: "st-cli serve (always exits with retirement notice)" },
+    CmdDoc { name: "upgrade", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "本机升级、冷快照还原点与双回滚",
+        brief_en: "Host upgrade, restore points & rollback",
         detail: "【用途】本机运维升级生命周期管理：版本一致性查看、通道检查、零副作用预检、原子升级与自动/手动双回滚。\n【参数】status [--json]；check [--channel stable|beta] [--feed <url-or-file>] [--json]；preflight --from-dir <dir> [--allow-downgrade] [--json]；apply --from-dir <dir> [--allow-downgrade] [--channel stable|beta] [--json]；list [--json]；rollback <id> [--mode bin-only|bin-and-data] [--yes] [--force] [--json]；prune [--keep 3] [--dry-run] [--json]。\n【语义定义】仅限本机主机形态使用（远程薄客户端预检拦截）；退出码 0=成功，2=预检拦截，10=失败已自动回滚，20=需人工介入。\n【注意】bin-and-data 手动回退必须传 --yes，且执行前会自动创建 pre-rollback 保护快照。",
-        example: "st-cli upgrade status --json\nst-cli upgrade preflight --from-dir ./target/release\nst-cli upgrade list" },
-    CmdDoc { name: "skill", group: "接入与运维", brief: "技能列表/新增/删除/同步 AGENTS.md",
+        detail_en: "[Purpose] Manage host upgrade lifecycle: status, channel check, preflight, atomic apply, and rollback.\n[Args] status [--json]; check [--channel stable|beta] [--feed <url-or-file>] [--json]; preflight --from-dir <dir> [--allow-downgrade] [--json]; apply --from-dir <dir> [--allow-downgrade] [--channel stable|beta] [--json]; list [--json]; rollback <id> [--mode bin-only|bin-and-data] [--yes] [--force] [--json]; prune [--keep 3] [--dry-run] [--json].\n[Semantics] Host-only; exit codes: 0=ok, 2=preflight blocked, 10=rolled back, 20=needs intervention.\n[Notes] `bin-and-data` rollback requires `--yes` and creates a pre-rollback snapshot.",
+        example: "st-cli upgrade status --json\nst-cli upgrade preflight --from-dir ./target/release\nst-cli upgrade list",
+        example_en: "st-cli upgrade status --json\nst-cli upgrade preflight --from-dir ./target/release\nst-cli upgrade list" },
+    CmdDoc { name: "skill", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "技能列表/新增/删除/同步 AGENTS.md",
+        brief_en: "Skills: list/add/drop/discover/sync AGENTS.md",
         detail: "【用途】团队技能的增删查与同步到宿主指令文件。\n【参数】list；add <技能名> --file <正文文件>（正文非空校验）；drop <名|id>（按名自动解析 id）；sync [--agents PATH]。\n【语义定义】list 走 GET /api/skill_list（含启用态图符）；add/drop 写命令 ok:false 报错退出；sync 把启用技能写成 AGENTS.md 托管区块（SHUTONG:SKILLS 标记幂等替换），缺省宿主按 ST_HOME/cwd 推导 + openclaw 约定路径，--agents 显式指定。技能面属运维域（sync 写内核主机侧宿主文件，主机路径语义跨机不成立），远程薄客户端形态预检拦截（退出码 2），请在本机内核形态使用。\n【注意】sync 单宿主写失败会逐条列出原因。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli skill list\nst-cli skill add 评审七步法 --file ./skill.md" },
-    CmdDoc { name: "export", group: "接入与运维", brief: "记忆/语料/会话 JSONL 导出",
+        detail_en: "[Purpose] Manage team skills and sync them to host instruction files.\n[Args] list; add <name> --file <path>; drop <name|id>; discover [--enqueue]; sync [--agents PATH].\n[Semantics] Host-only; blocked in remote thin-client mode.\n[Notes] `sync` reports per-host write failures.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli skill list\nst-cli skill add 评审七步法 --file ./skill.md",
+        example_en: "st-cli skill list\nst-cli skill add review-checklist --file ./skill.md" },
+    CmdDoc { name: "export", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "记忆/语料/会话 JSONL 导出",
+        brief_en: "Export memories/corpus/sessions as JSONL",
         detail: "【用途】把库内数据导出为 JSONL 归档。\n【参数】--out 目录（默认 ./shutong-export）；--type 类型（默认 all）；--zip（布尔，未生效仅告警）。\n【语义定义】POST /api/export（out+types）；导出文件写在内核主机磁盘（--out 为主机路径），远程薄客户端形态预检拦截（客户端机器取不到产物，跨机落盘语义不成立，退出码 2），请在本机内核形态使用；--zip 打包留 Python exporter，本次仅 JSONL。\n【注意】与 wiki-export（Wiki 页导出）是两个命令。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli export --out ./export-2026-10" },
-    CmdDoc { name: "ingest", group: "接入与运维", brief: "摄取语料目录入库（缺省 inbox）",
+        detail_en: "[Purpose] Export database records as JSONL archives.\n[Args] --out <dir> (default ./shutong-export); --type <types> (default all); --capsule <space>.\n[Semantics] Host-only POST /api/export; writes to kernel host disk; blocked in remote mode.\n[Notes] Distinct from `wiki-export`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli export --out ./export-2026-10",
+        example_en: "st-cli export --out ./export-2026-10" },
+    CmdDoc { name: "ingest", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "摄取语料目录入库（缺省 inbox）",
+        brief_en: "Ingest corpus directory into knowledge store",
         detail: "【用途】把语料目录整批摄取入库（分块+嵌入）。\n【参数】--dir 路径（不传则由内核用缺省 inbox 目录，收口到数据根兄弟 corpus/inbox）。\n【语义定义】POST /api/ingest；--dir 与缺省 inbox 均按内核主机磁盘解析，远程薄客户端形态预检拦截（内核机路径运维，ingest_corpus 工具在身份面整面拒，退出码 2），请在本机内核形态使用；返回 files/chunks/failed 真实统计；目录不存在等错误 ok:false 报错退出。\n【注意】摄取后语料进检索面（chunks），与记忆（remember）是两条通道。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli ingest --dir ./corpus/inbox" },
-    CmdDoc { name: "eval", group: "接入与运维",
+        detail_en: "[Purpose] Ingest a corpus directory (chunk + embed) into the knowledge store.\n[Args] --dir <path> (defaults to kernel inbox directory).\n[Semantics] Host-only POST /api/ingest; blocked in remote mode; exits 2 on ok:false.\n[Notes] Ingested corpus goes to chunks, separate from `remember`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli ingest --dir ./corpus/inbox",
+        example_en: "st-cli ingest --dir ./corpus/inbox" },
+    CmdDoc { name: "eval", group: "接入与运维", group_en: "Setup & Ops",
         brief: "评测集跑分（longmemeval 别名）",
+        brief_en: "Run retrieval evaluation suite",
         detail: "【用途】对冻结评测题集跑检索回归（eval 引擎）。\n【参数】--set 50 使用内嵌题集（默认），--set 150 使用 ST_EVAL_FILE 指定的 JSONL 或通用示例；--search-kind <chunk|memory|all> 覆盖检索车道（也可在题集 JSONL 每行写 search_kind）。--file 用于 --trend 的趋势文件。\n【语义定义】本地评测执行器，产趋势 jsonl；检索执行直打 /api/search（评测引擎不走 MCP 通道），远程薄客户端形态预检拦截（退出码 2）；别名 longmemeval 等价。\n【注意】开发回归用，接入方日常用不到。",
-        example: "ST_EVAL_FILE=$HOME/evalset.jsonl st-cli eval --set 150" },
-    CmdDoc { name: "entities", group: "接入与运维", brief: "实体详情/合并/删除（预演-执行两段式）",
+        detail_en: "[Purpose] Run retrieval regression benchmarks against frozen eval sets.\n[Args] --set 50|150; --search-kind chunk|memory|all; --file <trend.jsonl>.\n[Semantics] Host-only local eval runner (alias: longmemeval); blocked in remote mode.\n[Notes] Developer regression tool.",
+        example: "ST_EVAL_FILE=$HOME/evalset.jsonl st-cli eval --set 150",
+        example_en: "ST_EVAL_FILE=$HOME/evalset.jsonl st-cli eval --set 150" },
+    CmdDoc { name: "entities", group: "接入与运维", group_en: "Setup & Ops",
+        brief: "实体详情/合并/删除（预演-执行两段式）",
+        brief_en: "Entity details, merge, and delete (two-step)",
         detail: "【用途】知识图谱实体的详情查看与治理（合并/删除）。\n【参数】<name>（位置 0，必填）；--merge T（合并到目标实体，预演）；--merge T --execute（执行合并）；--delete（删除预览牵连）；--delete --apply（真删）。\n【语义定义】无旗标 GET /api/entity_detail（名称/关联数/关联 top 20）；--merge 预演走 /api/entity_merge_preview、--execute 走 /api/entity_merge_apply；--delete 走 /api/v2/entities/delete（apply 缺省 false 只预览）；预演后输出确认执行命令。无对应 MCP 工具面（entity_search/related_entities 是别的端点），远程薄客户端形态预检拦截（退出码 2），请在本机内核形态使用。\n【注意】合并/删除都是先预演后执行，防误操作。\n【测试】连测试内核须设 ST_CLI_BASE（如 http://127.0.0.1:8432）；ST_KERNEL_PORT 无效；默认直连生产",
-        example: "st-cli entities api-gateway\nst-cli entities 旧实体名 --merge 新实体名 --execute" },
+        detail_en: "[Purpose] Inspect, merge, or delete knowledge graph entities.\n[Args] <name> (pos 0, required); --merge <target> [--execute]; --delete [--apply].\n[Semantics] Host-only; merge and delete default to dry-run preview before applying.\n[Notes] Always preview before `--execute` or `--apply`.\n[Testing] Set ST_CLI_BASE for test kernels; ST_KERNEL_PORT does not redirect st-cli.",
+        example: "st-cli entities api-gateway\nst-cli entities 旧实体名 --merge 新实体名 --execute",
+        example_en: "st-cli entities api-gateway\nst-cli entities old-entity --merge new-entity --execute" },
 ];
 
 /// 全量 help 渲染（纯函数）——六域分组 name+brief 对齐排版，尾部详情指引
-fn render_help_all() -> String {
-    let mut out = String::from("书童 st-cli（Rust 薄壳 → 内核 :8431，ST_CLI_BASE 可覆盖）\n\n");
-    for g in GROUPS {
-        let entries: Vec<&CmdDoc> = COMMANDS.iter().filter(|c| c.group == *g).collect();
+fn render_help_all_for(locale: Locale) -> String {
+    let mut out = match locale {
+        Locale::Zh => String::from("书童 st-cli（Rust 薄壳 → 内核 :8431，ST_CLI_BASE 可覆盖）\n\n"),
+        Locale::En => String::from("Shutong st-cli (Rust thin CLI -> kernel :8431, override via ST_CLI_BASE)\n\n"),
+    };
+    let groups = match locale {
+        Locale::Zh => GROUPS,
+        Locale::En => GROUPS_EN,
+    };
+    for (idx, g) in groups.iter().enumerate() {
+        let g_zh = GROUPS[idx];
+        let entries: Vec<&CmdDoc> = COMMANDS.iter().filter(|c| c.group == g_zh).collect();
         let w = entries.iter().map(|c| c.name.len()).max().unwrap_or(0);
         out.push_str(&format!("── {g} ──\n"));
         for c in &entries {
-            out.push_str(&format!("  {:<w$}  {}\n", c.name, c.brief, w = w));
+            let brief = match locale {
+                Locale::Zh => c.brief,
+                Locale::En => c.brief_en,
+            };
+            out.push_str(&format!("  {:<w$}  {}\n", c.name, brief, w = w));
         }
         out.push('\n');
     }
-    out.push_str("详情：st-cli help <命令>（如 st-cli help doc-new）\n");
+    match locale {
+        Locale::Zh => out.push_str("详情：st-cli help <命令>（如 st-cli help doc-new）\n"),
+        Locale::En => out.push_str("Details: st-cli help <command> (e.g. st-cli help doc-new)\n"),
+    }
     out
 }
 
+fn render_help_all() -> String {
+    render_help_all_for(i18n::locale())
+}
+
 /// 单命令 help 渲染（纯函数）——brief+detail+example；未知名列出全部命令
-fn render_help_one(name: &str) -> String {
+fn render_help_one_for(name: &str, locale: Locale) -> String {
     let Some(c) = COMMANDS.iter().find(|c| c.name == name) else {
         let names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
-        return format!(
-            "未知命令: {name}——可用命令（{} 个）：{}\n详情：st-cli help <命令>（如 st-cli help doc-new）\n",
-            COMMANDS.len(), names.join(" "));
+        return match locale {
+            Locale::Zh => format!(
+                "未知命令: {name}——可用命令（{} 个）：{}\n详情：st-cli help <命令>（如 st-cli help doc-new）\n",
+                COMMANDS.len(), names.join(" ")
+            ),
+            Locale::En => format!(
+                "Unknown command: {name} — available commands ({}): {}\nDetails: st-cli help <command> (e.g. st-cli help doc-new)\n",
+                COMMANDS.len(), names.join(" ")
+            ),
+        };
     };
-    let ex = c.example.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
-    format!("st-cli {} —— {}\n域：{}\n\n{}\n\n示例:\n{}\n", c.name, c.brief, c.group, c.detail, ex)
+    match locale {
+        Locale::Zh => {
+            let ex = c.example.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+            format!("st-cli {} —— {}\n域：{}\n\n{}\n\n示例:\n{}\n", c.name, c.brief, c.group, c.detail, ex)
+        }
+        Locale::En => {
+            let ex = c.example_en.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+            format!("st-cli {} — {}\nGroup: {}\n\n{}\n\nExamples:\n{}\n", c.name, c.brief_en, c.group_en, c.detail_en, ex)
+        }
+    }
+}
+
+fn render_help_one(name: &str) -> String {
+    render_help_one_for(name, i18n::locale())
+}
+
+/// Extract `--lang <val>` or `--lang=<val>` from argv (last occurrence wins),
+/// stripping leading `--lang` tokens before the subcommand while keeping trailing
+/// subcommand `--lang` flags intact for subcommands that inspect `a.opt("lang")`.
+fn extract_cli_lang(argv: &[String]) -> (Option<String>, Vec<String>) {
+    let mut lang: Option<String> = None;
+    let mut out = Vec::with_capacity(argv.len());
+    let mut seen_non_lang = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            lang = Some(val.to_string());
+            if seen_non_lang {
+                out.push(arg.clone());
+            }
+            i += 1;
+        } else if arg == "--lang" {
+            let next_val = argv.get(i + 1).filter(|v| !v.starts_with("--"));
+            if let Some(val) = next_val {
+                lang = Some(val.clone());
+                if seen_non_lang {
+                    out.push(arg.clone());
+                    out.push(val.clone());
+                }
+                i += 2;
+            } else {
+                if seen_non_lang {
+                    out.push(arg.clone());
+                }
+                i += 1;
+            }
+        } else {
+            seen_non_lang = true;
+            out.push(arg.clone());
+            i += 1;
+        }
+    }
+    (lang, out)
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let raw_argv: Vec<String> = std::env::args().skip(1).collect();
+    let (cli_lang, argv) = extract_cli_lang(&raw_argv);
+    i18n::set_cli_lang(cli_lang.as_deref());
     if argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-V") {
         println!("st-cli {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -634,15 +966,24 @@ fn main() {
         }
         "search" => {
             let q = a.pos(0);
-            if q.is_empty() { die("用法: st-cli search <query> [-n N] [--mode hybrid] [--capsule <db>] [--kind all|memory|chunk|entity] [--json] [--rerank 深重排] [--timing] [--trim 瘦身]"); }
+            if q.is_empty() {
+                die(t(
+                    "Usage: st-cli search <query> [-n N] [--mode hybrid] [--capsule <db>] [--kind all|memory|chunk|entity] [--json] [--rerank] [--timing] [--trim]",
+                    "用法: st-cli search <query> [-n N] [--mode hybrid] [--capsule <db>] [--kind all|memory|chunk|entity] [--json] [--rerank 深重排] [--timing] [--trim 瘦身]",
+                ));
+            }
             let n: i64 = a.opt("n").and_then(|v| v.parse().ok()).unwrap_or(5);
             if let Some(cap_path) = a.opt("capsule") {
                 let kind = a.opt("kind").unwrap_or("all");
                 let v = shutong_session::search_capsule_db(std::path::Path::new(cap_path), &q, n.max(1) as usize, kind)
-                    .unwrap_or_else(|e| die(&format!("离线胶囊检索失败: {e}")));
+                    .unwrap_or_else(|e| die(&if is_zh() {
+                        format!("离线胶囊检索失败: {e}")
+                    } else {
+                        format!("Offline capsule search failed: {e}")
+                    }));
                 if a.flag("json") { println!("{}", pretty(&v)); return; }
                 let arr = v["results"].as_array().cloned().unwrap_or_default();
-                if arr.is_empty() { println!("（无结果）"); return; }
+                if arr.is_empty() { println!("{}", t("(No results)", "（无结果）")); return; }
                 for (i, r) in arr.iter().enumerate() {
                     let score = r["score"].as_f64().unwrap_or(0.0);
                     let kind_lbl = r["kind"].as_str().unwrap_or("");
@@ -664,17 +1005,30 @@ fn main() {
                     a.flag("rerank"), a.flag("timing"), a.flag("trim")));
             // 内核降级返回 200+{error,...}（如模型未安装）——原直接 as_array
             // 渲染成「（无结果）」exit 0，走查实测模型缺失场景全静默
-            if let Some(e) = kernel_error_note(&v) { die(&format!("检索失败: {e}")); }
+            if let Some(e) = kernel_error_note(&v) {
+                die(&if is_zh() {
+                    format!("检索失败: {e}")
+                } else {
+                    format!("Search failed: {e}")
+                });
+            }
             if a.flag("json") { println!("{}", pretty(&v)); return; }
             if a.flag("timing") {
-                let t = &v["timing"];
-                println!("⏱ 嵌入 {}ms · 载入 {}ms · 扫描 {}ms · 重排 {}ms · 融合 {}ms · 总计 {}ms",
-                    t["embed_ms"].as_f64().unwrap_or(0.0), t["load_ms"].as_f64().unwrap_or(0.0),
-                    t["scan_ms"].as_f64().unwrap_or(0.0), t["rerank_ms"].as_f64().unwrap_or(0.0),
-                    t["fuse_ms"].as_f64().unwrap_or(0.0), t["total_ms"].as_f64().unwrap_or(0.0));
+                let tm = &v["timing"];
+                if is_zh() {
+                    println!("⏱ 嵌入 {}ms · 载入 {}ms · 扫描 {}ms · 重排 {}ms · 融合 {}ms · 总计 {}ms",
+                        tm["embed_ms"].as_f64().unwrap_or(0.0), tm["load_ms"].as_f64().unwrap_or(0.0),
+                        tm["scan_ms"].as_f64().unwrap_or(0.0), tm["rerank_ms"].as_f64().unwrap_or(0.0),
+                        tm["fuse_ms"].as_f64().unwrap_or(0.0), tm["total_ms"].as_f64().unwrap_or(0.0));
+                } else {
+                    println!("⏱ embed {}ms · load {}ms · scan {}ms · rerank {}ms · fuse {}ms · total {}ms",
+                        tm["embed_ms"].as_f64().unwrap_or(0.0), tm["load_ms"].as_f64().unwrap_or(0.0),
+                        tm["scan_ms"].as_f64().unwrap_or(0.0), tm["rerank_ms"].as_f64().unwrap_or(0.0),
+                        tm["fuse_ms"].as_f64().unwrap_or(0.0), tm["total_ms"].as_f64().unwrap_or(0.0));
+                }
             }
             let arr = v["results"].as_array().cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
-            if arr.is_empty() { println!("（无结果）"); return; }
+            if arr.is_empty() { println!("{}", t("(No results)", "（无结果）")); return; }
             for (i, r) in arr.iter().enumerate() {
                 let score = r["rrf"].as_f64().or_else(|| r["score"].as_f64()).unwrap_or(0.0);
                 println!("[{}] {:.4} {} ({}|{})", i + 1, score,
@@ -687,15 +1041,32 @@ fn main() {
 
         "remember" => {
             let content = a.pos(0);
-            if content.is_empty() { die("用法: st-cli remember <content> [--title t] [--type fact] [--importance 0.5]"); }
+            if content.is_empty() {
+                die(t(
+                    "Usage: st-cli remember <content> [--title t] [--type fact] [--importance 0.5]",
+                    "用法: st-cli remember <content> [--title t] [--type fact] [--importance 0.5]",
+                ));
+            }
             let mtype = a.opt("type").unwrap_or("fact");
             // 补 context——setup 注入的 AGENTS.md 分类指南与内核认知映射都含
             // 第 7 类，内核 remember_api 不校验类型直透传，CLI 单方面拒收与文档口径不符
             const TYPES: &[&str] = &["fact", "decision", "lesson", "preference", "plan", "procedure", "context"];
-            if !TYPES.contains(&mtype) { die(&format!("--type 须为 {}", TYPES.join("/"))); }
+            if !TYPES.contains(&mtype) {
+                die(&if is_zh() {
+                    format!("--type 须为 {}", TYPES.join("/"))
+                } else {
+                    format!("--type must be one of {}", TYPES.join("/"))
+                });
+            }
             let importance: f64 = a.opt("importance").and_then(|v| v.parse().ok()).unwrap_or(0.5);
             if a.opt("labels").is_some() || a.opt("source-ref").is_some() || a.opt("on-dup").is_some() {
-                eprintln!("⚠️ 内核 /api/remember 暂不支持 labels/source-ref/on-dup，已忽略（复杂写入走 Python）");
+                eprintln!(
+                    "{}",
+                    t(
+                        "⚠️ /api/remember does not support labels/source-ref/on-dup yet; ignored",
+                        "⚠️ 内核 /api/remember 暂不支持 labels/source-ref/on-dup，已忽略（复杂写入走 Python）",
+                    )
+                );
             }
             // 远程薄客户端经 /mcp remember 工具（CLI 参数 snake_case 直映射：
             // event-date→event_date、--importance→importance 数值；type/importance
@@ -710,7 +1081,9 @@ fn main() {
 
         "wiki-export" => {
             let format = a.opt("format").unwrap_or("obsidian");
-            if !["obsidian", "okf"].contains(&format) { die("--format 须为 obsidian/okf"); }
+            if !["obsidian", "okf"].contains(&format) {
+                die(t("--format must be obsidian or okf", "--format 须为 obsidian/okf"));
+            }
             // 导出文件落内核主机磁盘（data/exports，export 同性质）——远程预检拦截
             //（替代网关裸 404），本机形态零变化
             if let Some(m) = remote_unavailable_note("wiki-export", remote) { die(&m); }
@@ -721,21 +1094,28 @@ fn main() {
 
         "recall" => {
             let q = a.pos(0);
-            if q.is_empty() { die("用法: st-cli recall <query> [-n N]"); }
+            if q.is_empty() {
+                die(t("Usage: st-cli recall <query> [-n N]", "用法: st-cli recall <query> [-n N]"));
+            }
             let n = a.opt("n").and_then(|v| v.parse().ok()).unwrap_or(5);
             // 远端经 recall_with_evidence 工具（同端点 GET /api/recall_evidence 代理，
             // 响应同形状——下方既有 error 检查对远端传输/端点错误形态同样生效）
             let v = get_or_mcp(remote, "recall_with_evidence",
                 json!({"query": q, "top_n": n}),
                 "/api/recall_evidence", &[("query", q.into()), ("top_n", n.to_string())]);
-            if v.get("error").is_some() { die(&format!("{}", v["error"].as_str().unwrap_or("recall 失败"))); }
+            if v.get("error").is_some() {
+                die(&format!("{}", v["error"].as_str().unwrap_or(t("recall failed", "recall 失败"))));
+            }
             let arr = v.as_array().cloned().unwrap_or_default();
-            if arr.is_empty() { println!("（无结果）"); return; }
+            if arr.is_empty() { println!("{}", t("(No results)", "（无结果）")); return; }
             for r in &arr {
                 println!("{}  {}", r["id"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""));
                 println!("    {}", snip(r["snippet"].as_str().unwrap_or(""), 160));
                 let ev = r["evidence"].as_array().map(|e| e.len()).unwrap_or(0);
-                if ev > 0 { println!("    证据块 ×{ev}"); }
+                if ev > 0 {
+                    if is_zh() { println!("    证据块 ×{ev}"); }
+                    else { println!("    evidence chunks x{ev}"); }
+                }
             }
         }
 
@@ -752,16 +1132,30 @@ fn main() {
 
         "graph" => {
             let q = a.pos(0);
-            if q.is_empty() { die("用法: st-cli graph <query> [-n N]"); }
+            if q.is_empty() {
+                die(t("Usage: st-cli graph <query> [-n N]", "用法: st-cli graph <query> [-n N]"));
+            }
             let n = a.opt("n").and_then(|v| v.parse().ok()).unwrap_or(3);
             // 远端经 graph_search 工具（同端点代理，query/top_n 数值同形）；
             // 该工具身份面 SPACE_UNSUPPORTED，机器 cli_token（root 轨）可用
             let v = post_or_mcp(remote, "graph_search", "/api/graph_search", json!({"query": q, "top_n": n}));
             // 快照缺失/模型缺失等降级错误不再被吞成「（无结果）」
-            if let Some(e) = kernel_error_note(&v) { die(&format!("图谱检索失败: {e}")); }
+            if let Some(e) = kernel_error_note(&v) {
+                die(&if is_zh() {
+                    format!("图谱检索失败: {e}")
+                } else {
+                    format!("Graph search failed: {e}")
+                });
+            }
             let arr = v.as_array().cloned().unwrap_or_default();
-            if arr.is_empty() { println!("（无结果）"); return; }
-            println!("（图谱辅助检索：实体命中后取支撑语料块）");
+            if arr.is_empty() { println!("{}", t("(No results)", "（无结果）")); return; }
+            println!(
+                "{}",
+                t(
+                    "(Graph-assisted search: supporting corpus chunks for matched entities)",
+                    "（图谱辅助检索：实体命中后取支撑语料块）",
+                )
+            );
             for (i, r) in arr.iter().enumerate() {
                 println!("[{}] {} ({})", i + 1, r["file"].as_str().unwrap_or(""), r["date"].as_str().unwrap_or(""));
                 println!("    {}", snip(r["text"].as_str().unwrap_or(""), 160));
@@ -773,14 +1167,16 @@ fn main() {
                 // 远端经 wiki_list 工具（GET /api/wiki_list 同机代理，无参）
                 let v = get_or_mcp(remote, "wiki_list", json!({}), "/api/wiki_list", &[]);
                 let arr = v.as_array().cloned().unwrap_or_default();
-                if arr.is_empty() { println!("（尚无 Wiki 页）"); return; }
+                if arr.is_empty() { println!("{}", t("(No wiki pages yet)", "（尚无 Wiki 页）")); return; }
                 for w in &arr {
                     println!("{}  ({}KB)", w["entity"].as_str().unwrap_or(""), w["size"].as_u64().unwrap_or(0) / 1024);
                 }
             }
             "read" => {
                 let e = a.pos(1);
-                if e.is_empty() { die("用法: st-cli wiki read <实体>"); }
+                if e.is_empty() {
+                    die(t("Usage: st-cli wiki read <entity>", "用法: st-cli wiki read <实体>"));
+                }
                 // 远端经 wiki_read 工具（POST /api/wiki_read 同机代理，entity 同形；
                 // 未命中 found:false+hint 形状一致，wiki_read_out 渲染共用）
                 let v = post_or_mcp(remote, "wiki_read", "/api/wiki_read", json!({"entity": e}));
@@ -789,7 +1185,9 @@ fn main() {
             }
             "gen" => {
                 let e = a.pos(1);
-                if e.is_empty() { die("用法: st-cli wiki gen <实体> [--force]"); }
+                if e.is_empty() {
+                    die(t("Usage: st-cli wiki gen <entity> [--force]", "用法: st-cli wiki gen <实体> [--force]"));
+                }
                 // 远端经 wiki_gen 工具（POST /api/wiki_gen 同机代理，entity/force
                 // 同名同形；已存在页 cached/force 判定在内核端点，响应形状一致）；
                 // 本机形态零变化
@@ -803,18 +1201,22 @@ fn main() {
                 let n = a.opt("n").and_then(|v| v.parse().ok()).unwrap_or(15);
                 let v = get("/api/wiki_top_entities", &[("n", n.to_string())]);
                 let tops = v.as_array().cloned().unwrap_or_default();
-                if tops.is_empty() { println!("（无候选实体）"); return; }
+                if tops.is_empty() { println!("{}", t("(No candidate entities)", "（无候选实体）")); return; }
                 let (mut done, mut fail) = (0, 0);
-                for t in &tops {
-                    let name = t["name"].as_str().unwrap_or("");
+                for ent in &tops {
+                    let name = ent["name"].as_str().unwrap_or("");
                     let r = post("/api/wiki_gen", json!({"entity": name, "force": a.flag("force")}));
                     if r.get("error").is_some() {
                         println!("[skip] {name}: {}", r["error"].as_str().unwrap_or("?")); fail += 1;
                     } else {
-                        println!("[ok] {name}（语料提及{}次）", t["count"].as_i64().unwrap_or(0)); done += 1;
+                        let cnt = ent["count"].as_i64().unwrap_or(0);
+                        if is_zh() { println!("[ok] {name}（语料提及{cnt}次）"); }
+                        else { println!("[ok] {name} (mentioned {cnt} times)"); }
+                        done += 1;
                     }
                 }
-                println!("\n批量生成完成：{done} 成功 / {fail} 跳过");
+                if is_zh() { println!("\n批量生成完成：{done} 成功 / {fail} 跳过"); }
+                else { println!("\nBatch generation complete: {done} succeeded / {fail} skipped"); }
             }
             "topics" => {
                 // CLI 渲染器在 commands.rs（wiki_topics_cmd，此处红线外文件）——
@@ -824,7 +1226,11 @@ fn main() {
                 wiki_topics_cmd(&a);
             }
 
-            other => die(&format!("未知 wiki 子命令: {other}（list/read/gen/batch/topics）")),
+            other => die(&if is_zh() {
+                format!("未知 wiki 子命令: {other}（list/read/gen/batch/topics）")
+            } else {
+                format!("Unknown wiki subcommand: {other} (expected list/read/gen/batch/topics)")
+            }),
         },
 
         "skill" => {
@@ -835,7 +1241,7 @@ fn main() {
             "list" => {
                 let v = get("/api/skill_list", &[]);
                 let arr = v.as_array().cloned().unwrap_or_default();
-                if arr.is_empty() { println!("（无技能）"); return; }
+                if arr.is_empty() { println!("{}", t("(No skills)", "（无技能）")); return; }
                 for s in &arr {
                     let on = commands::skill_is_enabled(s);
                     println!("{}  {} {}", s["id"].as_str().unwrap_or(""), if on { "✅" } else { "⛔" }, s["name"].as_str().unwrap_or(""));
@@ -844,28 +1250,59 @@ fn main() {
             "discover" => {
                 if a.flag("enqueue") {
                     let v = post("/api/skill_discover", json!({}));
-                    if let Some(e) = kernel_error_note(&v) { die(&format!("技能发现入队失败: {e}")); }
+                    if let Some(e) = kernel_error_note(&v) {
+                        die(&if is_zh() {
+                            format!("技能发现入队失败: {e}")
+                        } else {
+                            format!("Skill discovery enqueue failed: {e}")
+                        });
+                    }
                     println!("{}", pretty(&v));
                     if v["enqueued"].as_u64().unwrap_or(0) > 0 {
-                        println!("提示：用 st-cli pending 列队，st-cli pending resolve <id> --accept 转正");
+                        println!(
+                            "{}",
+                            t(
+                                "Hint: list with `st-cli pending` and accept with `st-cli pending --accept <id>`",
+                                "提示：用 st-cli pending 列队，st-cli pending resolve <id> --accept 转正",
+                            )
+                        );
                     }
                 } else {
                     let v = get("/api/skill_discover", &[]);
-                    if let Some(e) = kernel_error_note(&v) { die(&format!("技能发现失败: {e}")); }
+                    if let Some(e) = kernel_error_note(&v) {
+                        die(&if is_zh() {
+                            format!("技能发现失败: {e}")
+                        } else {
+                            format!("Skill discovery failed: {e}")
+                        });
+                    }
                     println!("{}", pretty(&v));
                 }
             }
             "add" => {
                 let name = a.pos(1);
                 let file = a.opt("file").unwrap_or("");
-                if name.is_empty() || file.is_empty() { die("用法: st-cli skill add <技能名> --file <正文文件>"); }
-                let body = std::fs::read_to_string(file).unwrap_or_else(|e| die(&format!("读文件失败 {file}: {e}")));
-                if body.trim().is_empty() { die("技能正文为空"); }
+                if name.is_empty() || file.is_empty() {
+                    die(t(
+                        "Usage: st-cli skill add <name> --file <markdown-file>",
+                        "用法: st-cli skill add <技能名> --file <正文文件>",
+                    ));
+                }
+                let body = std::fs::read_to_string(file).unwrap_or_else(|e| die(&if is_zh() {
+                    format!("读文件失败 {file}: {e}")
+                } else {
+                    format!("Failed to read {file}: {e}")
+                }));
+                if body.trim().is_empty() {
+                    die(t("Skill body is empty", "技能正文为空"));
+                }
                 post_checked("/api/skill_add", json!({"name": name, "body": body}));
             }
             "drop" => {
                 let key = a.pos(1);
-                if key.is_empty() { die("用法: st-cli skill drop <名|id>"); }
+                if key.is_empty() {
+                    die(t("Usage: st-cli skill drop <name|id>", "用法: st-cli skill drop <名|id>"));
+                }
                 // 内核按 id 删除：先按名解析
                 let list = get("/api/skill_list", &[]);
                 let id = list.as_array().and_then(|arr| arr.iter()
@@ -876,12 +1313,19 @@ fn main() {
             }
             "sync" => skill_sync_cmd(&a),
 
-            other => die(&format!("未知 skill 子命令: {other}（add/list/drop/sync/discover）")),
+            other => die(&if is_zh() {
+                format!("未知 skill 子命令: {other}（add/list/drop/sync/discover）")
+            } else {
+                format!("Unknown skill subcommand: {other} (expected add/list/drop/sync/discover)")
+            }),
             }
         }
 
         "improve" => {
-            let id = a.opt("id").unwrap_or_else(|| die("用法: st-cli improve --id X [--rating 1|-1] [--feedback t]"));
+            let id = a.opt("id").unwrap_or_else(|| die(t(
+                "Usage: st-cli improve --id <id> [--rating 1|-1] [--feedback text]",
+                "用法: st-cli improve --id X [--rating 1|-1] [--feedback t]",
+            )));
             let rating: i64 = a.opt("rating").and_then(|v| v.parse().ok()).unwrap_or(0);
             // 远端经 improve_memory 工具（id/rating/feedback 直映射）
             post_checked_or_mcp(remote, "improve_memory", "/api/improve",
@@ -907,8 +1351,13 @@ fn main() {
             let v = post_or_mcp(remote, "forget_stale_memories", "/api/forget",
                 json!({"dry_run": !execute, "execute": execute}));
             if !execute {
-                println!("清理计划: {}", pretty(&v));
-                println!("\n执行: st-cli forget --execute");
+                if is_zh() {
+                    println!("清理计划: {}", pretty(&v));
+                    println!("\n执行: st-cli forget --execute");
+                } else {
+                    println!("Cleanup plan: {}", pretty(&v));
+                    println!("\nApply: st-cli forget --execute");
+                }
             } else {
                 println!("{}", pretty(&v));
             }
@@ -921,21 +1370,33 @@ fn main() {
                 // 远端经 resolve_flag 工具（id/action 直映射）
                 let v = post_or_mcp(remote, "resolve_flag", "/api/flag_resolve",
                     json!({"id": id, "action": "resolved"}));
-                if v["ok"].as_bool() == Some(false) { die(&format!("解决失败: {}", v["error"].as_str().unwrap_or("未知"))); }
-                println!("✅ 已解决 {id}"); return;
+                if v["ok"].as_bool() == Some(false) {
+                    let err = v["error"].as_str().unwrap_or(t("unknown", "未知"));
+                    die(&if is_zh() { format!("解决失败: {err}") } else { format!("Resolve failed: {err}") });
+                }
+                if is_zh() { println!("✅ 已解决 {id}"); } else { println!("✅ Resolved {id}"); }
+                return;
             }
             if let Some(id) = a.opt("ignore") {
                 let v = post_or_mcp(remote, "resolve_flag", "/api/flag_resolve",
                     json!({"id": id, "action": "ignored"}));
-                if v["ok"].as_bool() == Some(false) { die(&format!("忽略失败: {}", v["error"].as_str().unwrap_or("未知"))); }
-                println!("🗄️ 已忽略 {id}"); return;
+                if v["ok"].as_bool() == Some(false) {
+                    let err = v["error"].as_str().unwrap_or(t("unknown", "未知"));
+                    die(&if is_zh() { format!("忽略失败: {err}") } else { format!("Ignore failed: {err}") });
+                }
+                if is_zh() { println!("🗄️ 已忽略 {id}"); } else { println!("🗄️ Ignored {id}"); }
+                return;
             }
             // 远端经 list_flags 工具；端点 error 形态不再吞成「（队列为空）」
             // （守卫仅 remote 臂新增，本地保持原有行为；传输失败已在 mcp_call_cli die）
             let v = get_or_mcp(remote, "list_flags", json!({}), "/api/flags", &[]);
-            if remote { if let Some(e) = kernel_error_note(&v) { die(&format!("flags 拉取失败: {e}")); } }
+            if remote {
+                if let Some(e) = kernel_error_note(&v) {
+                    die(&if is_zh() { format!("flags 拉取失败: {e}") } else { format!("Failed to fetch flags: {e}") });
+                }
+            }
             let arr = v.as_array().cloned().unwrap_or_default();
-            if arr.is_empty() { println!("（队列为空）"); return; }
+            if arr.is_empty() { println!("{}", t("(Queue empty)", "（队列为空）")); return; }
             for f in &arr {
                 println!("{}  [{}]  {}", f["id"].as_str().unwrap_or(""),
                     f["kind"].as_str().unwrap_or(""), snip(f["reason"].as_str().unwrap_or(""), 60));
@@ -955,9 +1416,13 @@ fn main() {
             }
             // 远端经 list_pending_memories 工具；error 形态守卫同 flags（仅 remote 臂）
             let v = get_or_mcp(remote, "list_pending_memories", json!({}), "/api/pending", &[]);
-            if remote { if let Some(e) = kernel_error_note(&v) { die(&format!("pending 拉取失败: {e}")); } }
+            if remote {
+                if let Some(e) = kernel_error_note(&v) {
+                    die(&if is_zh() { format!("pending 拉取失败: {e}") } else { format!("Failed to fetch pending queue: {e}") });
+                }
+            }
             let arr = v.as_array().cloned().unwrap_or_default();
-            if arr.is_empty() { println!("（队列为空）"); return; }
+            if arr.is_empty() { println!("{}", t("(Queue empty)", "（队列为空）")); return; }
             for i in &arr {
                 println!("{}  [{}] {}", i["id"].as_str().unwrap_or(""),
                     i["type"].as_str().unwrap_or(""), snip(i["title"].as_str().unwrap_or(""), 40));
@@ -981,7 +1446,7 @@ fn main() {
                         "/api/session_scan", &[("tool", tool.into()), ("limit", limit_str.into())]);
                     v.as_array().cloned().unwrap_or_default()
                 };
-                if arr.is_empty() { println!("（未找到会话文件）"); return; }
+                if arr.is_empty() { println!("{}", t("(No session files found)", "（未找到会话文件）")); return; }
                 for s in &arr {
                     let sid = s["session_id"].as_str().unwrap_or("");
                     let cwd = s["cwd"].as_str().unwrap_or("");
@@ -995,18 +1460,30 @@ fn main() {
                 }
                 let has_sqlite = arr.iter().any(|s| s["file"].as_str().unwrap_or("").starts_with("sqlite://"));
                 if local {
-                    println!("\n推送到书童: st-cli sessions push --tool {tool} --limit {limit}");
+                    if is_zh() { println!("\n推送到书童: st-cli sessions push --tool {tool} --limit {limit}"); }
+                    else { println!("\nPush to Shutong: st-cli sessions push --tool {tool} --limit {limit}"); }
                 } else if has_sqlite {
-                    println!("\n说明: sqlite:// 为内核主机本地 SQLite 会话，请在该主机执行 `st-cli sessions push` 或 `watch`（或用 `--local` 扫本机）");
-                } else {
+                    println!(
+                        "{}",
+                        t(
+                            "\nNote: sqlite:// entries are local SQLite sessions on the kernel host; run `st-cli sessions push` or `watch` on that host (or use `--local` to scan this machine)",
+                            "\n说明: sqlite:// 为内核主机本地 SQLite 会话，请在该主机执行 `st-cli sessions push` 或 `watch`（或用 `--local` 扫本机）",
+                        )
+                    );
+                } else if is_zh() {
                     println!("\n导入: st-cli sessions import --file <路径> --tool {tool}");
+                } else {
+                    println!("\nImport: st-cli sessions import --file <path> --tool {tool}");
                 }
             }
             "import" => {
                 // import_session 工具面虽在，但 --file 路径按内核主机磁盘解析——
                 // 客户端机器上的会话文件跨机不可达，形似 1:1 语义不成立，预检拦截+指路
                 if let Some(m) = remote_unavailable_note("sessions import", remote) { die(&m); }
-                let file = a.opt("file").unwrap_or_else(|| die("用法: st-cli sessions import --file <路径> [--tool zcode|antigravity|gemini_cli|codex|cursor|cindy|claude_code|openclaw]"));
+                let file = a.opt("file").unwrap_or_else(|| die(t(
+                    "Usage: st-cli sessions import --file <path> [--tool zcode|antigravity|gemini_cli|codex|cursor|cindy|claude_code|openclaw]",
+                    "用法: st-cli sessions import --file <路径> [--tool zcode|antigravity|gemini_cli|codex|cursor|cindy|claude_code|openclaw]",
+                )));
                 let tool = a.opt("tool").unwrap_or("zcode");
                 post_checked("/api/session_import", json!({"file": file, "tool": tool}));
             }
@@ -1018,7 +1495,13 @@ fn main() {
                     let valid_sqlite = session_scan::parse_sqlite_uri(fp)
                         .map(|(db, _)| std::path::Path::new(db).is_file())
                         .unwrap_or(false);
-                    if !p.is_file() && !valid_sqlite { die(&format!("本机会话文件不存在: {fp}")); }
+                    if !p.is_file() && !valid_sqlite {
+                        die(&if is_zh() {
+                            format!("本机会话文件不存在: {fp}")
+                        } else {
+                            format!("Local session file not found: {fp}")
+                        });
+                    }
                     let tool = a.opt("tool").unwrap_or_else(|| infer_tool_from_path(&p)).to_string();
                     let home = std::env::var("HOME").unwrap_or_default();
                     let sid = session_scan::session_id_for_path(&tool, &p);
@@ -1047,7 +1530,16 @@ fn main() {
                         })
                         .collect()
                 };
-                if items.is_empty() { println!("（本机未扫描到可推送会话文件）"); return; }
+                if items.is_empty() {
+                    println!(
+                        "{}",
+                        t(
+                            "(No local session files found to push)",
+                            "（本机未扫描到可推送会话文件）",
+                        )
+                    );
+                    return;
+                }
                 let use_full = full || a.opt("file").is_some();
                 let mut pushed = 0usize;
                 let mut total_chunks = 0usize;
@@ -1059,16 +1551,26 @@ fn main() {
                     };
                     let batches = session_scan::split_session_batches(&msgs, 50);
                     if batches.is_empty() {
-                        println!("  跳过 [{tool}] {sid}（消息不足 3 条）");
+                        if is_zh() { println!("  跳过 [{tool}] {sid}（消息不足 3 条）"); }
+                        else { println!("  Skipped [{tool}] {sid} (fewer than 3 messages)"); }
                         continue;
                     }
                     if batches.len() > MAX_BATCHES_PER_SESSION {
-                        eprintln!(
-                            "  ⚠ [{tool}] {sid}: 会话共 {} 批，超过内核单会话上限 {} 批（{} 条），已截断尾部",
-                            batches.len(),
-                            MAX_BATCHES_PER_SESSION,
-                            MAX_BATCHES_PER_SESSION * 50
-                        );
+                        if is_zh() {
+                            eprintln!(
+                                "  ⚠ [{tool}] {sid}: 会话共 {} 批，超过内核单会话上限 {} 批（{} 条），已截断尾部",
+                                batches.len(),
+                                MAX_BATCHES_PER_SESSION,
+                                MAX_BATCHES_PER_SESSION * 50
+                            );
+                        } else {
+                            eprintln!(
+                                "  ⚠ [{tool}] {sid}: {} batches exceed kernel cap of {} batches ({} msgs); tail truncated",
+                                batches.len(),
+                                MAX_BATCHES_PER_SESSION,
+                                MAX_BATCHES_PER_SESSION * 50
+                            );
+                        }
                     }
                     let capped_len = batches.len().min(MAX_BATCHES_PER_SESSION);
                     let mut item_chunks = 0usize;
@@ -1083,8 +1585,12 @@ fn main() {
                         if let Some(sp) = &space { payload["space"] = json!(sp); }
                         let r = post_or_mcp(remote, "upload_session", "/api/session_upload", payload);
                         if r.get("ok").and_then(|x| x.as_bool()) == Some(false) {
-                            die(&format!("推送失败 [{tool}] {part_sid}: {}",
-                                r["error"].as_str().unwrap_or("未知错误")));
+                            let err = r["error"].as_str().unwrap_or(t("unknown error", "未知错误"));
+                            die(&if is_zh() {
+                                format!("推送失败 [{tool}] {part_sid}: {err}")
+                            } else {
+                                format!("Push failed [{tool}] {part_sid}: {err}")
+                            });
                         }
                         last_file = r["file"].as_str().unwrap_or("").to_string();
                         item_chunks += r["chunks"].as_u64().unwrap_or(0) as usize;
@@ -1094,13 +1600,17 @@ fn main() {
                     println!("  ✓ [{tool}] {sid} -> {last_file} ({} msgs, {} batches, {item_chunks} chunks)",
                         msgs.len(), capped_len);
                 }
-                println!("完成：推送 {pushed} 个会话，新增 {total_chunks} 块");
+                if is_zh() { println!("完成：推送 {pushed} 个会话，新增 {total_chunks} 块"); }
+                else { println!("Done: pushed {pushed} session(s), added {total_chunks} chunk(s)"); }
             }
             "search" => {
                 let query = a.pos.get(1..).map(|s| s.join(" ")).unwrap_or_default();
                 let query = query.trim().to_string();
                 if query.is_empty() {
-                    die("用法: st-cli sessions search <关键词> [--tool ...] [--space ...] [--scope all|conversation|user] [--since 7d|YYYY-MM-DD] [--sort relevance|newest] [--limit N] [--cursor C] [--fresh] [--json]");
+                    die(t(
+                        "Usage: st-cli sessions search <query> [--tool ...] [--space ...] [--scope all|conversation|user] [--since 7d|YYYY-MM-DD] [--sort relevance|newest] [--limit N] [--cursor C] [--fresh] [--json]",
+                        "用法: st-cli sessions search <关键词> [--tool ...] [--space ...] [--scope all|conversation|user] [--since 7d|YYYY-MM-DD] [--sort relevance|newest] [--limit N] [--cursor C] [--fresh] [--json]",
+                    ));
                 }
                 let mut params: Vec<(&str, String)> = vec![("q", query.clone())];
                 let mut tool_args = json!({"q": query});
@@ -1129,13 +1639,18 @@ fn main() {
                 if v["indexing"]["phase"].as_str() == Some("backfilling") {
                     let done = v["indexing"]["indexed_parts"].as_u64().unwrap_or(0);
                     let all_p = v["indexing"]["total_parts"].as_u64().unwrap_or(0);
-                    eprintln!("ℹ️  历史会话索引后台补齐中（{done}/{all_p} 分片已就绪），结果将随补齐逐步完整");
+                    if is_zh() {
+                        eprintln!("ℹ️  历史会话索引后台补齐中（{done}/{all_p} 分片已就绪），结果将随补齐逐步完整");
+                    } else {
+                        eprintln!("ℹ️  Historical session index backfilling in background ({done}/{all_p} parts ready)");
+                    }
                 }
                 if items.is_empty() {
-                    println!("（未命中相关会话）");
+                    println!("{}", t("(No matching sessions)", "（未命中相关会话）"));
                     return;
                 }
-                println!("命中 {total_s} 个会话（共 {total_m} 条匹配消息）：");
+                if is_zh() { println!("命中 {total_s} 个会话（共 {total_m} 条匹配消息）："); }
+                else { println!("Matched {total_s} session(s) ({total_m} matching messages):"); }
                 for it in &items {
                     let sk = it["session_key"].as_str().unwrap_or("");
                     let tool = it["tool"].as_str().unwrap_or("");
@@ -1143,7 +1658,11 @@ fn main() {
                     let date = it["latest_date"].as_str().unwrap_or("");
                     let title = it["title"].as_str().unwrap_or("");
                     let mc = it["match_count"].as_u64().unwrap_or(0);
-                    println!("  [{tool}] ({sp}) {title}  [{sk} · {date} · {mc} 处命中]");
+                    if is_zh() {
+                        println!("  [{tool}] ({sp}) {title}  [{sk} · {date} · {mc} 处命中]");
+                    } else {
+                        println!("  [{tool}] ({sp}) {title}  [{sk} · {date} · {mc} hits]");
+                    }
                     if let Some(hits) = it["hits"].as_array() {
                         for h in hits.iter().take(2) {
                             let role = h["role"].as_str().unwrap_or("user");
@@ -1163,7 +1682,8 @@ fn main() {
                     }
                 }
                 if let Some(nc) = v["next_cursor"].as_str() {
-                    println!("\n下一页: --cursor {nc}");
+                    if is_zh() { println!("\n下一页: --cursor {nc}"); }
+                    else { println!("\nNext page: --cursor {nc}"); }
                 }
             }
             "status" => {
@@ -1183,7 +1703,11 @@ fn main() {
                 let pend_p = v["pending_backfill_parts"].as_u64().unwrap_or(0);
                 let msgs = v["total_messages"].as_u64().unwrap_or(0);
                 let phase = v["phase"].as_str().unwrap_or("ready");
-                println!("会话全文索引状态 [{phase}]: {idx_p}/{total_p} 分片已建索，待回填 {pend_p} 分片，共 {msgs} 条消息");
+                if is_zh() {
+                    println!("会话全文索引状态 [{phase}]: {idx_p}/{total_p} 分片已建索，待回填 {pend_p} 分片，共 {msgs} 条消息");
+                } else {
+                    println!("Session FTS status [{phase}]: {idx_p}/{total_p} parts indexed, {pend_p} pending backfill, {msgs} messages");
+                }
             }
             "watch" => {
                 let sub = a.pos(1);
@@ -1215,9 +1739,11 @@ fn main() {
                     "install" => watch_install_cmd(opts),
                     "uninstall" => watch_uninstall_cmd(),
                     "status" => watch_status_cmd(a.flag("json")),
-                    other => die(&format!(
-                        "未知 sessions watch 子命令: {other}（支持 install | uninstall | status）"
-                    )),
+                    other => die(&if is_zh() {
+                        format!("未知 sessions watch 子命令: {other}（支持 install | uninstall | status）")
+                    } else {
+                        format!("Unknown sessions watch subcommand: {other} (expected install | uninstall | status)")
+                    }),
                 }
             }
             "export" | "rename" | "delete" => {
@@ -1231,7 +1757,10 @@ fn main() {
                 };
                 match a.pos(0) {
                     "export" => {
-                        let key = require_key("用法: st-cli sessions export <session_key> [--format handoff|md|json] [--redact] [--recent N] [--out <路径>] [--json]");
+                        let key = require_key(t(
+                            "Usage: st-cli sessions export <session_key> [--format handoff|md|json] [--redact] [--recent N] [--out <path>] [--json]",
+                            "用法: st-cli sessions export <session_key> [--format handoff|md|json] [--redact] [--recent N] [--out <路径>] [--json]",
+                        ));
                         let fmt = a.opt("format").unwrap_or("handoff");
                         let redact = a.flag("redact");
                         let recent = a
@@ -1263,26 +1792,50 @@ fn main() {
                         let text = v["content"].as_str().unwrap_or("");
                         if let Some(out_path) = a.opt("out") {
                             std::fs::write(out_path, text)
-                                .unwrap_or_else(|e| die(&format!("写入导出文件失败: {e}")));
-                            println!(
-                                "✅ 已导出会话 [{key}] ({fmt}{}) -> {out_path}",
-                                if redact { " · 已脱敏" } else { "" }
-                            );
+                                .unwrap_or_else(|e| die(&if is_zh() {
+                                    format!("写入导出文件失败: {e}")
+                                } else {
+                                    format!("Failed to write export file: {e}")
+                                }));
+                            if is_zh() {
+                                println!(
+                                    "✅ 已导出会话 [{key}] ({fmt}{}) -> {out_path}",
+                                    if redact { " · 已脱敏" } else { "" }
+                                );
+                            } else {
+                                println!(
+                                    "✅ Exported session [{key}] ({fmt}{}) -> {out_path}",
+                                    if redact { " · redacted" } else { "" }
+                                );
+                            }
                         } else {
                             println!("{text}");
                         }
                     }
                     "rename" => {
                         if let Some(m) = remote_unavailable_note("sessions rename", remote) { die(&m); }
-                        let key = require_key("用法: st-cli sessions rename <session_key> --title <新标题>（传空串恢复自动标题）");
-                        let title = a.opt("title").unwrap_or_else(|| die("用法: st-cli sessions rename <session_key> --title <新标题>"));
+                        let key = require_key(t(
+                            "Usage: st-cli sessions rename <session_key> --title <new-title> (pass empty string to reset)",
+                            "用法: st-cli sessions rename <session_key> --title <新标题>（传空串恢复自动标题）",
+                        ));
+                        let title = a.opt("title").unwrap_or_else(|| die(t(
+                            "Usage: st-cli sessions rename <session_key> --title <new-title>",
+                            "用法: st-cli sessions rename <session_key> --title <新标题>",
+                        )));
                         post_checked("/api/v2/sessions/rename", json!({"key": key, "title": title}));
                     }
                     "delete" => {
                         if let Some(m) = remote_unavailable_note("sessions delete", remote) { die(&m); }
-                        let key = require_key("用法: st-cli sessions delete <session_key> [--execute]");
+                        let key = require_key(t(
+                            "Usage: st-cli sessions delete <session_key> [--execute]",
+                            "用法: st-cli sessions delete <session_key> [--execute]",
+                        ));
                         if !a.flag("execute") {
-                            println!("⚠️  安全预览：未传 --execute，未删除任何数据。\n若确认删除会话 [{key}]（将清理 inbox .md 原文件、chunks、会话索引与 FTS5；保留已提炼 L1 记忆），请执行：\n  st-cli sessions delete {key} --execute");
+                            if is_zh() {
+                                println!("⚠️  安全预览：未传 --execute，未删除任何数据。\n若确认删除会话 [{key}]（将清理 inbox .md 原文件、chunks、会话索引与 FTS5；保留已提炼 L1 记忆），请执行：\n  st-cli sessions delete {key} --execute");
+                            } else {
+                                println!("⚠️  Safety preview: --execute not passed; nothing deleted.\nTo delete session [{key}] (removes inbox .md, chunks, session index & FTS5; preserves L1 memories), run:\n  st-cli sessions delete {key} --execute");
+                            }
                             return;
                         }
                         post_checked("/api/v2/sessions/delete", json!({"key": key, "confirm": true}));
@@ -1296,25 +1849,42 @@ fn main() {
                     let out = session_scan::collect_local_session_meta(&home);
                     if let Some(out_file) = a.opt("out") {
                         std::fs::write(out_file, pretty(&out))
-                            .unwrap_or_else(|e| die(&format!("写入 {out_file} 失败: {e}")));
-                        println!(
-                            "已导出本机会话元数据 → {out_file}（原生标题 {} 条，待清理噪声 {} 条）",
-                            out["counts"]["titles"].as_u64().unwrap_or(0),
-                            out["counts"]["delete_keys"].as_u64().unwrap_or(0),
-                        );
+                            .unwrap_or_else(|e| die(&if is_zh() {
+                                format!("写入 {out_file} 失败: {e}")
+                            } else {
+                                format!("Failed to write {out_file}: {e}")
+                            }));
+                        let titles_n = out["counts"]["titles"].as_u64().unwrap_or(0);
+                        let del_n = out["counts"]["delete_keys"].as_u64().unwrap_or(0);
+                        if is_zh() {
+                            println!("已导出本机会话元数据 → {out_file}（原生标题 {titles_n} 条，待清理噪声 {del_n} 条）");
+                        } else {
+                            println!("Exported local session metadata -> {out_file} ({titles_n} titles, {del_n} noise keys)");
+                        }
                     } else {
                         println!("{}", pretty(&out));
                     }
                     return;
                 }
                 if remote {
-                    die("sessions sync-meta 需在内核本机执行（远程客户端请先运行 `st-cli sessions sync-meta --export --out meta.json` 导出元数据，再传至宿主执行）");
+                    die(t(
+                        "sessions sync-meta must run on the kernel host (run `st-cli sessions sync-meta --export --out meta.json` on the client and copy to host)",
+                        "sessions sync-meta 需在内核本机执行（远程客户端请先运行 `st-cli sessions sync-meta --export --out meta.json` 导出元数据，再传至宿主执行）",
+                    ));
                 }
                 let mut payload = if let Some(in_file) = a.opt("input") {
                     let raw = std::fs::read_to_string(in_file)
-                        .unwrap_or_else(|e| die(&format!("读取 {in_file} 失败: {e}")));
+                        .unwrap_or_else(|e| die(&if is_zh() {
+                            format!("读取 {in_file} 失败: {e}")
+                        } else {
+                            format!("Failed to read {in_file}: {e}")
+                        }));
                     serde_json::from_str::<Value>(&raw)
-                        .unwrap_or_else(|e| die(&format!("解析 {in_file} JSON 失败: {e}")))
+                        .unwrap_or_else(|e| die(&if is_zh() {
+                            format!("解析 {in_file} JSON 失败: {e}")
+                        } else {
+                            format!("Failed to parse {in_file} JSON: {e}")
+                        }))
                 } else {
                     let home = std::env::var("HOME").unwrap_or_default();
                     session_scan::collect_local_session_meta(&home)
@@ -1325,7 +1895,10 @@ fn main() {
                 payload["retitle_dirty"] = json!(!a.flag("no-retitle"));
                 post_checked("/api/v2/sessions/sync_meta", payload);
             }
-            _ => die("用法: st-cli sessions scan [--local]|search|status|export|rename|delete|sync-meta|import|push|watch [install|uninstall|status]"),
+            _ => die(t(
+                "Usage: st-cli sessions scan [--local]|search|status|export|rename|delete|sync-meta|import|push|watch [install|uninstall|status]",
+                "用法: st-cli sessions scan [--local]|search|status|export|rename|delete|sync-meta|import|push|watch [install|uninstall|status]",
+            )),
         },
 
         "queue" => {
@@ -1347,26 +1920,37 @@ fn main() {
             }
             "add" => {
                 let kind = a.pos(1);
-                if kind.is_empty() { die("用法: st-cli queue add <kind>（旗标随 kind 白名单：review_auto --backlog/--dry-run；wiki_roll --dry-run；entities_rebuild --report；chunks_dedup --dry-run/--execute/--vacuum）"); }
+                if kind.is_empty() {
+                    die(t(
+                        "Usage: st-cli queue add <kind> (allowed flags: review_auto --backlog/--dry-run; wiki_roll --dry-run; entities_rebuild --report; chunks_dedup --dry-run/--execute/--vacuum)",
+                        "用法: st-cli queue add <kind>（旗标随 kind 白名单：review_auto --backlog/--dry-run；wiki_roll --dry-run；entities_rebuild --report；chunks_dedup --dry-run/--execute/--vacuum）",
+                    ));
+                }
                 let mut body = json!({"kind": kind});
-                // review_auto 专用参数起步（其余 kind 服务端白名单拒绝）；
-                // 旗标全量透传（--report/--execute/--vacuum）——CLI 不做
-                // per-kind 复刻，白名单唯一事实源在服务端 queue_add_api（漏透传会把
-                // execute 静默降级成干跑，方向不对称且误导运维）
                 let args: Vec<String> = ["backlog", "dry-run", "report", "execute", "vacuum"].iter()
                     .filter(|f| a.flag(f)).map(|f| format!("--{f}")).collect();
                 if !args.is_empty() { body["args"] = json!(args); }
                 post_checked("/api/queue/add", body);
             }
             "cancel" => {
-                let id: i64 = a.pos(1).parse().unwrap_or_else(|_| die("用法: st-cli queue cancel <任务id>"));
+                let id: i64 = a.pos(1).parse().unwrap_or_else(|_| die(t(
+                    "Usage: st-cli queue cancel <job_id>",
+                    "用法: st-cli queue cancel <任务id>",
+                )));
                 post_checked("/api/queue/cancel", json!({"id": id}));
             }
             "stats" => println!("{}", pretty(&get("/api/queue_status", &[]))),
             // 只有 run 是真未 Rust 化；笔误子命令（stats2 之类）误诊成
             // 「尚未 Rust 化」会误导排障方向
-            "run" => py_only("queue run", "run 守护进程已由内核原生队列替代"),
-            other => die(&format!("未知 queue 子命令: {other}（支持 list/add/cancel/stats）")),
+            "run" => py_only("queue run", t(
+                "daemon replaced by kernel native queue",
+                "run 守护进程已由内核原生队列替代",
+            )),
+            other => die(&if is_zh() {
+                format!("未知 queue 子命令: {other}（支持 list/add/cancel/stats）")
+            } else {
+                format!("Unknown queue subcommand: {other} (expected list/add/cancel/stats)")
+            }),
             }
         }
 
@@ -1381,16 +1965,31 @@ fn main() {
             // 沿 口径 die(2) 不吞成功码
             let v = post("/api/ingest", body);
             if v["ok"] == json!(true) {
-                println!("摄取完成：新文件 {} 个，分块 {} 条，失败 {} 个",
-                    v["files"], v["chunks"], v["failed"]);
-                if v["failed"].as_i64().unwrap_or(0) > 0 {
-                    println!("（失败文件见 sources 面错误态；修复后可重跑摄取）");
+                if is_zh() {
+                    println!("摄取完成：新文件 {} 个，分块 {} 条，失败 {} 个",
+                        v["files"], v["chunks"], v["failed"]);
+                    if v["failed"].as_i64().unwrap_or(0) > 0 {
+                        println!("（失败文件见 sources 面错误态；修复后可重跑摄取）");
+                    }
+                } else {
+                    println!("Ingest complete: {} new file(s), {} chunk(s), {} failed",
+                        v["files"], v["chunks"], v["failed"]);
+                    if v["failed"].as_i64().unwrap_or(0) > 0 {
+                        println!("(See failed files in sources status; fix and re-run ingest)");
+                    }
                 }
             } else {
                 println!("{}", pretty(&v));
                 match biz_fail_reason(&v) {
-                    Some(e) => die(&format!("内核业务失败: {e}")),
-                    None => die("ingest 响应形态异常（无 ok 字段）"),
+                    Some(e) => die(&if is_zh() {
+                        format!("内核业务失败: {e}")
+                    } else {
+                        format!("Kernel business failure: {e}")
+                    }),
+                    None => die(t(
+                        "Unexpected ingest response shape (missing `ok` field)",
+                        "ingest 响应形态异常（无 ok 字段）",
+                    )),
                 }
             }
         }
@@ -1402,14 +2001,17 @@ fn main() {
                 if let Some(m) = remote_unavailable_note("crystal --run", remote) { die(&m); }
                 // 入队 kernel 原生结晶管线（crystal_native 消费）
                 post_checked("/api/v2/crystals/run", json!({}));
-                println!("进度：st-cli queue list ｜ App 队列页");
+                println!("{}", t(
+                    "Progress: st-cli queue list | App Queue page",
+                    "进度：st-cli queue list ｜ App 队列页",
+                ));
                 return;
             }
             // 远端经 list_crystals 工具（GET /api/crystals 同机代理，无参；该工具
             // 身份面 SPACE_UNSUPPORTED，机器 cli_token（root 轨）可用）
             let v = get_or_mcp(remote, "list_crystals", json!({}), "/api/crystals", &[]);
             let arr = v.as_array().cloned().unwrap_or_default();
-            if arr.is_empty() { println!("（无结晶）"); return; }
+            if arr.is_empty() { println!("{}", t("(No crystals)", "（无结晶）")); return; }
             for x in arr.iter().take(5) {
                 println!("{}  {}", x["id"].as_str().unwrap_or(""), snip(x["content"].as_str().unwrap_or(""), 60));
             }
@@ -1419,8 +2021,12 @@ fn main() {
             // 发前核查编排：--file 整篇报告句级核查；verdict=block 时退出码 2（可被编排方捕获）
             if let Some(f) = a.opt("file") {
                 let text = std::fs::read_to_string(f)
-                    .unwrap_or_else(|e| die(&format!("读不了 {f}: {e}")));
-                if text.trim().is_empty() { die("文件为空"); }
+                    .unwrap_or_else(|e| die(&if is_zh() {
+                        format!("读不了 {f}: {e}")
+                    } else {
+                        format!("Cannot read {f}: {e}")
+                    }));
+                if text.trim().is_empty() { die(t("File is empty", "文件为空")); }
                 // 远端经 claims_check 工具（POST /api/claims_check 同机代理，
                 // text/sentences/llm 同形；句级响应形状一致，下方渲染与 verdict 门共用）
                 let rep = post_or_mcp(remote, "claims_check", "/api/claims_check",
@@ -1430,25 +2036,46 @@ fn main() {
                 } else {
                     for s in rep["sentences"].as_array().unwrap_or(&vec![]).iter() {
                         let v = s["verdict"].as_str().unwrap_or("?");
-                        println!("句 {} [{}] {}", s["idx"], v, s["sentence"].as_str().unwrap_or(""));
-                        println!("  判定: {}", s["reason"].as_str().unwrap_or(""));
-                        for e in s["evidence"].as_array().unwrap_or(&vec![]).iter().take(2) {
-                            println!("  证据: {} {} (claim={}, cos={:.2})",
-                                e["id"].as_str().unwrap_or(""), e["title"].as_str().unwrap_or(""),
-                                e["claim_status"].as_str().unwrap_or(""), e["cosine"].as_f64().unwrap_or(0.0));
+                        if is_zh() {
+                            println!("句 {} [{}] {}", s["idx"], v, s["sentence"].as_str().unwrap_or(""));
+                            println!("  判定: {}", s["reason"].as_str().unwrap_or(""));
+                            for e in s["evidence"].as_array().unwrap_or(&vec![]).iter().take(2) {
+                                println!("  证据: {} {} (claim={}, cos={:.2})",
+                                    e["id"].as_str().unwrap_or(""), e["title"].as_str().unwrap_or(""),
+                                    e["claim_status"].as_str().unwrap_or(""), e["cosine"].as_f64().unwrap_or(0.0));
+                            }
+                        } else {
+                            println!("Sentence {} [{}] {}", s["idx"], v, s["sentence"].as_str().unwrap_or(""));
+                            println!("  Reason: {}", s["reason"].as_str().unwrap_or(""));
+                            for e in s["evidence"].as_array().unwrap_or(&vec![]).iter().take(2) {
+                                println!("  Evidence: {} {} (claim={}, cos={:.2})",
+                                    e["id"].as_str().unwrap_or(""), e["title"].as_str().unwrap_or(""),
+                                    e["claim_status"].as_str().unwrap_or(""), e["cosine"].as_f64().unwrap_or(0.0));
+                            }
                         }
                     }
                     let c = &rep["counts"];
-                    println!("── 汇总：OK {}｜SUPERSEDED {}｜CONTESTED {}｜UNSUPPORTED {} → {}",
-                        c["ok"], c["superseded"], c["contested"], c["unsupported"],
-                        rep["verdict"].as_str().unwrap_or("?"));
+                    if is_zh() {
+                        println!("── 汇总：OK {}｜SUPERSEDED {}｜CONTESTED {}｜UNSUPPORTED {} → {}",
+                            c["ok"], c["superseded"], c["contested"], c["unsupported"],
+                            rep["verdict"].as_str().unwrap_or("?"));
+                    } else {
+                        println!("── Summary: OK {} | SUPERSEDED {} | CONTESTED {} | UNSUPPORTED {} -> {}",
+                            c["ok"], c["superseded"], c["contested"], c["unsupported"],
+                            rep["verdict"].as_str().unwrap_or("?"));
+                    }
                 }
                 // 缺 verdict（错误形态/旧内核）与非 pass 一律按失败退出 2——
                 // 旧实现仅认 "block"，其余形态静默放行
                 if !verify_passed(&rep) { std::process::exit(2); }
             } else {
                 let text = a.pos(0);
-                if text.is_empty() { die("用法: st-cli verify <结论文本> ｜ check-claims: --file <报告> [--json] [--llm]"); }
+                if text.is_empty() {
+                    die(t(
+                        "Usage: st-cli verify <claim_text> | --file <report> [--json] [--llm]",
+                        "用法: st-cli verify <结论文本> ｜ check-claims: --file <报告> [--json] [--llm]",
+                    ));
+                }
                 // 远端经 claims_check 工具（同端点代理，text 同形）
                 println!("{}", pretty(&post_or_mcp(remote, "claims_check", "/api/claims_check",
                     json!({"text": text}))));
@@ -1457,7 +2084,12 @@ fn main() {
 
         "extract" => {
             let tgt = a.pos(0);
-            if tgt.is_empty() { die("用法: st-cli extract <文件路径或文本>"); }
+            if tgt.is_empty() {
+                die(t(
+                    "Usage: st-cli extract <file-or-text>",
+                    "用法: st-cli extract <文件路径或文本>",
+                ));
+            }
             // 文件读取发生在客户端本机（content 随体上行），跨机语义成立——
             // 远端经 extract_memories 工具（POST /api/extract_memories 同机代理，
             // content/doc_type 同形；doc_type 固定 design 与本地同语义）
@@ -1470,9 +2102,12 @@ fn main() {
         // BOOL_FLAGS（值参：解析器默认非 BOOL 后随值即值参），无需动白名单
         "doc-link" => {
             let (child, parent) = (a.pos(0), a.pos(1));
-            if child.is_empty() || parent.is_empty() { die("用法: st-cli doc-link <增补篇> <母卷> [--note n]"); }
-            // 远端经 doc_link_supplement 工具（POST /api/doc_supplement 同端点代理，
-            // action=register/child/parent/note 同名同形）；本机形态零变化
+            if child.is_empty() || parent.is_empty() {
+                die(t(
+                    "Usage: st-cli doc-link <supplement> <parent> [--note text]",
+                    "用法: st-cli doc-link <增补篇> <母卷> [--note n]",
+                ));
+            }
             post_checked_or_mcp(remote, "doc_link_supplement", "/api/doc_supplement",
                 json!({"action": "register", "child": child,
                     "parent": parent, "note": a.opt("note").unwrap_or("")}));
@@ -1480,9 +2115,9 @@ fn main() {
 
         "doc-unlink" => {
             let child = a.pos(0);
-            if child.is_empty() { die("用法: st-cli doc-unlink <增补篇>"); }
-            // 远端经 doc_link_supplement 工具（action=unregister/child 同形）；
-            // 本机形态零变化
+            if child.is_empty() {
+                die(t("Usage: st-cli doc-unlink <supplement>", "用法: st-cli doc-unlink <增补篇>"));
+            }
             post_checked_or_mcp(remote, "doc_link_supplement", "/api/doc_supplement",
                 json!({"action": "unregister", "child": child}));
         }
@@ -1492,76 +2127,98 @@ fn main() {
             doc_sync_cmd(&a);
         }
 
-        // lib 知识库文档（chunks.type='lib'，
-        // 团队知识库 24 卷等手写成品）全量覆写。content 来源 --file <路径>（读文件全文）
-        // 或 --text "内容"，二选一。--file/--text 是值参（同 --note，不在 BOOL_FLAGS，
-        // 解析器默认非 BOOL 后随值即值参）。lib 校验在内核端点（write_document_core：
-        // 非 lib 拒「会话语料不可改」），CLI 不重复判型。
         "doc-write" => {
             let file = a.pos(0);
             if file.is_empty() {
-                die("用法: st-cli doc-write <知识库文档> (--file 路径|--text 内容)");
+                die(t(
+                    "Usage: st-cli doc-write <doc_file> (--file path|--text content)",
+                    "用法: st-cli doc-write <知识库文档> (--file 路径|--text 内容)",
+                ));
             }
             let content = match (a.opt("file"), a.opt("text")) {
-                (Some(_), Some(_)) => die("--file 与 --text 二选一，不可同时提供"),
+                (Some(_), Some(_)) => die(t(
+                    "--file and --text are mutually exclusive",
+                    "--file 与 --text 二选一，不可同时提供",
+                )),
                 (Some(p), None) => std::fs::read_to_string(p)
-                    .unwrap_or_else(|e| die(&format!("读文件失败 {p}: {e}"))),
+                    .unwrap_or_else(|e| die(&if is_zh() {
+                        format!("读文件失败 {p}: {e}")
+                    } else {
+                        format!("Failed to read {p}: {e}")
+                    })),
                 (None, Some(t)) => t.to_string(),
-                (None, None) => die(
-                    "用法: st-cli doc-write <知识库文档> (--file 路径|--text 内容)——content 来源 --file/--text 必给其一"),
+                (None, None) => die(t(
+                    "Usage: st-cli doc-write <doc_file> (--file path|--text content) — one of --file or --text is required",
+                    "用法: st-cli doc-write <知识库文档> (--file 路径|--text 内容)——content 来源 --file/--text 必给其一",
+                )),
             };
-            // 远程薄客户端经 /mcp write_document 工具（POST /api/write_document 同机
-            // 代理，file/content 同名同形；非 lib 拒判定仍在内核端点）；本机形态零变化
             post_checked_or_mcp(remote, "write_document", "/api/write_document",
                 json!({"file": file, "content": content}));
         }
 
-        // doc-new——手写知识库新建入口（kb 模式：type=lib、稳定文件名、同名幂等
-        // 覆写更新，响应 mode:created/updated）。content 来源 --file <路径> 或 --text
-        // "内容"，二选一（照 doc-write 模式）；--file/--text 是值参（不在 BOOL_FLAGS，
-        // 解析器默认非 BOOL 后随值即值参）。lib/重名判定在内核端点，CLI 不重复判型。
         "doc-new" => {
             let title = a.pos(0);
             if title.is_empty() {
-                die("用法: st-cli doc-new <标题> (--file 路径|--text 内容)");
+                die(t(
+                    "Usage: st-cli doc-new <title> (--file path|--text content)",
+                    "用法: st-cli doc-new <标题> (--file 路径|--text 内容)",
+                ));
             }
             let content = match (a.opt("file"), a.opt("text")) {
-                (Some(_), Some(_)) => die("--file 与 --text 二选一，不可同时提供"),
+                (Some(_), Some(_)) => die(t(
+                    "--file and --text are mutually exclusive",
+                    "--file 与 --text 二选一，不可同时提供",
+                )),
                 (Some(p), None) => std::fs::read_to_string(p)
-                    .unwrap_or_else(|e| die(&format!("读文件失败 {p}: {e}"))),
+                    .unwrap_or_else(|e| die(&if is_zh() {
+                        format!("读文件失败 {p}: {e}")
+                    } else {
+                        format!("Failed to read {p}: {e}")
+                    })),
                 (None, Some(t)) => t.to_string(),
-                (None, None) => die(
-                    "用法: st-cli doc-new <标题> (--file 路径|--text 内容)——content 来源 --file/--text 必给其一"),
+                (None, None) => die(t(
+                    "Usage: st-cli doc-new <title> (--file path|--text content) — one of --file or --text is required",
+                    "用法: st-cli doc-new <标题> (--file 路径|--text 内容)——content 来源 --file/--text 必给其一",
+                )),
             };
-            // 远程薄客户端经 /mcp add_document 工具（POST /api/add_document 同机
-            // 代理，title/content/type/kb 与本地请求体同名同形；kb 同名覆写与 lib 判型
-            // 仍在内核端点）；本机形态零变化
             post_checked_or_mcp(remote, "add_document", "/api/add_document", json!({"title": title, "content": content,
                 "type": "note", "kb": true}));
         }
 
         "entities" => {
-            // entity_detail/merge/delete 无对应 MCP 工具面（entity_search/related_
-            // entities 是别的端点）——远程预检拦截
             if let Some(m) = remote_unavailable_note("entities", remote) { die(&m); }
             let name = a.pos(0);
-            if name.is_empty() { die("用法: st-cli entities <name> [--merge T [--execute]]"); }
+            if name.is_empty() {
+                die(t(
+                    "Usage: st-cli entities <name> [--merge T [--execute]]",
+                    "用法: st-cli entities <name> [--merge T [--execute]]",
+                ));
+            }
             if a.flag("delete") {
-                // 实体删除（默认预览牵连，--apply 真删）
                 let apply = a.flag("apply");
                 post_checked("/api/v2/entities/delete", json!({"name": name, "apply": apply}));
-                if !apply { println!("\n执行: st-cli entities {name} --delete --apply"); }
+                if !apply {
+                    if is_zh() { println!("\n执行: st-cli entities {name} --delete --apply"); }
+                    else { println!("\nApply: st-cli entities {name} --delete --apply"); }
+                }
                 return;
             }
             if let Some(to) = a.opt("merge") {
                 let ep = if a.flag("execute") { "/api/entity_merge_apply" } else { "/api/entity_merge_preview" };
                 post_checked(ep, json!({"from": name, "to": to}));
-                if !a.flag("execute") { println!("确认执行: st-cli entities {name} --merge {to} --execute"); }
+                if !a.flag("execute") {
+                    if is_zh() { println!("确认执行: st-cli entities {name} --merge {to} --execute"); }
+                    else { println!("Confirm: st-cli entities {name} --merge {to} --execute"); }
+                }
                 return;
             }
             let v = get("/api/entity_detail", &[("name", name.into())]);
             if v.get("error").is_some() { die(&format!("{}", v["error"])); }
-            println!("{}  关联 ×{}", v["name"].as_str().unwrap_or(name), v["count"].as_i64().unwrap_or(0));
+            if is_zh() {
+                println!("{}  关联 ×{}", v["name"].as_str().unwrap_or(name), v["count"].as_i64().unwrap_or(0));
+            } else {
+                println!("{}  links x{}", v["name"].as_str().unwrap_or(name), v["count"].as_i64().unwrap_or(0));
+            }
             if let Some(rel) = v["related"].as_array() {
                 for r in rel.iter().take(20) {
                     println!("  {}", r.as_str().unwrap_or(&r.to_string()));
@@ -1570,16 +2227,13 @@ fn main() {
         }
 
         "evolve" => {
-            // chain 为客户端连通分量推导（memory_graph+memory_detail 双端点）、
-            // apply 走 /api/adjudicate_apply plan 票体系（MCP adjudicate_apply 是 evt
-            // flag 另一套）——无完整工具链；adjudicate 单段虽有工具但两段式断头，
-            // 半支持更误排障，随命令整体预检拦截（替代裸 404）
             if let Some(m) = remote_unavailable_note("evolve", remote) { die(&m); }
             match a.pos(0) {
             "chain" => {
                 let id = a.pos(1);
-                if id.is_empty() { die("用法: st-cli evolve chain <id>"); }
-                // 内核无专用端点：memory_graph 全图取 evolves 边，从 id 走连通分量
+                if id.is_empty() {
+                    die(t("Usage: st-cli evolve chain <id>", "用法: st-cli evolve chain <id>"));
+                }
                 let g = get("/api/memory_graph", &[]);
                 let edges = g["edges"].as_array().cloned().unwrap_or_default();
                 let mut chain: Vec<String> = vec![id.to_string()];
@@ -1595,11 +2249,9 @@ fn main() {
                     i += 1;
                 }
                 for m in &chain {
-                    // memory_detail 改 404 契约后，链上成员可能已被删除——
-                    // 404 按「（已删除）」占位打印，不断链不误报整体失败
                     let d = get_soft("/api/memory_detail", &[("id", m.clone())]);
                     if d["error"].is_string() {
-                        println!("  {m}  （已删除）");
+                        println!("  {m}  {}", t("(deleted)", "（已删除）"));
                     } else {
                         println!("  {m}  {}", snip(d["title"].as_str().unwrap_or(""), 50));
                     }
@@ -1607,27 +2259,38 @@ fn main() {
             }
             "adjudicate" => {
                 let (ma, mb, act) = (a.pos(1), a.pos(2), a.pos(3));
-                if act.is_empty() { die("用法: st-cli evolve adjudicate <a> <b> <action> [--keep id] [--note t]"); }
+                if act.is_empty() {
+                    die(t(
+                        "Usage: st-cli evolve adjudicate <a> <b> <action> [--keep id] [--note text]",
+                        "用法: st-cli evolve adjudicate <a> <b> <action> [--keep id] [--note t]",
+                    ));
+                }
                 let v = post_checked("/api/adjudicate", json!({"mem_a": ma, "mem_b": mb, "action": act,
                     "keep": a.opt("keep").unwrap_or(""), "note": a.opt("note").unwrap_or("")}));
-                if let Some(pid) = v["plan_id"].as_str() { println!("确认执行: st-cli evolve apply {pid}"); }
+                if let Some(pid) = v["plan_id"].as_str() {
+                    if is_zh() { println!("确认执行: st-cli evolve apply {pid}"); }
+                    else { println!("Confirm: st-cli evolve apply {pid}"); }
+                }
             }
             "apply" => {
                 let pid = a.pos(1);
-                if pid.is_empty() { die("用法: st-cli evolve apply <plan_id>"); }
+                if pid.is_empty() {
+                    die(t("Usage: st-cli evolve apply <plan_id>", "用法: st-cli evolve apply <plan_id>"));
+                }
                 post_checked("/api/adjudicate_apply", json!({"plan_id": pid}));
             }
-            _ => die("用法: st-cli evolve chain|adjudicate|apply"),
+            _ => die(t("Usage: st-cli evolve chain|adjudicate|apply", "用法: st-cli evolve chain|adjudicate|apply")),
             }
         },
 
         "kg" => match a.pos(0) {
-            // 远端经 kg_stats 工具（GET /api/stats 同机代理，无参；该工具身份面有
-            // 跨空间计数裁剪，CLI /mcp 通道恒走机器 cli_token（root 轨）响应全量）
             "stats" => println!("{}", pretty(&get_or_mcp(remote, "kg_stats", json!({}), "/api/stats", &[]))),
             "slim" => {
                 if remote {
-                    die("kg slim requires local/owner mode (no remote/MCP wrapper)");
+                    die(t(
+                        "kg slim requires local/owner mode (no remote/MCP wrapper)",
+                        "kg slim 仅限本机 owner 形态使用（无远程 MCP 通道）",
+                    ));
                 }
                 let apply = a.flag("apply");
                 let body = match kg_slim_request_body(apply, a.opt("space"), a.opt("limit")) {
@@ -1640,13 +2303,20 @@ fn main() {
                     println!("{}", pretty(&v));
                 }
                 if let Some(e) = biz_fail_reason(&v) {
-                    die(&format!("kernel business failure: {e}"));
+                    die(&if is_zh() {
+                        format!("内核业务失败: {e}")
+                    } else {
+                        format!("kernel business failure: {e}")
+                    });
                 }
                 if !show_json {
                     println!("{}", format_kg_slim_response(&v, apply));
                 }
             }
-            other => py_only(&format!("kg {}", if other.is_empty() { "<action>" } else { other }), "LightRAG 为 Python 生态"),
+            other => py_only(
+                &format!("kg {}", if other.is_empty() { "<action>" } else { other }),
+                t("LightRAG is Python-only", "LightRAG 为 Python 生态"),
+            ),
         },
 
         "token" => token_cmd(&a),
@@ -1654,61 +2324,81 @@ fn main() {
         "connect" => connect_cmd(&a),
 
         "doctor" => {
-            // 远程薄客户端形态——体检远端链路（可达/身份/MCP 工具面）而非本地内核
             if remote_client_mode() {
                 let b = base();
                 let key = cli_token().unwrap_or_default();
                 let mut ok_all = true;
-                println!("🧭 远程客户端形态 → {b}");
-                // ① 可达 + 身份（get_soft：探测面不因 ≥400 die——反代 SSO 401/403 形态
-                // 须落到下方 ⚠️ 降级分支，不能中断整个 doctor）
+                if is_zh() { println!("🧭 远程客户端形态 → {b}"); }
+                else { println!("🧭 Remote thin-client mode -> {b}"); }
                 let who = get_soft("/remote-api/v1/whoami", &[]);
                 if who["ok"].as_bool() == Some(true) {
-                    println!("✅ 远端可达，身份 {}（{}） 空间: {}",
-                        who["user"].as_str().unwrap_or("?"), who["role"].as_str().unwrap_or("?"),
-                        who["spaces"].as_array().map(|x| x.len().to_string()).unwrap_or_else(|| "0".into()));
+                    let u = who["user"].as_str().unwrap_or("?");
+                    let r = who["role"].as_str().unwrap_or("?");
+                    let sp_n = who["spaces"].as_array().map(|x| x.len().to_string()).unwrap_or_else(|| "0".into());
+                    if is_zh() { println!("✅ 远端可达，身份 {u}（{r}） 空间: {sp_n}"); }
+                    else { println!("✅ Remote reachable, identity {u} ({r}), spaces: {sp_n}"); }
                 } else {
-                    // /remote-api 域名形态常挂反代 SSO（302 登录页）→ CLI 不依赖该面，
-                    // 降级为提示（MCP 面通即健康）；仅本机形态仍算失败。
                     let localhost = b.contains("127.0.0.1") || b.contains("localhost");
                     if localhost { ok_all = false; }
-                    let note = if localhost { "，检查 client.json / key 有效性" } else { "经反代 SSO，网页登录态专用" };
-                    println!("{} 身份探测未过（/remote-api 面{}）——CLI 通道不依赖它",
-                        if localhost { "❌" } else { "⚠️" }, note);
+                    if is_zh() {
+                        let note = if localhost { "，检查 client.json / key 有效性" } else { "经反代 SSO，网页登录态专用" };
+                        println!("{} 身份探测未过（/remote-api 面{}）——CLI 通道不依赖它",
+                            if localhost { "❌" } else { "⚠️" }, note);
+                    } else {
+                        let note = if localhost { ", check client.json / key validity" } else { "behind reverse-proxy SSO, web login only" };
+                        println!("{} Identity probe skipped (/remote-api {}) — CLI channel does not depend on it",
+                            if localhost { "❌" } else { "⚠️" }, note);
+                    }
                 }
-                // ② MCP 工具面（tools/list 经 /mcp 桥接）
                 let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
                 let resp = mcp_tools::mcp_bridge_call(&b, if key.is_empty() { None } else { Some(&key) }, line);
                 let parsed = serde_json::from_str::<Value>(&resp).ok();
                 let tools_n = parsed.as_ref()
                     .and_then(|v| v["result"]["tools"].as_array().map(|a| a.len()));
                 match tools_n {
-                    Some(n) => println!("✅ MCP 工具面 /mcp 可用（{n} 工具）"),
+                    Some(n) => {
+                        if is_zh() { println!("✅ MCP 工具面 /mcp 可用（{n} 工具）"); }
+                        else { println!("✅ MCP surface /mcp available ({n} tools)"); }
+                    }
                     None => {
                         ok_all = false;
-                        // 失败时透出桥接层真实错误——
-                        // rpc_error 已构造可读 message（如「远端 401: {"error":"需要鉴权…"}」），
-                        // 旧实现只打猜测文案，401 未带 key 被误报成「服务端异常」
                         let hint = parsed.as_ref().and_then(bridge_err_detail)
-                            .unwrap_or_else(|| "/mcp 桥接失败，应答无法解析".into());
-                        println!("❌ MCP 工具面不可用（{hint}）——检查 client.json key 与远端服务状态");
+                            .unwrap_or_else(|| t(
+                                "/mcp bridge failed, unparseable response",
+                                "/mcp 桥接失败，应答无法解析",
+                            ).into());
+                        if is_zh() {
+                            println!("❌ MCP 工具面不可用（{hint}）——检查 client.json key 与远端服务状态");
+                        } else {
+                            println!("❌ MCP surface unavailable ({hint}) — check client.json key and remote service status");
+                        }
                     }
                 }
-                // ③ 只读工具实调
                 let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kg_stats","arguments":{}}}"#;
                 let resp = mcp_tools::mcp_bridge_call(&b, if key.is_empty() { None } else { Some(&key) }, call);
                 let parsed = serde_json::from_str::<Value>(&resp).ok();
                 let good = parsed.as_ref()
                     .map(|v| v.get("result").is_some() && v.get("error").is_none()).unwrap_or(false);
-                if good { println!("✅ 工具实调 kg_stats 正常"); }
-                else {
+                if good {
+                    println!("{}", t("✅ Tool call `kg_stats` OK", "✅ 工具实调 kg_stats 正常"));
+                } else {
                     ok_all = false;
-                    // 同②——真实 error.message 优先（如「远端 401: …」），猜测文案退居兜底
                     let hint = parsed.as_ref().and_then(bridge_err_detail)
-                        .unwrap_or_else(|| "viewer 写限制或服务端异常".into());
-                    println!("❌ 工具实调失败（{hint}）");
+                        .unwrap_or_else(|| t(
+                            "viewer write restriction or server error",
+                            "viewer 写限制或服务端异常",
+                        ).into());
+                    if is_zh() { println!("❌ 工具实调失败（{hint}）"); }
+                    else { println!("❌ Tool call failed ({hint})"); }
                 }
-                println!("\n{}", if ok_all { "🟢 远程链路健康" } else { "🔴 存在问题，按提示处理" });
+                println!(
+                    "\n{}",
+                    if ok_all {
+                        t("🟢 Remote link healthy", "🟢 远程链路健康")
+                    } else {
+                        t("🔴 Issues detected, follow hints above", "🔴 存在问题，按提示处理")
+                    }
+                );
                 if !ok_all { exit(1) }
                 return;
             }
@@ -1718,53 +2408,78 @@ fn main() {
                 println!("{} {}", if c["ok"].as_bool().unwrap_or(false) { "✅" } else { "❌" },
                     c["msg"].as_str().unwrap_or(""));
             }
-            // I1-probe：四把关键锁持有者查表（本地内核形态；远端形态 scope 外）——
-            // 端点缺失（旧内核 404）软跳过，不影响 doctor 判定与退出码（get_soft 保契约）
             let lp = get_soft("/api/admin/lock_probes", &[]);
             if lp["ok"].as_bool() == Some(true) {
-                println!("\n🔍 关键锁持有者（I1-probe）");
+                println!("\n{}", t("🔍 Key lock holders (I1-probe)", "🔍 关键锁持有者（I1-probe）"));
                 for p in lp["probes"].as_array().cloned().unwrap_or_default() {
                     let name = p["lock"].as_str().unwrap_or("?");
                     if p["held"].as_bool() == Some(true) {
                         let who = p["thread_name"].as_str().map(str::to_string)
                             .unwrap_or_else(|| format!("#{}", p["thread_id"]));
-                        println!("  🔒 {name} 已被 {who} 持有 {}ms", p["held_ms"].as_u64().unwrap_or(0));
-                    } else {
+                        let held_ms = p["held_ms"].as_u64().unwrap_or(0);
+                        if is_zh() { println!("  🔒 {name} 已被 {who} 持有 {held_ms}ms"); }
+                        else { println!("  🔒 {name} held by {who} for {held_ms}ms"); }
+                    } else if is_zh() {
                         println!("  ✅ {name} 空闲");
+                    } else {
+                        println!("  ✅ {name} idle");
                     }
                 }
             }
-            println!("\n{}", if v["ok"].as_bool().unwrap_or(false) { "🟢 环境健康" } else { "🔴 存在问题，按提示处理" });
+            println!(
+                "\n{}",
+                if v["ok"].as_bool().unwrap_or(false) {
+                    t("🟢 Environment healthy", "🟢 环境健康")
+                } else {
+                    t("🔴 Issues detected, follow hints above", "🔴 存在问题，按提示处理")
+                }
+            );
             if !v["ok"].as_bool().unwrap_or(false) { exit(1); }
         }
 
         "review" => {
-            // review_queue/review_confirm 无 MCP 工具面——远程预检拦截（替代裸 404）
             if let Some(m) = remote_unavailable_note("review", remote) { die(&m); }
-            // 同 flags——ok:false 业务失败不得打印成功
             if let Some(id) = a.opt("confirm") {
                 let v = post("/api/review_confirm", json!({"id": id, "keep": true}));
-                if v["ok"].as_bool() == Some(false) { die(&format!("确认失败: {}", v["error"].as_str().unwrap_or("未知"))); }
-                println!("✅ 已确认 {id}"); return;
+                if v["ok"].as_bool() == Some(false) {
+                    let err = v["error"].as_str().unwrap_or(t("unknown", "未知"));
+                    die(&if is_zh() { format!("确认失败: {err}") } else { format!("Confirm failed: {err}") });
+                }
+                if is_zh() { println!("✅ 已确认 {id}"); } else { println!("✅ Confirmed {id}"); }
+                return;
             }
             if let Some(id) = a.opt("archive") {
                 let v = post("/api/review_confirm", json!({"id": id, "keep": false}));
-                if v["ok"].as_bool() == Some(false) { die(&format!("归档失败: {}", v["error"].as_str().unwrap_or("未知"))); }
-                println!("🗄️ 已归档 {id}"); return;
+                if v["ok"].as_bool() == Some(false) {
+                    let err = v["error"].as_str().unwrap_or(t("unknown", "未知"));
+                    die(&if is_zh() { format!("归档失败: {err}") } else { format!("Archive failed: {err}") });
+                }
+                if is_zh() { println!("🗄️ 已归档 {id}"); } else { println!("🗄️ Archived {id}"); }
+                return;
             }
             let v = get("/api/review_queue", &[]);
             let arr = v.as_array().cloned().unwrap_or_default();
-            if arr.is_empty() { println!("（无待回顾记忆）"); return; }
-            for m in &arr {
-                println!("{}  衰减至{}  {}", m["id"].as_str().unwrap_or(""),
-                    m["decayed"].as_f64().unwrap_or(0.0), snip(m["title"].as_str().unwrap_or(""), 40));
+            if arr.is_empty() {
+                println!("{}", t("(No memories pending review)", "（无待回顾记忆）"));
+                return;
             }
-            println!("\n确认: st-cli review --confirm <id> ｜ 遗忘: --archive <id>");
+            for m in &arr {
+                let mid = m["id"].as_str().unwrap_or("");
+                let dec = m["decayed"].as_f64().unwrap_or(0.0);
+                let title = snip(m["title"].as_str().unwrap_or(""), 40);
+                if is_zh() { println!("{mid}  衰减至{dec}  {title}"); }
+                else { println!("{mid}  decayed={dec}  {title}"); }
+            }
+            println!(
+                "\n{}",
+                t(
+                    "Confirm: st-cli review --confirm <id> | Archive: --archive <id>",
+                    "确认: st-cli review --confirm <id> ｜ 遗忘: --archive <id>",
+                )
+            );
         }
 
         "export" => {
-            // 导出文件落内核主机磁盘（--out 为主机路径，客户端机器取不到产物，
-            // 跨机落盘语义不成立）——远程预检拦截+文案说明
             if let Some(m) = remote_unavailable_note("export", remote) { die(&m); }
             if let Some(space) = a.opt("capsule") {
                 let default_out = format!("./shutong-capsule-{space}.db");
@@ -1774,21 +2489,29 @@ fn main() {
             }
             let out = a.opt("out").unwrap_or("./shutong-export");
             let types = a.opt("type").unwrap_or("all");
-            if a.flag("zip") { eprintln!("⚠️ zip 打包留 Python exporter，本次仅 JSONL"); }
+            if a.flag("zip") {
+                eprintln!(
+                    "{}",
+                    t(
+                        "⚠️ --zip packaging is only in the Python exporter; exporting JSONL only",
+                        "⚠️ zip 打包留 Python exporter，本次仅 JSONL",
+                    )
+                );
+            }
             println!("{}", pretty(&post("/api/export", json!({"out": out, "types": types}))));
         }
 
-        "serve" => die("shutong.serve 已退役：内核即全服务，App 启动即得 8431；远程 MCP 走 /mcp 域名通道"),
+        "serve" => die(t(
+            "shutong.serve is retired: the kernel serves port 8431 directly; remote MCP uses /mcp",
+            "shutong.serve 已退役：内核即全服务，App 启动即得 8431；远程 MCP 走 /mcp 域名通道",
+        )),
 
         "audit" => {
-            // 审计日志查询无对应 MCP 工具面——远程预检拦截（替代网关裸 404）
             if let Some(m) = remote_unavailable_note("audit", remote) { die(&m); }
             audit_cmd(&a);
         }
 
         "longmemeval" | "eval" => {
-            // 评测引擎检索执行直打 /api/search（不走 MCP 通道）——远程预检拦截
-            //（替代网关裸 404），开发回归工具仅本机内核形态使用；本机形态零变化
             if let Some(m) = remote_unavailable_note("eval", remote) { die(&m); }
             eval_cmd(&a)
         }
@@ -1799,7 +2522,11 @@ fn main() {
 
         "upgrade" => upgrade::upgrade_cmd(&a),
 
-        other => die(&format!("未知命令: {other}——st-cli help 查看全部命令")),
+        other => die(&if is_zh() {
+            format!("未知命令: {other}——st-cli help 查看全部命令")
+        } else {
+            format!("Unknown command: {other} — run `st-cli help` to list all commands")
+        }),
     }
 }
 
@@ -1845,7 +2572,7 @@ mod t5_cli_contract_tests {
     fn biz_fail_reason_only_on_explicit_false() {
         assert_eq!(biz_fail_reason(&json!({"ok": false, "error": "不存在"})).as_deref(),
             Some("不存在"));
-        assert_eq!(biz_fail_reason(&json!({"ok": false})).as_deref(), Some("未知错误"));
+        assert!(biz_fail_reason(&json!({"ok": false})).is_some());
         assert!(biz_fail_reason(&json!({"ok": true})).is_none());
         assert!(biz_fail_reason(&json!({"id": "m1"})).is_none(), "无 ok 键的普通响应不算失败");
         assert!(biz_fail_reason(&json!([1, 2])).is_none(), "数组响应不算失败");
@@ -1910,12 +2637,13 @@ mod t5_cli_contract_tests {
     /// G2→ 迁移：帮助须列出 doc-new；标题位置参数与 --file/--text 契约迁移到详情
     #[test]
     fn help_lists_doc_new_command() {
-        assert!(render_help_all().contains("doc-new"), "帮助须含 doc-new");
+        assert!(render_help_all_for(Locale::Zh).contains("doc-new"), "帮助须含 doc-new");
         // 用法契约：pos0 标题 + --file/--text 两种 content 来源
-        let one = render_help_one("doc-new");
+        let one = render_help_one_for("doc-new", Locale::Zh);
         assert!(one.contains("doc-new <标题>"), "详情须示出 doc-new 的标题位置参数");
         assert!(one.contains("--file"), "详情须示出 --file 路径来源");
         assert!(one.contains("--text"), "详情须示出 --text 内容来源");
+        assert!(render_help_all_for(Locale::En).contains("doc-new"));
     }
 
     /// doc-new 解析——pos0 归标题、--text 值归 opts（--file/--text 复用 doc-write
@@ -1934,7 +2662,7 @@ mod t5_cli_contract_tests {
     /// 尾部有「st-cli help <命令>」详情指引
     #[test]
     fn help_all_lists_every_command() {
-        let out = render_help_all();
+        let out = render_help_all_for(Locale::Zh);
         assert_eq!(COMMANDS.len(), 37, "注册表须 37 条全量");
         let expected: Vec<&str> = [
             "remember", "recall", "improve", "forget", "pending", "review", "flags", "evolve",
@@ -1966,7 +2694,7 @@ mod t5_cli_contract_tests {
     /// 单命令详情——doc-new 须含同名覆写语义与 --file/--text 参数面
     #[test]
     fn help_one_doc_new() {
-        let out = render_help_one("doc-new");
+        let out = render_help_one_for("doc-new", Locale::Zh);
         assert!(out.contains("doc-new"), "详情须含命令名");
         assert!(out.contains("同名"), "详情须说明同名语义");
         assert!(out.contains("覆写"), "详情须说明覆写语义");
@@ -1978,7 +2706,7 @@ mod t5_cli_contract_tests {
     /// 未知名详情——输出提示并列出全部命令名
     #[test]
     fn help_one_unknown() {
-        let out = render_help_one("no-such-cmd");
+        let out = render_help_one_for("no-such-cmd", Locale::Zh);
         assert!(out.contains("未知"), "未知名须有未知提示");
         assert!(out.contains("st-cli help"), "须提示用 help 查看");
         for c in COMMANDS {
@@ -2010,7 +2738,7 @@ mod t5_cli_contract_tests {
     /// 行为断言见 token.rs s5_token_generator_prefix_and_first_char）
     #[test]
     fn s5_token_help_claims_st_prefix() {
-        let one = render_help_one("token");
+        let one = render_help_one_for("token", Locale::Zh);
         assert!(one.contains("st_ 前缀"), "token 详情须声明 st_ 前缀: {one}");
     }
 
@@ -2019,7 +2747,7 @@ mod t5_cli_contract_tests {
     /// 「身份密钥无效」误导排障的根因之一：接入方分不清两池各走哪条通道）
     #[test]
     fn s6_connect_help_declares_dual_credential_pools() {
-        let one = render_help_one("connect");
+        let one = render_help_one_for("connect", Locale::Zh);
         assert!(one.contains("/mcp"), "connect 详情须提 /mcp 通道: {one}");
         assert!(one.contains("/remote-api"), "connect 详情须提 /remote-api 面: {one}");
         assert!(one.contains("cli_token"), "须点名机器令牌 cli_token: {one}");
@@ -2040,7 +2768,7 @@ mod t5_cli_contract_tests {
         for name in WRITE_CMDS {
             assert!(COMMANDS.iter().any(|c| c.name == *name),
                 "写命令清单须与注册表对齐（命令名不存在）: {name}");
-            let one = render_help_one(name);
+            let one = render_help_one_for(name, Locale::Zh);
             assert!(one.contains("【测试】"), "{name} 详情须含【测试】段: {one}");
             assert!(one.contains("ST_CLI_BASE"), "{name} 须点名覆盖变量 ST_CLI_BASE: {one}");
             assert!(one.contains("ST_KERNEL_PORT 无效"), "{name} 须声明 ST_KERNEL_PORT 无效: {one}");
@@ -2049,7 +2777,7 @@ mod t5_cli_contract_tests {
         // 反向锚：只读/接入命令不得带写提示——防未来复制粘贴稀释「有提示=会写」信号
         for name in ["search", "recall", "graph", "audit", "briefing", "verify",
                      "doctor", "serve", "eval", "setup", "token", "connect", "hook"] {
-            let one = render_help_one(name);
+            let one = render_help_one_for(name, Locale::Zh);
             assert!(!one.contains("【测试】连测试内核"), "{name} 非写命令，不得带写测试提示: {one}");
         }
     }
@@ -2336,15 +3064,15 @@ mod t3_remote_channel_tests {
     #[test]
     fn t3_remote_unavailable_note_blocks_only_remote() {
         for name in T3_BLOCKED {
-            let note = remote_unavailable_note(name, true)
+            let note = remote_unavailable_note_for(name, true, Locale::Zh)
                 .unwrap_or_else(|| panic!("{name} 远程形态须出拦截文案"));
             assert!(note.contains("在远程薄客户端暂不可用（/api 通道未开放）"), "{name}: {note}");
             let cmd = name.split_whitespace().next().unwrap_or(name);
             assert!(note.contains(cmd), "文案须带命令名便于定位: {note}");
-            assert!(remote_unavailable_note(name, false).is_none(), "{name} 本机形态不得拦截");
+            assert!(remote_unavailable_note_for(name, false, Locale::Zh).is_none(), "{name} 本机形态不得拦截");
         }
         // 未入表命令（已切通道面）不得误拦
-        assert!(remote_unavailable_note("remember", true).is_none());
+        assert!(remote_unavailable_note_for("remember", true, Locale::Zh).is_none());
     }
 
     /// mcp_call 传输失败守卫（纯函数）：{"ok":false,"error":"mcp 无结果","raw":...}
@@ -2354,7 +3082,7 @@ mod t3_remote_channel_tests {
     fn t3_mcp_transport_fail_shapes() {
         let tf = json!({"ok": false, "error": "mcp 无结果", "raw": {"code": -32000}});
         let note = mcp_transport_fail_note(&tf).unwrap_or_else(|| panic!("传输失败形态须识别"));
-        assert!(note.contains("mcp 无结果") && note.contains("-32000"), "须带 raw 提示: {note}");
+        assert!(note.contains("-32000"), "须带 raw 提示: {note}");
         // 业务失败（duplicate 等）不是传输失败——须原样放行走业务文案
         assert!(mcp_transport_fail_note(&json!({"ok": false, "error": "duplicate"})).is_none());
         assert!(mcp_transport_fail_note(&json!({"ok": true, "id": "m1"})).is_none());
@@ -2554,27 +3282,27 @@ mod t3_remote_channel_tests {
     #[test]
     fn g3_intercept_reasons_typed_and_channel_commands_not_blocked() {
         // 跨机语义不成立两例：文案须说明真实原因（不得谎称「无工具面」）
-        let imp = remote_unavailable_note("sessions import", true)
+        let imp = remote_unavailable_note_for("sessions import", true, Locale::Zh)
             .unwrap_or_else(|| panic!("sessions import 远程须拦截"));
         assert!(imp.contains("主机"), "import 文案须点明 --file 按主机盘解析: {imp}");
         assert!(imp.contains("sessions"), "{imp}");
-        let exp = remote_unavailable_note("export", true)
+        let exp = remote_unavailable_note_for("export", true, Locale::Zh)
             .unwrap_or_else(|| panic!("export 远程须拦截"));
         assert!(exp.contains("主机"), "export 文案须点明落盘在主机: {exp}");
         // 无工具面/运维面四例
         for name in ["audit", "entities", "queue", "skill", "ingest"] {
-            let note = remote_unavailable_note(name, true)
+            let note = remote_unavailable_note_for(name, true, Locale::Zh)
                 .unwrap_or_else(|| panic!("{name} 远程须拦截"));
             assert!(note.contains("在远程薄客户端暂不可用（/api 通道未开放）"), "{name}: {note}");
             assert!(note.contains(name), "{name}: {note}");
-            assert!(remote_unavailable_note(name, false).is_none(), "{name} 本机不得拦");
+            assert!(remote_unavailable_note_for(name, false, Locale::Zh).is_none(), "{name} 本机不得拦");
         }
         // crystal 分叉：--run 分支拦、无参主路径不拦
-        assert!(remote_unavailable_note("crystal --run", true).is_some(), "crystal --run 远程须拦");
-        assert!(remote_unavailable_note("crystal", true).is_none(), "crystal 主路径已切不拦");
+        assert!(remote_unavailable_note_for("crystal --run", true, Locale::Zh).is_some(), "crystal --run 远程须拦");
+        assert!(remote_unavailable_note_for("crystal", true, Locale::Zh).is_none(), "crystal 主路径已切不拦");
         // G3+T3 已切通道命令全量不误拦
         for (cmd, _, _) in G3_MCP_CHANNEL {
-            assert!(remote_unavailable_note(cmd, true).is_none(), "{cmd} 已切通道不得拦");
+            assert!(remote_unavailable_note_for(cmd, true, Locale::Zh).is_none(), "{cmd} 已切通道不得拦");
         }
     }
 
@@ -2583,17 +3311,17 @@ mod t3_remote_channel_tests {
     #[test]
     fn g3_help_details_declare_dual_channel_and_blocks() {
         for (cmd, tool, _) in G3_MCP_CHANNEL {
-            let one = render_help_one(cmd);
+            let one = render_help_one_for(cmd, Locale::Zh);
             assert!(one.contains(tool), "{cmd} 详情须点名工具 {tool}（双通道描述）: {one}");
         }
         for name in G3_BLOCKED {
             let cmd = name.split_whitespace().next().unwrap_or(name);
-            let one = render_help_one(cmd);
+            let one = render_help_one_for(cmd, Locale::Zh);
             assert!(one.contains("远程薄客户端"), "{cmd} 详情须声明远程形态处置: {one}");
         }
         // 旧措辞退役：doc-new/doc-write 已切通道，不再声称「仅本机内核形态可达」
         for cmd in ["doc-new", "doc-write"] {
-            let one = render_help_one(cmd);
+            let one = render_help_one_for(cmd, Locale::Zh);
             assert!(!one.contains("仅本机内核形态可达"), "{cmd} 已切通道，旧措辞须退役: {one}");
         }
     }
@@ -2703,30 +3431,30 @@ mod t3_remote_channel_tests {
     /// 评测引擎不走 MCP）+ 仅远端拦 + 已切通道命令（wiki/doc-link/doc-unlink）不误拦。
     #[test]
     fn c6_intercept_reasons_typed_and_channel_commands_not_blocked() {
-        let exp = remote_unavailable_note("wiki-export", true)
+        let exp = remote_unavailable_note_for("wiki-export", true, Locale::Zh)
             .unwrap_or_else(|| panic!("wiki-export 远程须拦截"));
         assert!(exp.contains("主机"), "wiki-export 文案须点明导出落盘在主机: {exp}");
-        let bat = remote_unavailable_note("wiki batch", true)
+        let bat = remote_unavailable_note_for("wiki batch", true, Locale::Zh)
             .unwrap_or_else(|| panic!("wiki batch 远程须拦截"));
         assert!(bat.contains("wiki_top_entities") && bat.contains("无 MCP 工具面"),
             "wiki batch 文案须点明候选端点无工具面: {bat}");
-        let top = remote_unavailable_note("wiki topics", true)
+        let top = remote_unavailable_note_for("wiki topics", true, Locale::Zh)
             .unwrap_or_else(|| panic!("wiki topics 远程须拦截"));
         assert!(top.contains("wiki_topics") && top.contains("已开放"),
             "wiki topics 文案须指路 MCP 工具面（不得谎称无工具面）: {top}");
-        let ev = remote_unavailable_note("eval", true)
+        let ev = remote_unavailable_note_for("eval", true, Locale::Zh)
             .unwrap_or_else(|| panic!("eval 远程须拦截"));
         assert!(ev.contains("/api/search"), "eval 文案须点明检索直打 /api/search: {ev}");
         for name in C6_BLOCKED {
-            let note = remote_unavailable_note(name, true).unwrap_or_else(|| panic!("{name} 须拦"));
+            let note = remote_unavailable_note_for(name, true, Locale::Zh).unwrap_or_else(|| panic!("{name} 须拦"));
             assert!(note.contains("在远程薄客户端暂不可用（/api 通道未开放）"), "{name}: {note}");
-            assert!(remote_unavailable_note(name, false).is_none(), "{name} 本机形态不得拦截");
+            assert!(remote_unavailable_note_for(name, false, Locale::Zh).is_none(), "{name} 本机形态不得拦截");
         }
         // 已切通道命令全量不误拦（整词匹配：拦的是 "wiki batch" 不是 "wiki"）
         for (cmd, _, _) in C6_MCP_CHANNEL {
-            assert!(remote_unavailable_note(cmd, true).is_none(), "{cmd} 已切通道不得拦");
+            assert!(remote_unavailable_note_for(cmd, true, Locale::Zh).is_none(), "{cmd} 已切通道不得拦");
         }
-        assert!(remote_unavailable_note("crystal --run", true).is_some(),
+        assert!(remote_unavailable_note_for("crystal --run", true, Locale::Zh).is_some(),
             "G3 分支拦截不因 C6 扩面回退");
     }
 
@@ -2735,16 +3463,16 @@ mod t3_remote_channel_tests {
     #[test]
     fn c6_help_details_declare_dual_channel_and_blocks() {
         for (cmd, tool, _) in C6_MCP_CHANNEL {
-            let one = render_help_one(cmd);
+            let one = render_help_one_for(cmd, Locale::Zh);
             assert!(one.contains(tool), "{cmd} 详情须点名工具 {tool}（双通道描述）: {one}");
         }
         for name in C6_BLOCKED {
             let cmd = name.split_whitespace().next().unwrap_or(name);
-            let one = render_help_one(cmd);
+            let one = render_help_one_for(cmd, Locale::Zh);
             assert!(one.contains("远程薄客户端"), "{cmd} 详情须声明远程形态处置: {one}");
         }
         // wiki 详情旧措辞退役：gen 已切通道，不再声称 gen 走 /api 面暂未开放
-        let wiki = render_help_one("wiki");
+        let wiki = render_help_one_for("wiki", Locale::Zh);
         assert!(wiki.contains("wiki_gen"), "wiki 详情须点名 wiki_gen 工具: {wiki}");
         assert!(!wiki.contains("gen/batch/topics 走 /api 面，远程薄客户端形态暂未开放"),
             "wiki 旧措辞（gen 暂未开放）须退役: {wiki}");
@@ -2791,13 +3519,16 @@ mod c2_unknown_flag_tests {
     #[test]
     fn c2_unknown_flag_warnings_two_unknown_one_known() {
         let provided = ["totally-unknown".to_string(), "set".to_string(), "another-bogus".to_string()];
-        let w = unknown_flag_warnings(&provided);
+        let w = unknown_flag_warnings_for(&provided, Locale::Zh);
         assert_eq!(w.len(), 2, "恰好 2 行警告: {w:?}");
         assert!(w[0].contains("--totally-unknown") && w[0].contains("未知的参数"), "{:?}", w[0]);
         assert!(w[1].contains("--another-bogus") && w[1].contains("未知的参数"), "{:?}", w[1]);
         // B10 插曲场景文案锚：必须提示「旧二进制跑新参数」这一头号根因
         assert!(w[0].contains("旧二进制"), "警告须点名旧二进制误用场景: {:?}", w[0]);
         assert!(!w.iter().any(|l| l.contains("--set")), "已知旗标不得告警: {w:?}");
+        let w_en = unknown_flag_warnings_for(&provided, Locale::En);
+        assert_eq!(w_en.len(), 2);
+        assert!(w_en[0].contains("--totally-unknown") && w_en[0].contains("Unknown flag"));
     }
 
     /// C2-①：全已知（KNOWN_FLAGS 全集 + BOOL_FLAGS 全集）→ 空
@@ -3363,5 +4094,53 @@ mod t42_doc_sync_tests {
         assert_eq!(plan["pull.md"], DocSyncOp::PullFromServer);
         assert_eq!(plan["push.md"], DocSyncOp::PushToServer);
         assert_eq!(plan["conflict.md"], DocSyncOp::Conflict);
+    }
+}
+
+#[cfg(test)]
+mod i18n_flag_tests {
+    use super::*;
+
+    #[test]
+    fn extract_cli_lang_handles_leading_and_trailing_forms() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_cli_lang(&s(&["--lang", "zh", "search", "foo"])),
+            (Some("zh".into()), s(&["search", "foo"]))
+        );
+        assert_eq!(
+            extract_cli_lang(&s(&["--lang=en-US", "--help"])),
+            (Some("en-US".into()), s(&["--help"]))
+        );
+        assert_eq!(
+            extract_cli_lang(&s(&["setup", "--lang", "zh-CN"])),
+            (Some("zh-CN".into()), s(&["setup", "--lang", "zh-CN"]))
+        );
+        assert_eq!(
+            extract_cli_lang(&s(&["search", "q", "--lang=zh"])),
+            (Some("zh".into()), s(&["search", "q", "--lang=zh"]))
+        );
+        assert_eq!(
+            extract_cli_lang(&s(&["--lang", "en", "search", "--lang=zh"])),
+            (Some("zh".into()), s(&["search", "--lang=zh"]))
+        );
+        assert_eq!(
+            extract_cli_lang(&s(&["search", "--lang"])),
+            (None, s(&["search", "--lang"]))
+        );
+    }
+
+    #[test]
+    fn bilingual_help_en_has_zero_cjk() {
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let all_en = render_help_all_for(Locale::En);
+        assert!(!has_cjk(&all_en), "English help_all must contain zero CJK:\n{all_en}");
+        for c in COMMANDS {
+            let one_en = render_help_one_for(c.name, Locale::En);
+            assert!(!has_cjk(&one_en), "English help for `{}` must contain zero CJK:\n{one_en}", c.name);
+        }
+        let unknown_en = render_help_one_for("no-such-cmd", Locale::En);
+        assert!(!has_cjk(&unknown_en), "English unknown help must contain zero CJK:\n{unknown_en}");
     }
 }

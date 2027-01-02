@@ -1,6 +1,7 @@
 //! `st-cli upgrade` subcommand family for host-side atomic upgrade, restore points, and rollback.
 
 use crate::client::remote_client_mode;
+use crate::i18n::{is_zh, t};
 use crate::{die, pretty, Args};
 use serde_json::{json, Value};
 use shutong_upgrade::{
@@ -193,7 +194,10 @@ fn explicit_cli_base_env() -> Option<String> {
 
 pub(crate) fn upgrade_cmd(a: &Args) {
     if remote_client_mode() {
-        die("`st-cli upgrade` is a host-only operation and cannot run in remote thin-client mode.");
+        die(t(
+            "`st-cli upgrade` is a host-only operation and cannot run in remote thin-client mode.",
+            "`st-cli upgrade` 仅限本机主机形态使用，不支持远程薄客户端模式。",
+        ));
     }
     let sub = a.pos(0);
     let as_json = a.flag("json");
@@ -207,6 +211,38 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             let (payload, consistent) = build_local_status(&paths, runtime.as_ref());
             if as_json {
                 println!("{}", pretty(&payload));
+            } else if is_zh() {
+                println!(
+                    "版本: 内核={} 清单={}",
+                    payload["kernel_version"].as_str().unwrap_or("不可达"),
+                    payload["manifest_sync"]["manifest_version"]
+                        .as_str()
+                        .unwrap_or("缺失")
+                );
+                println!(
+                    "构建 ID: {}",
+                    payload["build_id"]
+                        .as_str()
+                        .or_else(|| payload["manifest_sync"]["manifest_build_id"].as_str())
+                        .unwrap_or("未知")
+                );
+                println!(
+                    "Schema: 内核={} 记忆={}",
+                    payload["kernel_schema_version"]
+                        .as_i64()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "未知".to_string()),
+                    payload["memory_schema_version"]
+                        .as_i64()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "未知".to_string()),
+                );
+                println!(
+                    "清单同步: {} | 锁: {} | 还原点: {}",
+                    payload["manifest_sync"]["status"].as_str().unwrap_or("未知"),
+                    payload["lock"]["status"].as_str().unwrap_or("未知"),
+                    payload["restore_point_count"]
+                );
             } else {
                 println!(
                     "Version: kernel={} manifest={}",
@@ -286,7 +322,13 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                     if as_json {
                         println!("{}", pretty(&payload));
                     } else {
-                        println!("{}", payload["message"].as_str().unwrap_or_default());
+                        println!(
+                            "{}",
+                            t(
+                                payload["message"].as_str().unwrap_or_default(),
+                                "GitHub Releases 尚未发布正式版；请切换至 Beta 通道检查预发布版本。",
+                            )
+                        );
                     }
                     return;
                 };
@@ -310,6 +352,12 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                 });
                 if as_json {
                     println!("{}", pretty(&payload));
+                } else if is_zh() {
+                    println!("来源: github_releases | 通道: {} | 目标: {} ({})", cfg.channel.as_str(), parsed.feed.version, parsed.feed.channel.as_str());
+                    println!("决策: {:?} — {}", decision.kind, decision.reason);
+                    if let Some(url) = parsed.release_url.as_deref() {
+                        println!("发布页: {url}");
+                    }
                 } else {
                     println!("Source: github_releases | Channel: {} | Target: {} ({})", cfg.channel.as_str(), parsed.feed.version, parsed.feed.channel.as_str());
                     println!("Decision: {:?} — {}", decision.kind, decision.reason);
@@ -339,6 +387,9 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             });
             if as_json {
                 println!("{}", pretty(&payload));
+            } else if is_zh() {
+                println!("通道: {} | 目标: {} ({})", cfg.channel.as_str(), feed.version, feed.channel.as_str());
+                println!("决策: {:?} — {}", decision.kind, decision.reason);
             } else {
                 println!("Channel: {} | Target: {} ({})", cfg.channel.as_str(), feed.version, feed.channel.as_str());
                 println!("Decision: {:?} — {}", decision.kind, decision.reason);
@@ -348,7 +399,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             let from_dir = a
                 .opt("from-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| die("Missing required --from-dir <dir>"));
+                .unwrap_or_else(|| die(t("Missing required --from-dir <dir>", "缺少必填参数 --from-dir <dir>")));
             let mut req = ApplyRequest::new(from_dir);
             req.allow_downgrade = a.flag("allow-downgrade");
             let report = preflight(&paths, &req, &ctrl, None, None);
@@ -356,8 +407,9 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                 println!("{}", pretty(&serde_json::to_value(&report).unwrap_or(Value::Null)));
             } else {
                 println!(
-                    "Preflight: {} (snapshot_mode={})",
+                    "Preflight: {} ({}={})",
                     if report.ok { "PASS" } else { "BLOCKED" },
+                    t("snapshot_mode", "快照模式"),
                     report.snapshot_mode.as_str()
                 );
                 for c in &report.checks {
@@ -372,7 +424,7 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             let from_dir = a
                 .opt("from-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| die("Missing required --from-dir <dir>"));
+                .unwrap_or_else(|| die(t("Missing required --from-dir <dir>", "缺少必填参数 --from-dir <dir>")));
             let mut req = ApplyRequest::new(from_dir);
             req.allow_downgrade = a.flag("allow-downgrade");
             if let Some(ch_raw) = a.opt("channel") {
@@ -392,13 +444,25 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                         println!("UPGRADE_OK version={version} restore_point={}", restore_point_id.as_deref().unwrap_or("none"));
                     }
                     ApplyOutcome::PreflightBlocked { report } => {
-                        eprintln!("Preflight blocked upgrade ({} checks).", report.checks.len());
+                        if is_zh() {
+                            eprintln!("预检拦截了升级（{} 项检查）。", report.checks.len());
+                        } else {
+                            eprintln!("Preflight blocked upgrade ({} checks).", report.checks.len());
+                        }
                     }
                     ApplyOutcome::AbortedNoChange { reason, .. } => {
-                        eprintln!("Upgrade aborted with no change: {reason}");
+                        if is_zh() {
+                            eprintln!("升级已中止（无变更）: {reason}");
+                        } else {
+                            eprintln!("Upgrade aborted with no change: {reason}");
+                        }
                     }
                     ApplyOutcome::RolledBack { reason, data_restored, .. } => {
-                        eprintln!("Upgrade failed and automatically rolled back (data_restored={data_restored}): {reason}");
+                        if is_zh() {
+                            eprintln!("升级失败并已自动回滚（data_restored={data_restored}）: {reason}");
+                        } else {
+                            eprintln!("Upgrade failed and automatically rolled back (data_restored={data_restored}): {reason}");
+                        }
                     }
                     ApplyOutcome::NeedsIntervention { reason, .. } => {
                         eprintln!("NEEDS_INTERVENTION: {reason}");
@@ -418,10 +482,10 @@ pub(crate) fn upgrade_cmd(a: &Args) {
             if as_json {
                 println!("{}", pretty(&serde_json::to_value(&rps).unwrap_or(Value::Null)));
             } else if rps.is_empty() {
-                println!("No upgrade restore points found.");
+                println!("{}", t("No upgrade restore points found.", "未找到升级还原点。"));
             } else {
                 for rp in &rps {
-                    let prot = if rp.protected { " [protected]" } else { "" };
+                    let prot = if rp.protected { t(" [protected]", " [受保护]") } else { "" };
                     println!(
                         "{}  {} -> {}  v{}  {}  {:?}{}",
                         rp.id,
@@ -438,7 +502,10 @@ pub(crate) fn upgrade_cmd(a: &Args) {
         "rollback" => {
             let id = a.pos(1);
             if id.is_empty() {
-                die("Missing restore point ID: st-cli upgrade rollback <id> [--mode bin-only|bin-and-data] [--yes]");
+                die(t(
+                    "Missing restore point ID: st-cli upgrade rollback <id> [--mode bin-only|bin-and-data] [--yes]",
+                    "缺少还原点 ID: st-cli upgrade rollback <id> [--mode bin-only|bin-and-data] [--yes]",
+                ));
             }
             let mode = parse_rollback_mode(a.opt("mode")).unwrap_or_else(|e| die(&e));
             let mut req = RollbackRequest::new(id.to_string(), mode);
@@ -458,12 +525,22 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                         println!("ROLLBACK_OK version={version} ref={}", restore_point_id.as_deref().unwrap_or("none"));
                     }
                     ApplyOutcome::AbortedNoChange { reason, .. } => {
-                        eprintln!("Rollback refused/aborted: {reason}");
+                        if is_zh() {
+                            eprintln!("回滚被拒绝/已中止: {reason}");
+                        } else {
+                            eprintln!("Rollback refused/aborted: {reason}");
+                        }
                     }
                     ApplyOutcome::NeedsIntervention { reason, .. } => {
                         eprintln!("NEEDS_INTERVENTION: {reason}");
                     }
-                    other => eprintln!("Rollback outcome: {other:?}"),
+                    other => {
+                        if is_zh() {
+                            eprintln!("回滚结果: {other:?}");
+                        } else {
+                            eprintln!("Rollback outcome: {other:?}");
+                        }
+                    }
                 }
             }
             if code != 0 {
@@ -481,6 +558,14 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                 .unwrap_or_else(|e| die(&e));
             if as_json {
                 println!("{}", pretty(&serde_json::to_value(&rep).unwrap_or(Value::Null)));
+            } else if is_zh() {
+                println!(
+                    "清理还原点 (keep={}, dry_run={}): 已移除={}, 受保护={}",
+                    rep.keep,
+                    rep.dry_run,
+                    rep.removed.len(),
+                    rep.protected.len()
+                );
             } else {
                 println!(
                     "Prune (keep={}, dry_run={}): removed={}, protected={}",
@@ -491,9 +576,11 @@ pub(crate) fn upgrade_cmd(a: &Args) {
                 );
             }
         }
-        other => die(&format!(
-            "Unknown upgrade subcommand '{other}' (expected status|check|preflight|apply|list|rollback|prune)"
-        )),
+        other => die(&if is_zh() {
+            format!("未知 upgrade 子命令 '{other}'（应为 status|check|preflight|apply|list|rollback|prune）")
+        } else {
+            format!("Unknown upgrade subcommand '{other}' (expected status|check|preflight|apply|list|rollback|prune)")
+        }),
     }
 }
 

@@ -46,15 +46,22 @@ pub(crate) async fn adjudicate_preview_api(headers: axum::http::HeaderMap, uri: 
     let note = body["note"].as_str().unwrap_or_default().to_string();
     let keep = body["keep"].as_str().unwrap_or_default().to_string();
     if mem_a.is_empty() || mem_a==mem_b || note.trim().is_empty() {
-        return Json(serde_json::json!({"ok":false,"error":"请选择两条不同记忆并填写理由"}));
+        return Json(crate::api_err::err_json(
+            "INVALID_ADJUDICATION_INPUT",
+            "two distinct memories and a note are required",
+        ));
     }
     if !["keep_memory", "keep_both_linked", "mark_unrelated"].contains(&action.as_str()) {
-        return Json(serde_json::json!({"ok": false,
-            "error": "action 必须是 keep_memory|keep_both_linked|mark_unrelated"}));
+        return Json(crate::api_err::err_json(
+            "INVALID_ACTION",
+            "action must be keep_memory, keep_both_linked, or mark_unrelated",
+        ));
     }
     if action == "keep_memory" && keep != mem_a && keep != mem_b {
-        return Json(serde_json::json!({"ok": false,
-            "error": "keep_memory 需指定保留方（keep=mem_a|mem_b 的 id）"}));
+        return Json(crate::api_err::err_json(
+            "KEEP_TARGET_REQUIRED",
+            "keep_memory requires keep to match mem_a or mem_b",
+        ));
     }
     // 计划落库段入 spawn_blocking。
     // 事务边界：无显式事务——adjudication_plans INSERT 与 adjudication_audit INSERT
@@ -284,7 +291,10 @@ pub(crate) async fn entity_merge_preview_api(Json(body): Json<serde_json::Value>
     let from = body["from"].as_str().unwrap_or_default().trim().to_string();
     let to = body["to"].as_str().unwrap_or_default().trim().to_string();
     if from.is_empty() || to.is_empty() || from == to {
-        return Json(serde_json::json!({"ok": false, "error": "from/to 必填且不同"}));
+        return Json(crate::api_err::err_json(
+            "INVALID_MERGE_TARGET",
+            "from and to are required and must be different",
+        ));
     }
     // 计划落库段入 spawn_blocking。
     // 事务边界：无显式事务——entity_merge_plans INSERT+UPDATE journal（kernel.db 各自
@@ -438,7 +448,10 @@ pub(crate) async fn claim_review_api(Json(body): Json<serde_json::Value>) -> Jso
     let grounding = check_grounding(&status,
         body["grounding"].as_str().unwrap_or_default());
     let Ok(grounding) = grounding else {
-        return Json(serde_json::json!({"ok": false, "error": grounding.unwrap_err()}));
+        return Json(crate::api_err::err_json(
+            "INVALID_GROUNDING",
+            grounding.unwrap_err(),
+        ));
     };
     // 写段入 spawn_blocking。
     // 事务边界：无显式事务——memories 单条 UPDATE + L2 audit 单行 INSERT（均 memory.db
@@ -457,7 +470,9 @@ pub(crate) async fn claim_review_api(Json(body): Json<serde_json::Value>) -> Jso
             conn.execute("UPDATE memories SET claim_status=? WHERE id=?",
                          rusqlite::params![status, mid]).unwrap()
         };
-        if n == 0 { return serde_json::json!({"ok": false, "error": "记忆不存在"}); }
+        if n == 0 {
+            return crate::api_err::err_json("MEMORY_NOT_FOUND", "memory not found");
+        }
         // L2 操作审计：claim_review 提交
         audit("memory.claim_review", &mid, &serde_json::json!(
             {"status": status, "grounding": grounding}).to_string());
@@ -562,7 +577,7 @@ pub(crate) async fn review_unverified_api(headers: axum::http::HeaderMap, uri: a
         Some(pr) => match api_space_gate_multi(
             q.get("space").map(|s| s.trim()).unwrap_or(""), &pr.spaces) {
             Ok(v) => Some(v),
-            Err(e) => return Json(serde_json::json!({"error": e})),
+            Err(e) => return Json(crate::api_err::err_json("SPACE_FORBIDDEN", e)),
         },
         None => q.get("space").map(|s| s.trim()).filter(|s| !s.is_empty())
             .map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty())
@@ -689,11 +704,16 @@ pub(crate) async fn memory_link_api(headers: axum::http::HeaderMap, uri: axum::h
     let confidence = body["confidence"].as_f64().unwrap_or(1.0);
     // （三席审计 P3-6）：confidence 越界拒收（原直入库，links 表可落 -1/2 等脏值）
     if !(0.0..=1.0).contains(&confidence) {
-        return Json(serde_json::json!({"ok": false, "error": "confidence 须在 0-1"}));
+        return Json(crate::api_err::err_json(
+            "INVALID_CONFIDENCE",
+            "confidence must be between 0 and 1",
+        ));
     }
     if !RELS.contains(&relation.as_str()) {
-        return Json(serde_json::json!({"ok": false,
-            "error": format!("relation 须为 {}", RELS.join("/"))}));
+        return Json(crate::api_err::err_json(
+            "INVALID_RELATION",
+            format!("relation must be one of {}", RELS.join("/")),
+        ));
     }
     let scope = write_scope_spaces(&headers, &uri, &body);
     // 写段入 spawn_blocking。
@@ -703,7 +723,9 @@ pub(crate) async fn memory_link_api(headers: axum::http::HeaderMap, uri: axum::h
         let conn = mem_db();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE id IN (?,?)", [&src, &dst], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
-        if n < 2 { return serde_json::json!({"ok": false, "error": "src/dst 记忆不存在"}); }
+        if n < 2 {
+            return crate::api_err::err_json("MEMORY_NOT_FOUND", "src or dst memory not found");
+        }
         // 写作用域守卫——src/dst 空间 ∈ 授权集（写面从严，不套用读面
         // shared 例外：shared 是「全员可读」，不赋予跨空间建链权）
         if let Some(allowed) = &scope {
@@ -1214,7 +1236,8 @@ pub(crate) async fn improve_api(headers: axum::http::HeaderMap, uri: axum::http:
     let (new_imp, old_imp, content) = match a { Ok(v) => v, Err(v) => return Json(v) };
     // 反馈含过时类关键词 → LLM 矛盾判定建 flag（LLM 不可用静默跳过，沿旧实现异常容忍语义）
     if ["过时", "旧了", "不对", "错了", "已改", "不再"].iter().any(|k| feedback.contains(k)) {
-        if let Ok(judge) = llm_chat("判断新旧知识是否矛盾。输出JSON：{\"conflict\":true/false,\"reason\":\"一句话\"}",
+        let sys = crate::prompts::prompt_for_space(crate::prompts::CONFLICT_JUDGE_SYS, None, None);
+        if let Ok(judge) = llm_chat(&sys,
             &format!("反馈：{feedback}\n旧知识：{}", head_chars(&content, 500)), 300).await {
             if let Ok(jv) = extract_json(&judge).ok_or(()) {
                 if jv["conflict"].as_bool() == Some(true) {
@@ -1632,10 +1655,13 @@ pub(crate) async fn claims_check_api(headers: axum::http::HeaderMap, uri: axum::
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     scored.truncate(3);
     let mut out = vec![];
+    let claim_sys = {
+        let mconn = mem_db();
+        crate::prompts::prompt_for_space(crate::prompts::CLAIM_VERIFY_SYS, Some(&mconn), space.as_deref())
+    };
     for (_, id, title, content) in scored {
         let judge = llm_chat(
-            "判断新主张与既有记忆的关系：supported(既有记忆支撑它)/contradicted(矛盾)/unrelated。\
-             输出JSON：{\"relation\":\"...\",\"reason\":\"一句话\"}",
+            &claim_sys,
             &format!("新主张：{}\n既有记忆：{}", head_chars(&text, 400),
                      head_chars(&content, 400)), 300).await;
         let (relation, reason) = match judge {
@@ -1755,11 +1781,11 @@ pub(crate) async fn claims_check_start_api(headers: axum::http::HeaderMap, uri: 
                 "核查任务句柄为实例级面（结果按任务 id 取回，无空间复检），身份 key 不可用，请用本机/root 形态"}))).into_response();
     }
     if !Path::new(&gguf_path()).exists() {
-        return Json(serde_json::json!({"ok": false, "error": crate::MODEL_NOT_INSTALLED})).into_response();
+        return Json(crate::api_err::err_json("MODEL_NOT_INSTALLED", crate::MODEL_NOT_INSTALLED)).into_response();
     }
     let text = body["text"].as_str().unwrap_or_default().to_string();
     if text.is_empty() {
-        return Json(serde_json::json!({"ok": false, "error": "text 必填"})).into_response();
+        return Json(crate::api_err::err_json("TEXT_REQUIRED", "text is required")).into_response();
     }
     let space = body["space"].as_str().map(|s| s.trim())
         .filter(|s| !s.is_empty()).map(String::from);
@@ -1854,7 +1880,7 @@ pub(crate) async fn flags_api(headers: axum::http::HeaderMap, uri: axum::http::U
         Some(pr) => match api_space_gate_multi(
             q.get("space").map(|s| s.trim()).unwrap_or(""), &pr.spaces) {
             Ok(v) => Some(v),
-            Err(e) => return Json(serde_json::json!({"error": e})),
+            Err(e) => return Json(crate::api_err::err_json("SPACE_FORBIDDEN", e)),
         },
         None => q.get("space").map(|s| s.trim()).filter(|s| !s.is_empty())
             .map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty())
@@ -1928,8 +1954,13 @@ pub(crate) async fn flags_api(headers: axum::http::HeaderMap, uri: axum::http::U
         let all: Vec<(serde_json::Value, String, String)> = stmt.query_map([], |r| {
             let raw: String = r.get::<_, String>(2)?;
             let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-            Ok((serde_json::json!({"id": r.get::<_,String>(0)?, "kind": r.get::<_,String>(1)?,
-                "mem_ids": ids, "reason": r.get::<_,String>(3)?,
+            let kind: String = r.get(1)?;
+            let reason: String = r.get(3)?;
+            let (reason_code, reason_params) =
+                crate::memhealth::derive_flag_reason_code(&kind, &reason);
+            Ok((serde_json::json!({"id": r.get::<_,String>(0)?, "kind": kind,
+                "mem_ids": ids, "reason": reason,
+                "reason_code": reason_code, "reason_params": reason_params,
                 "status": r.get::<_,String>(4)?, "created_at": r.get::<_,String>(5)?}),
                 raw, r.get::<_, String>(6)?))
         }).unwrap().flatten().collect();
@@ -1982,7 +2013,7 @@ pub(crate) async fn flags_api(headers: axum::http::HeaderMap, uri: axum::http::U
             serde_json::Value::Array(items)
         }
     }).await
-    .unwrap_or_else(|e| serde_json::json!({"error": format!("flags 工作线程异常: {e}")}));
+    .unwrap_or_else(|e| crate::api_err::err_json("TASK_FAILED", format!("flags worker failed: {e}")));
     Json(v)
 }
 // resolve_flag 归属校验——flag 的 mem_ids（JSON 数组串）
@@ -1995,7 +2026,7 @@ pub(crate) async fn flag_resolve_api(headers: axum::http::HeaderMap, uri: axum::
     let id = body["id"].as_str().unwrap_or("").to_string();
     let action = body["action"].as_str().unwrap_or("resolved").to_string();
     if id.is_empty() {
-        return Json(serde_json::json!({"ok": false, "error": "缺 id"}));
+        return Json(crate::api_err::err_json("ID_REQUIRED", "id is required"));
     }
     // 写段入 spawn_blocking。
     // 事务边界：无显式事务——flags 单条 UPDATE + L2 audit 单行 INSERT（memory.db
@@ -2022,7 +2053,9 @@ pub(crate) async fn flag_resolve_api(headers: axum::http::HeaderMap, uri: axum::
         let st = if action == "ignored" { "ignored" } else { "resolved" };
         let n = conn.execute("UPDATE flags SET status=? WHERE id=?",
                              rusqlite::params![st, id]).unwrap();
-        if n == 0 { return serde_json::json!({"ok": false, "error": "flag 不存在"}); }
+        if n == 0 {
+            return crate::api_err::err_json("FLAG_NOT_FOUND", "flag not found");
+        }
         // L2 操作审计：flag 处置（resolve/ignored）
         audit("flag.resolve", &id, &serde_json::json!({"status": st, "action": action}).to_string());
         serde_json::json!({"ok": true})
@@ -2199,9 +2232,12 @@ pub(crate) async fn review_feed_api() -> Json<serde_json::Value> {
             } else {
                 uri
             };
+            let (reason_code, reason_params) =
+                crate::memhealth::derive_flag_reason_code(&kind, &reason);
             items.push(serde_json::json!({"kind": "flag", "flag_kind": kind, "id": id,
                 "title": format!("{kind}: {}", reason.chars().take(60).collect::<String>()),
-                "detail": reason, "created_at": created_at, "expires_at": expires_at,
+                "detail": reason, "reason_code": reason_code, "reason_params": reason_params,
+                "created_at": created_at, "expires_at": expires_at,
                 "overdue": overdue, "evidence": evidence, "recommended": recommended,
                 "uri": uri, "actions": actions}));
         }
@@ -2317,12 +2353,12 @@ pub(crate) async fn review_act_api(
     let action = body["action"].as_str().unwrap_or("").to_string();
     if kind.is_empty() || id.is_empty() || action.is_empty() {
         return (axum::http::StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": "kind/id/action 必填"}))).into_response();
+            Json(crate::api_err::err_json("MISSING_REQUIRED_FIELDS", "kind, id, and action are required"))).into_response();
     }
     if kind == "pending" {
         if !["confirm", "reject"].contains(&action.as_str()) {
             return (axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": "pending 仅支持 confirm/reject"}))).into_response();
+                Json(crate::api_err::err_json("INVALID_ACTION", "pending only supports confirm or reject"))).into_response();
         }
         let accepted = action == "confirm";
         // headers/uri 原样转递（直连身份通道）；dispatch 注入的 scope_spaces 随构造体
@@ -2615,7 +2651,7 @@ pub(crate) async fn review_duplicate_clusters_api(
             &pr.spaces,
         ) {
             Ok(v) => Some(v),
-            Err(e) => return Json(serde_json::json!({"error": e})),
+            Err(e) => return Json(crate::api_err::err_json("SPACE_FORBIDDEN", e)),
         },
         None => q
             .get("space")
@@ -2815,7 +2851,9 @@ pub(crate) async fn follow_up_api(Json(body): Json<serde_json::Value>) -> Json<s
         let conn = mem_db();
         let n = conn.execute("UPDATE memories SET follow_up_at=? WHERE id=?",
                              rusqlite::params![when, id]).unwrap();
-        if n == 0 { return serde_json::json!({"ok": false, "error": "记忆不存在"}); }
+        if n == 0 {
+            return crate::api_err::err_json("MEMORY_NOT_FOUND", "memory not found");
+        }
         serde_json::json!({"ok": true, "id": id,
             "follow_up_at": if when.is_empty() { serde_json::Value::Null } else { when.into() }})
     }).await
@@ -3321,7 +3359,7 @@ pub(crate) async fn briefing_api(headers: axum::http::HeaderMap, uri: axum::http
         // 串逐段校验（任一越权整体拒，文案同现行）；显式单空间零变化
         let spaces = match api_space_gate_multi(&requested, &pr.spaces) {
             Ok(v) => v,
-            Err(e) => return Json(serde_json::json!({"error": e})),
+            Err(e) => return Json(crate::api_err::err_json("SPACE_FORBIDDEN", e)),
         };
         // 渲染段（memory.db+kernel.db 双库读）入 spawn_blocking，与 root 段同纪律
         let (b, notes) = tokio::task::spawn_blocking(move || {
@@ -4061,7 +4099,7 @@ mod s2_p3_fix_tests {
                 Json(serde_json::json!(
                 {"src": "m1", "dst": "m2", "relation": "supports", "confidence": bad}))).await;
             assert_eq!(r["ok"], serde_json::json!(false), "confidence={bad} 须拒收: {r}");
-            assert_eq!(r["error"].as_str().unwrap_or_default(), "confidence 须在 0-1", "{r}");
+            assert_eq!(r["error"].as_str().unwrap_or_default(), "confidence must be between 0 and 1", "{r}");
         }
         let n: i64 = c.query_row("SELECT COUNT(*) FROM links", [], |x| x.get(0)).unwrap();
         assert_eq!(n, 0, "越界拒收不得落库");

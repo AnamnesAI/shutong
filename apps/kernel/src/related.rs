@@ -723,8 +723,9 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
     // deep：HyDE——LLM 生成假设性答案，其向量作为第二语义路；LLM 不可用静默跳过（冷却红线：绝不报错降级）
     let mut hyde_used = false;
     if deep {
+        let hyde_sys = crate::prompts::prompt_for_space(crate::prompts::HYDE_QUERY_SYS, Some(mconn), space);
         if let Some(ans) = llm_chat_json(
-            "你是记忆库助手。输出JSON：{\"answer\":\"假设你完全知道答案，用3句话直接回答这个问题\"}",
+            &hyde_sys,
             query, 200).and_then(|v| v["answer"].as_str().map(String::from)) {
             let th = std::time::Instant::now();
             let hv = embed_query_shared(&ans);
@@ -854,8 +855,9 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
                 rows[p.idx].title.chars().take(40).collect::<String>())).collect::<Vec<_>>().join("\n");
         // LLM 打分→逐项 Option（部分出分可用：缺分项 rerank 项 0；整体解析失败=全 None
         // 降级基础+来源分序——与 legacy 严格等长校验不同，组合分逐项无损）
+        let rerank_sys = crate::prompts::prompt_for_space(crate::prompts::RERANK_SCORES_SYS, Some(mconn), space);
         let llm_scores: Vec<Option<f64>> = llm_chat_json(
-            "按与用户查询的相关度给每条记忆打 0-10 分。输出JSON：{\"scores\":[按序号的分数数组]}",
+            &rerank_sys,
             &format!("查询：{}\n候选：\n{}", query, listing), 300)
             .and_then(|jv| jv["scores"].as_array().cloned())
             .map(|arr| arr.iter()
@@ -907,8 +909,9 @@ pub(crate) fn do_memory_hybrid_hits_timed(kconn: &Connection, mconn: &Connection
         let listing: String = scored.iter().enumerate()
             .map(|(i, (p, _, _))| format!("{}. {}", i + 1,
                 rows[p.idx].title.chars().take(40).collect::<String>())).collect::<Vec<_>>().join("\n");
+        let rerank_sys = crate::prompts::prompt_for_space(crate::prompts::RERANK_SCORES_SYS, Some(mconn), space);
         if let Some(jv) = llm_chat_json(
-            "按与用户查询的相关度给每条记忆打 0-10 分。输出JSON：{\"scores\":[按序号的分数数组]}",
+            &rerank_sys,
             &format!("查询：{}\n候选：\n{}", query, listing), 300) {
             if let Some(arr) = jv["scores"].as_array() {
                 let mut with_llm: Vec<(usize, f64)> = arr.iter().enumerate()
@@ -1204,8 +1207,13 @@ pub(crate) fn claims_check_sentences_core(text: &str, use_llm: bool, space: Opti
         if use_llm {
             if let Some(top1) = ev_json.first().cloned() {
                 if let Some(p) = progress { p.set_stage("llm"); }
+                let claim_sys = crate::prompts::prompt_for_space(
+                    crate::prompts::CLAIM_SENTENCE_VERIFY_SYS,
+                    Some(&mconn),
+                    space,
+                );
                 if let Some(jv) = llm_fn(
-                    "判断新句子与既有记忆的关系：supported(支撑)/contradicted(矛盾)/unrelated。输出JSON：{\"relation\":\"...\",\"reason\":\"一句话\"}",
+                    &claim_sys,
                     &format!("新句子：{}\n既有记忆：{}", sent,
                              head_chars(top1["title"].as_str().unwrap_or(""), 200)), 300) {
                     row["llm"] = serde_json::json!({"relation": jv["relation"], "reason": jv["reason"]});
@@ -4472,7 +4480,7 @@ pub(crate) mod flat_index_tests {
         // warn 留痕断言（thread 级日志路径钉在 g6 临时根； 异步落盘先冲刷）
         crate::log::log_flush_wait(2000);
         let log = std::fs::read_to_string(crate::log::log_path_override_get()).unwrap_or_default();
-        assert!(log.contains("FlatIndex 装载失败"), "降级 warn 须留痕: {log}");
+        assert!(log.contains("FlatIndex load failed"), "degraded warn must be logged: {log}");
     }
 
     /// space 检索对「库可开但表缺失」——装载失败 Err 上抛（do_hybrid_timed 降级空
@@ -4519,7 +4527,7 @@ pub(crate) mod flat_index_tests {
         assert!(rows.is_empty(), "kernel.db 不可开须降级空（活表装载）");
         crate::log::log_flush_wait(2000);
         let log = std::fs::read_to_string(crate::log::log_path_override_get()).unwrap_or_default();
-        assert!(log.contains("支撑语料降级空"), "降级 warn 须留痕: {log}");
+        assert!(log.contains("supporting corpus degraded to empty"), "degraded warn must be logged: {log}");
     }
 }
 

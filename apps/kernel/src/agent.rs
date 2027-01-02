@@ -1265,10 +1265,9 @@ where F: Fn(&str, &str) -> Result<Option<serde_json::Value>, crate::llm::LlmSend
     let mc = match mem_db_raw() { Ok(c) => c,
         Err(e) => return serde_json::json!({"error": format!("memory.db 不可达: {e}")}) };
     // T2 补：单候选 / 包装对象归一成数组（此前按 0 候选丢弃，见 distill_candidates_array）
+    let distill_sys = crate::prompts::prompt_for_space(crate::prompts::SOURCE_DISTILL_SYS, Some(&mc), None);
     let (cands, not_sent) = match llm_json(
-        "你是资料提炼器。从给定文档片段提炼有长期价值的工作记忆候选：跨会话仍值得记住的事实、规则、决策线索。\
-         输出 JSON 数组 [{\"title\":\"…\",\"content\":\"…\",\"value\":\"high|medium|low\"}]，最多 5 条；\
-         过程性描述、寒暄、纯上下文内容一律 value=low。",
+        &distill_sys,
         &format!("文档《{file}》片段：\n{body}")) {
         Ok(v) => (v.map(distill_candidates_array), false),
         Err(crate::llm::LlmSendError::NotSent(_)) => (None, true),
@@ -2557,17 +2556,9 @@ pub(crate) fn rule_fallback(text: &str) -> Vec<serde_json::Value> {
 }
 
 pub(crate) fn classify_memory(content: &str) -> Option<String> {
+    let sys = crate::prompts::prompt_for_space(crate::prompts::CLASSIFY_MEMORY_SYS, None, None);
     let r = llm_chat_json(
-        "Classify one durable memory into exactly one unit_type.\n\
-         Use the closed vocabulary only:\n\
-         - fact: A stable objective statement, observation, or data point.\n\
-         - preference: A user's preferred behavior, style, or constraint.\n\
-         - decision: A committed choice, tradeoff, or rejected alternative.\n\
-         - plan: An intended future action, roadmap item, or open next step.\n\
-         - procedure: A reusable how-to, runbook, command sequence, or workflow.\n\
-         - learning: A reusable lesson, gotcha, correction, or failure pattern.\n\
-         - context: Background context, project state, or scoping information.\n\
-         Output JSON: {\"unit_type\": \"<one of above>\"}",
+        &sys,
         &format!("Memory to classify: {}", {
             let mut c = content.to_string();
             let n = c.char_indices().nth(500).map(|(i, _)| i).unwrap_or(c.len());
@@ -2586,11 +2577,9 @@ pub(crate) fn extract_candidates(text: &str) -> Vec<serde_json::Value> {
         t.truncate(n);
         t
     };
+    let sys = crate::prompts::prompt_for_space(crate::prompts::EXTRACT_CANDIDATES_SYS, None, None);
     let r = llm_chat_json(
-        "你是工作知识萃取器。从评审报告/事故复盘文本中提取值得长期记住的知识条目。\
-         要求：一条知识一个可独立理解的句子；含教训/决策/规则时选对应类型。\
-         字段：title(短标题), content(一句话知识), \
-         type(fact/decision/lesson/preference), importance(0到1), confidence(0到1)。最多4条。",
+        &sys,
         &format!("文本：\n{body}"), 1400);
     if let Some(serde_json::Value::Array(arr)) = r {
         if !arr.is_empty() { return arr; }
@@ -3851,7 +3840,7 @@ mod t13_agent_tests {
         let calls = std::cell::RefCell::new(0usize);
         let out = distill_run_file_with("f1.md", |sys, user| {
             *calls.borrow_mut() += 1;
-            assert!(sys.contains("资料提炼器"), "注入件收到提炼系统说明: {sys}");
+            assert!(sys.contains("source knowledge distiller"), "注入件收到提炼系统说明: {sys}");
             assert!(user.contains("f1.md") && user.contains("块"), "注入件收到代表性抽样: {user}");
             Some(serde_json::json!([
                 {"title": "熔断规则", "content": "连续失败三次触发熔断", "value": "high"},

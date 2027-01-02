@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use crate::Args;
 use crate::client::{base, get, post};
+use crate::i18n::{is_zh, t};
 use crate::questions::{EVAL_QUESTIONS, EvalQ, eval_q_50, eval_q_150};
 use crate::{die, pretty, snip};
 // 注：EVAL_QUESTIONS_TEMPORAL 仅在 questions:eval_q_50 内拼装，本模块不直接引用。
@@ -116,20 +117,37 @@ fn eval_export_questions(a: &Args) {
     let dir = a.opt("out").map(String::from).unwrap_or_else(|| repo_path("docs/evals"));
     let _ = std::fs::create_dir_all(&dir);
     let mut jsonl = String::new();
-    let mut md = vec!["# 评测题集 50（evalset50）".to_string(), String::new(),
-        "> Recall@5 关键词法判定；keywords=答案锚定，expected_files=出处锚定（人工登记或基线运行回填）".to_string(), String::new(),
-        "| 题号 | 问题 | 答案锚定关键词 |".to_string(), "|---|---|---|".to_string()];
+    let mut md = vec![
+        t("# Eval Question Set 50 (evalset50)", "# 评测题集 50（evalset50）").to_string(),
+        String::new(),
+        t(
+            "> Recall@5 keyword matching; keywords=answer anchors, expected_files=source anchors (manual registration or baseline backfill)",
+            "> Recall@5 关键词法判定；keywords=答案锚定，expected_files=出处锚定（人工登记或基线运行回填）",
+        ).to_string(),
+        String::new(),
+        t("| ID | Question | Answer Anchor Keywords |", "| 题号 | 问题 | 答案锚定关键词 |").to_string(),
+        "|---|---|---|".to_string(),
+    ];
     for (qid, q, kws) in EVAL_QUESTIONS {
         let item = serde_json::json!({"id": qid, "question": q, "keywords": kws, "expected_files": []});
         jsonl.push_str(&item.to_string());
         jsonl.push('\n');
-        md.push(format!("| {qid} | {q} | {} |", kws.join("、")));
+        let sep = if is_zh() { "、" } else { ", " };
+        md.push(format!("| {qid} | {q} | {} |", kws.join(sep)));
     }
     let jp = format!("{dir}/questions.jsonl");
     let mp = format!("{dir}/QUESTIONS.md");
-    std::fs::write(&jp, jsonl).unwrap_or_else(|e| die(&format!("写 {jp} 失败: {e}")));
-    std::fs::write(&mp, md.join("\n")).unwrap_or_else(|e| die(&format!("写 {mp} 失败: {e}")));
-    println!("题集成册 → {jp} + {mp}（{} 题）", EVAL_QUESTIONS.len());
+    std::fs::write(&jp, jsonl).unwrap_or_else(|e| {
+        if is_zh() { die(&format!("写 {jp} 失败: {e}")); } else { die(&format!("Failed to write {jp}: {e}")); }
+    });
+    std::fs::write(&mp, md.join("\n")).unwrap_or_else(|e| {
+        if is_zh() { die(&format!("写 {mp} 失败: {e}")); } else { die(&format!("Failed to write {mp}: {e}")); }
+    });
+    if is_zh() {
+        println!("题集成册 → {jp} + {mp}（{} 题）", EVAL_QUESTIONS.len());
+    } else {
+        println!("Exported question set -> {jp} + {mp} ({} questions)", EVAL_QUESTIONS.len());
+    }
 }
 
 /// 趋势文本图（eval-trend.jsonl → 表+火花线）
@@ -144,8 +162,14 @@ fn eval_trend(a: &Args) {
             rows.push((d.to_string(), s));
         }
     }
-    if rows.is_empty() { die(&format!("趋势文件无数据: {path}")); }
-    println!("── evalset50 hybrid 趋势（{} 个点）──", rows.len());
+    if rows.is_empty() {
+        die(&format!("{}: {path}", t("No data in trend file", "趋势文件无数据")));
+    }
+    if is_zh() {
+        println!("── evalset50 hybrid 趋势（{} 个点）──", rows.len());
+    } else {
+        println!("── evalset50 hybrid trend ({} points) ──", rows.len());
+    }
     const BARS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let (mut lo, mut hi) = (1.0f64, 0.0f64);
     for (_, s) in &rows { lo = lo.min(*s); hi = hi.max(*s); }
@@ -153,7 +177,11 @@ fn eval_trend(a: &Args) {
         let bin = if hi > lo { (((s - lo) / (hi - lo)) * 7.0).round() as usize } else { 7 };
         println!("{}  {:.3} {}", d, s, BARS[bin]);
     }
-    println!("区间 {lo:.3} – {hi:.3}；最新 {:.3}（{}）", rows.last().unwrap().1, rows.last().unwrap().0);
+    if is_zh() {
+        println!("区间 {lo:.3} – {hi:.3}；最新 {:.3}（{}）", rows.last().unwrap().1, rows.last().unwrap().0);
+    } else {
+        println!("Range {lo:.3} - {hi:.3}; latest {:.3} ({})", rows.last().unwrap().1, rows.last().unwrap().0);
+    }
 }
 
 /// 检索结果匹配面：file+title+text 拼接（chunk 车道）；memory 车道无 file 时回落 id+title+text。
@@ -231,7 +259,10 @@ fn parse_top_n(opt: Option<&str>) -> usize {
     match opt {
         None => 15,
         Some(s) => s.parse::<usize>()
-            .unwrap_or_else(|_| die("--top-n 需要正整数（检索窗口=秩敏感指标 k，1-20）"))
+            .unwrap_or_else(|_| die(t(
+                "--top-n requires a positive integer (retrieval window = rank metric k, 1-20)",
+                "--top-n 需要正整数（检索窗口=秩敏感指标 k，1-20）",
+            )))
             .clamp(1, 20),
     }
 }
@@ -484,6 +515,10 @@ fn build_report_json(set_label: &str, mode_names: &[String], budget: Option<&str
 
 /// H10：lint 单题集校验（纯函数便于单测）——返回（硬违规, 警告），逐条带 题:行 说明
 fn lint_set(name: &str, qs: &[EvalQ]) -> (Vec<String>, Vec<String>) {
+    lint_set_with_zh(name, qs, is_zh())
+}
+
+fn lint_set_with_zh(name: &str, qs: &[EvalQ], zh: bool) -> (Vec<String>, Vec<String>) {
     let mut hard = vec![];
     let mut warn = vec![];
     let mut seen_id: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -491,46 +526,93 @@ fn lint_set(name: &str, qs: &[EvalQ]) -> (Vec<String>, Vec<String>) {
     let mut kw_owners: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
     let mut kwset_owners: std::collections::HashMap<Vec<&str>, Vec<&str>> = std::collections::HashMap::new();
     for q in qs {
-        if q.id.trim().is_empty() { hard.push(format!("[{name}] 题{}：id 为空", seen_id.len() + 1)); }
-        else if let Some(prev) = seen_id.insert(q.id.as_str(), 0) {
+        if q.id.trim().is_empty() {
+            let idx = seen_id.len() + 1;
+            hard.push(if zh { format!("[{name}] 题{idx}：id 为空") } else { format!("[{name}] question #{idx}: empty id") });
+        } else if let Some(prev) = seen_id.insert(q.id.as_str(), 0) {
             let _ = prev;
-            hard.push(format!("[{name}] {}：题 id 重复", q.id));
+            hard.push(if zh { format!("[{name}] {}：题 id 重复", q.id) } else { format!("[{name}] {}: duplicate question id", q.id) });
         }
-        if q.question.trim().is_empty() { hard.push(format!("[{name}] {}：题面为空", q.id)); }
-        else if let Some(_) = seen_q.insert(q.question.as_str(), 0) {
-            hard.push(format!("[{name}] {}：题面重复", q.id));
+        if q.question.trim().is_empty() {
+            hard.push(if zh { format!("[{name}] {}：题面为空", q.id) } else { format!("[{name}] {}: empty question text", q.id) });
+        } else if let Some(_) = seen_q.insert(q.question.as_str(), 0) {
+            hard.push(if zh { format!("[{name}] {}：题面重复", q.id) } else { format!("[{name}] {}: duplicate question text", q.id) });
         }
-        if q.keywords.is_empty() { hard.push(format!("[{name}] {}：无 gold 锚词（keywords 为空，无法判定命中）", q.id)); }
+        if q.keywords.is_empty() {
+            hard.push(if zh {
+                format!("[{name}] {}：无 gold 锚词（keywords 为空，无法判定命中）", q.id)
+            } else {
+                format!("[{name}] {}: missing gold anchors (empty keywords, cannot judge hit)", q.id)
+            });
+        }
         let mut dup_kw: Vec<String> = vec![];
         for k in &q.keywords {
-            if k.trim().is_empty() { hard.push(format!("[{name}] {}：gold 锚词为空白串", q.id)); }
+            if k.trim().is_empty() {
+                hard.push(if zh { format!("[{name}] {}：gold 锚词为空白串", q.id) } else { format!("[{name}] {}: blank gold anchor", q.id) });
+            }
             if q.keywords.iter().filter(|k2| k2 == &k).count() > 1 && !dup_kw.contains(k) { dup_kw.push(k.clone()); }
         }
-        for k in &dup_kw { hard.push(format!("[{name}] {}：同题重复 gold 锚词「{k}」", q.id)); }
-        if q.decoy_invalid { hard.push(format!("[{name}] {}：decoy 类型非法（应为字符串或字符串数组）", q.id)); }
-        if !valid_search_kind(q.search_kind.as_str()) {
-            hard.push(format!("[{name}] {}: invalid search_kind '{}' (expected chunk|memory|all)", q.id, q.search_kind));
+        for k in &dup_kw {
+            hard.push(if zh { format!("[{name}] {}：同题重复 gold 锚词「{k}」", q.id) } else { format!("[{name}] {}: duplicate gold anchor '{k}'", q.id) });
         }
-        if q.decoy_present && q.decoy.is_empty() { hard.push(format!("[{name}] {}：decoy 为空（非空字符串/数组，或不写字段）", q.id)); }
+        if q.decoy_invalid {
+            hard.push(if zh {
+                format!("[{name}] {}：decoy 类型非法（应为字符串或字符串数组）", q.id)
+            } else {
+                format!("[{name}] {}: invalid decoy type (expected string or string array)", q.id)
+            });
+        }
+        if !valid_search_kind(q.search_kind.as_str()) {
+            hard.push(if zh {
+                format!("[{name}] {}：search_kind '{}' 非法（应为 chunk|memory|all）", q.id, q.search_kind)
+            } else {
+                format!("[{name}] {}: invalid search_kind '{}' (expected chunk|memory|all)", q.id, q.search_kind)
+            });
+        }
+        if q.decoy_present && q.decoy.is_empty() {
+            hard.push(if zh {
+                format!("[{name}] {}：decoy 为空（非空字符串/数组，或不写字段）", q.id)
+            } else {
+                format!("[{name}] {}: empty decoy (use non-empty string/array or omit field)", q.id)
+            });
+        }
         const MIN_DECOY_ANCHOR_CHARS: usize = 3;
         for d in &q.decoy {
             let trimmed = d.trim();
-            if trimmed.is_empty() { hard.push(format!("[{name}] {}：decoy 锚词为空白串", q.id)); continue; }
+            if trimmed.is_empty() {
+                hard.push(if zh { format!("[{name}] {}：decoy 锚词为空白串", q.id) } else { format!("[{name}] {}: blank decoy anchor", q.id) });
+                continue;
+            }
             if trimmed.chars().count() < MIN_DECOY_ANCHOR_CHARS {
-                warn.push(format!(
-                    "[{name}] {}: decoy '{trimmed}' is shorter than {MIN_DECOY_ANCHOR_CHARS} chars (substring false-trap risk)",
-                    q.id
-                ));
+                warn.push(if zh {
+                    format!("[{name}] {}：decoy '{trimmed}' 少于 {MIN_DECOY_ANCHOR_CHARS} 个字符（子串误触发 trap 风险）", q.id)
+                } else {
+                    format!("[{name}] {}: decoy '{trimmed}' is shorter than {MIN_DECOY_ANCHOR_CHARS} chars (substring false-trap risk)", q.id)
+                });
             }
             if let Some(k) = q.keywords.iter().find(|k| k.as_str() == d.as_str() || k.as_str().contains(d.as_str()) || d.as_str().contains(k.as_str())) {
-                hard.push(format!("[{name}] {}：decoy「{d}」与本题 gold 锚词「{k}」相同或互为子串（判定自相矛盾）", q.id));
+                hard.push(if zh {
+                    format!("[{name}] {}：decoy「{d}」与本题 gold 锚词「{k}」相同或互为子串（判定自相矛盾）", q.id)
+                } else {
+                    format!("[{name}] {}: decoy '{d}' equals or overlaps substring with own gold anchor '{k}' (contradictory judgment)", q.id)
+                });
             }
-            if q.question.contains(d.as_str()) { warn.push(format!("[{name}] {}：decoy「{d}」出现在本题题面（检索偏置风险）", q.id)); }
+            if q.question.contains(d.as_str()) {
+                warn.push(if zh {
+                    format!("[{name}] {}：decoy「{d}」出现在本题题面（检索偏置风险）", q.id)
+                } else {
+                    format!("[{name}] {}: decoy '{d}' appears in question text (retrieval bias risk)", q.id)
+                });
+            }
             let cross: Vec<&str> = qs.iter()
                 .filter(|o| !std::ptr::eq(*o, q) && o.keywords.iter().any(|k| k.as_str() == d.as_str() || k.as_str().contains(d.as_str()) || d.as_str().contains(k.as_str())))
                 .map(|o| o.id.as_str()).collect();
             if !cross.is_empty() {
-                warn.push(format!("[{name}] {}：decoy「{d}」与他题 gold 锚词成包含关系（{}）——孪生家族常见，确认非笔误", q.id, cross.join(",")));
+                warn.push(if zh {
+                    format!("[{name}] {}：decoy「{d}」与他题 gold 锚词成包含关系（{}）——孪生家族常见，确认非笔误", q.id, cross.join(","))
+                } else {
+                    format!("[{name}] {}: decoy '{d}' has substring overlap with another question's gold anchor ({}) — common in twin families, verify not a typo", q.id, cross.join(","))
+                });
             }
         }
         for k in &q.keywords { kw_owners.entry(k.as_str()).or_default().push(q.id.as_str()); }
@@ -539,10 +621,22 @@ fn lint_set(name: &str, qs: &[EvalQ]) -> (Vec<String>, Vec<String>) {
         kwset_owners.entry(prof).or_default().push(q.id.as_str());
     }
     for (k, ids) in &kw_owners {
-        if ids.len() > 1 { warn.push(format!("[{name}] gold 锚词「{k}」被 {} 题共享（{}）", ids.len(), ids.join(","))); }
+        if ids.len() > 1 {
+            warn.push(if zh {
+                format!("[{name}] gold 锚词「{k}」被 {} 题共享（{}）", ids.len(), ids.join(","))
+            } else {
+                format!("[{name}] gold anchor '{k}' shared by {} questions ({})", ids.len(), ids.join(","))
+            });
+        }
     }
     for (prof, ids) in &kwset_owners {
-        if ids.len() > 1 { warn.push(format!("[{name}] 锚词集完全相同（{}）：{}——命中判定不可区分", prof.join("、"), ids.join(","))); }
+        if ids.len() > 1 {
+            warn.push(if zh {
+                format!("[{name}] 锚词集完全相同（{}）：{}——命中判定不可区分", prof.join("、"), ids.join(","))
+            } else {
+                format!("[{name}] identical anchor set ({}): {} — hit judgment indistinguishable", prof.join(", "), ids.join(","))
+            });
+        }
     }
     (hard, warn)
 }
@@ -572,7 +666,11 @@ fn filter_by_kind(qs: Vec<EvalQ>, kind: Option<&str>) -> Option<Vec<EvalQ>> {
 fn kind_filter_of(a: &Args) -> Option<&str> {
     let k = a.opt("kind")?;
     if k != "anchor" && k != "temporal" {
-        die(&format!("--kind 只接受 anchor|temporal（收到 {k}）"));
+        if is_zh() {
+            die(&format!("--kind 只接受 anchor|temporal（收到 {k}）"));
+        } else {
+            die(&format!("--kind only accepts anchor|temporal (got {k})"));
+        }
     }
     Some(k)
 }
@@ -628,20 +726,33 @@ fn file_sha256(path: &str) -> Option<String> {
 /// （单测目标仍编入同套断言）——allow(dead_code) 消 Windows 目标告警，Unix 不变。
 #[cfg_attr(not(unix), allow(dead_code))]
 fn frozen_metrics(report: &Value, entry: &Value) -> Result<([u64; 6], u64), String> {
+    frozen_metrics_with_zh(report, entry, is_zh())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn frozen_metrics_with_zh(report: &Value, entry: &Value, zh: bool) -> Result<([u64; 6], u64), String> {
     let bk = &report["summary"]["by_kind"];
     let mut out = [0u64; 6];
     for (i, m) in ["vector", "bm25", "hybrid"].iter().enumerate() {
-        let t = &bk[m]["temporal"];
-        if t.is_null() {
-            return Err(format!("report.json 缺 by_kind.{m}.temporal（temporal 题未跑或快照语料脱钩）"));
+        let t_val = &bk[m]["temporal"];
+        if t_val.is_null() {
+            return Err(if zh {
+                format!("report.json 缺 by_kind.{m}.temporal（temporal 题未跑或快照语料脱钩）")
+            } else {
+                format!("report.json missing by_kind.{m}.temporal (temporal questions not run or snapshot corpus mismatched)")
+            });
         }
-        out[i * 2] = t["correct"].as_u64()
-            .ok_or_else(|| format!("by_kind.{m}.temporal.correct 缺失"))?;
-        out[i * 2 + 1] = t["trap_count"].as_u64()
-            .ok_or_else(|| format!("by_kind.{m}.temporal.trap_count 缺失"))?;
+        out[i * 2] = t_val["correct"].as_u64()
+            .ok_or_else(|| if zh { format!("by_kind.{m}.temporal.correct 缺失") } else { format!("missing by_kind.{m}.temporal.correct") })?;
+        out[i * 2 + 1] = t_val["trap_count"].as_u64()
+            .ok_or_else(|| if zh { format!("by_kind.{m}.temporal.trap_count 缺失") } else { format!("missing by_kind.{m}.temporal.trap_count") })?;
     }
     let base_trap = entry["baseline"]["hybrid_t"]["trap"].as_u64().ok_or_else(|| {
-        "manifest 该条目无 baseline.hybrid_t.trap——请按 docs/evals/README.md 准备基线".to_string()
+        if zh {
+            "manifest 该条目无 baseline.hybrid_t.trap——请按 docs/evals/README.md 准备基线".to_string()
+        } else {
+            "manifest entry missing baseline.hybrid_t.trap — prepare baseline per docs/evals/README.md".to_string()
+        }
     })?;
     Ok((out, base_trap))
 }
@@ -714,44 +825,91 @@ fn frozen_child_argv(pos: &[String], opts: &[(String, Option<String>)]) -> Vec<S
 fn frozen_run(a: &Args) -> ! {
     // 守卫：矛盾组合（进了这里说明 --frozen 在场，子命令/旋钮与冻结门互斥的先拒）
     match a.pos(0) {
-        "lint" | "diff" => die("--frozen 不与 lint/diff 子命令组合（--frozen 本身即跑批编排）"),
+        "lint" | "diff" => die(t(
+            "--frozen cannot be combined with lint/diff (--frozen is a full batch orchestration)",
+            "--frozen 不与 lint/diff 子命令组合（--frozen 本身即跑批编排）",
+        )),
         _ => {}
     }
     if a.opt("kind") == Some("anchor") {
-        die("--frozen 门=hybrid·temporal trap 对照基线——--kind anchor 滤掉 temporal 题即无门（用 --kind temporal 或不传）");
+        die(t(
+            "--frozen gates hybrid·temporal trap against baseline — filtering out temporal with --kind anchor removes the gate (use --kind temporal or omit)",
+            "--frozen 门=hybrid·temporal trap 对照基线——--kind anchor 滤掉 temporal 题即无门（用 --kind temporal 或不传）",
+        ));
     }
-    if a.flag("deep") { die("--frozen 与 --deep 矛盾：deep 抽样前 10 题全为锚区，temporal 段缺失无法对照"); }
-    if a.opt("mrl").is_some() { die("--frozen 与 --mrl 矛盾：冻结门口径=vector/bm25/hybrid 三模式"); }
-    if a.opt("set") == Some("150") { die("--frozen 门=temporal（50 题集内嵌），--set 150 无 temporal 题"); }
+    if a.flag("deep") {
+        die(t(
+            "--frozen conflicts with --deep: deep samples first 10 anchor questions, omitting temporal",
+            "--frozen 与 --deep 矛盾：deep 抽样前 10 题全为锚区，temporal 段缺失无法对照",
+        ));
+    }
+    if a.opt("mrl").is_some() {
+        die(t(
+            "--frozen conflicts with --mrl: frozen gate requires vector/bm25/hybrid modes",
+            "--frozen 与 --mrl 矛盾：冻结门口径=vector/bm25/hybrid 三模式",
+        ));
+    }
+    if a.opt("set") == Some("150") {
+        die(t(
+            "--frozen gates temporal (embedded in 50-question set); --set 150 has no temporal questions",
+            "--frozen 门=temporal（50 题集内嵌），--set 150 无 temporal 题",
+        ));
+    }
 
     // 1. manifest 最新条目（：按仓根解析，从 desktop/ 跑同样命中）
     let mpath = repo_path("docs/evals/frozen-manifest.json");
-    let mtext = std::fs::read_to_string(&mpath)
-        .unwrap_or_else(|e| die(&format!("读 {mpath} 失败: {e}——请按 docs/evals/README.md 准备本地清单")));
+    let mtext = std::fs::read_to_string(&mpath).unwrap_or_else(|e| {
+        if is_zh() {
+            die(&format!("读 {mpath} 失败: {e}——请按 docs/evals/README.md 准备本地清单"));
+        } else {
+            die(&format!("Failed to read {mpath}: {e} — prepare local manifest per docs/evals/README.md"));
+        }
+    });
     let mval: Value = serde_json::from_str(&mtext)
-        .unwrap_or_else(|e| die(&format!("manifest JSON 解析失败: {e}")));
+        .unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to parse manifest JSON", "manifest JSON 解析失败"))));
     let ment: Value = mval.as_array().and_then(|arr| arr.last().cloned())
-        .unwrap_or_else(|| die("manifest 必须是非空 JSON 数组"));
-    let snap = ment["path"].as_str().unwrap_or_else(|| die("manifest 条目缺 path")).to_string();
-    let sha_base = ment["sha256"].as_str().unwrap_or_else(|| die("manifest 条目缺 sha256")).to_string();
+        .unwrap_or_else(|| die(t("manifest must be a non-empty JSON array", "manifest 必须是非空 JSON 数组")));
+    let snap = ment["path"].as_str().unwrap_or_else(|| die(t("manifest entry missing path", "manifest 条目缺 path"))).to_string();
+    let sha_base = ment["sha256"].as_str().unwrap_or_else(|| die(t("manifest entry missing sha256", "manifest 条目缺 sha256"))).to_string();
     let name = ment["name"].as_str().unwrap_or("?").to_string();
     if !std::path::Path::new(&snap).is_file() {
-        die(&format!("快照文件不存在: {snap}（请重新生成冻结快照后重试）"));
+        if is_zh() {
+            die(&format!("快照文件不存在: {snap}（请重新生成冻结快照后重试）"));
+        } else {
+            die(&format!("Snapshot file not found: {snap} (regenerate frozen snapshot and retry)"));
+        }
     }
 
     // 2. 快照 sha 校验（红线：快照只读；sha 不符=被污染，拒绝评测）
-    println!("… 校验快照 sha256（{name}）");
-    let sha_now = file_sha256(&snap).unwrap_or_else(|| die("shasum 执行失败——无法校验快照完整性"));
-    if sha_now != sha_base {
-        die(&format!("快照 sha256 不符：manifest={sha_base} 实测={sha_now}——快照被污染，拒绝评测（还原快照或重新 freeze 重算 sha 回填 manifest）"));
+    if is_zh() {
+        println!("… 校验快照 sha256（{name}）");
+    } else {
+        println!("... Verifying snapshot sha256 ({name})");
     }
-    println!("✓ sha256 一致（前 8：{:.8})", sha_base);
+    let sha_now = file_sha256(&snap).unwrap_or_else(|| die(t("shasum failed — cannot verify snapshot integrity", "shasum 执行失败——无法校验快照完整性")));
+    if sha_now != sha_base {
+        if is_zh() {
+            die(&format!("快照 sha256 不符：manifest={sha_base} 实测={sha_now}——快照被污染，拒绝评测（还原快照或重新 freeze 重算 sha 回填 manifest）"));
+        } else {
+            die(&format!("Snapshot sha256 mismatch: manifest={sha_base} actual={sha_now} — snapshot tainted, refusing eval (restore or re-freeze)"));
+        }
+    }
+    if is_zh() {
+        println!("✓ sha256 一致（前 8：{:.8})", sha_base);
+    } else {
+        println!("✓ sha256 matched (prefix 8: {:.8})", sha_base);
+    }
     // 题集漂移提示（非致命，与 可选评测脚本 同口径）
     // questions.rs 按仓根绝对解析——--frozen 从任意 cwd（如 /tmp）跑时
     // 相对路径 "apps/cli/src/questions.rs" 落空，漂移提示静默失效
     if let Some(qn) = file_sha256(&repo_path("apps/cli/src/questions.rs")) {
         if let Some(qb) = ment["questions_sha256"].as_str() {
-            if qn != qb { println!("⚠ questions.rs 与冻结时版本不一致（题集已漂移）——temporal 题面/锚词可能变化，建议重冻"); }
+            if qn != qb {
+                println!("{}", t(
+                    "⚠ questions.rs differs from frozen version (question set drifted) — temporal questions/anchors may have changed, consider re-freezing",
+                    "⚠ questions.rs 与冻结时版本不一致（题集已漂移）——temporal 题面/锚词可能变化，建议重冻",
+                ));
+            }
         }
     }
 
@@ -759,7 +917,11 @@ fn frozen_run(a: &Args) -> ! {
     if let Ok(o) = std::process::Command::new("lsof")
         .args(["-tnP", &format!("-iTCP:{FROZEN_PORT}"), "-sTCP:LISTEN"]).output() {
         if !String::from_utf8_lossy(&o.stdout).trim().is_empty() {
-            die(&format!("端口 {FROZEN_PORT} 已被占用——冻结评测固定端口，先释放（lsof -iTCP:{FROZEN_PORT} 查占用方）"));
+            if is_zh() {
+                die(&format!("端口 {FROZEN_PORT} 已被占用——冻结评测固定端口，先释放（lsof -iTCP:{FROZEN_PORT} 查占用方）"));
+            } else {
+                die(&format!("Port {FROZEN_PORT} is already in use — frozen eval requires this port; free it first (lsof -iTCP:{FROZEN_PORT})"));
+            }
         }
     }
 
@@ -771,21 +933,30 @@ fn frozen_run(a: &Args) -> ! {
         .env("ST_SB_DB", &snap)
         .args([sandbox_sh.as_str(), "start", FROZEN_PORT, FROZEN_TAG])
         .status()
-        .unwrap_or_else(|e| die(&format!("sandbox.sh 执行失败: {e}")));
+        .unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to run sandbox.sh", "sandbox.sh 执行失败"))));
     if !sb_start.success() {
         // 沙箱半启残留兜底（sandbox.sh 自身失败不自清，stop 收尾）
         let _ = std::process::Command::new("bash").args([sandbox_sh.as_str(), "stop", FROZEN_TAG]).output();
-        die("--frozen 沙箱启动失败（已兜底 stop 清理残留）——详见上方 sandbox.sh 输出");
+        die(t(
+            "--frozen sandbox start failed (fallback stop cleanup attempted) — see sandbox.sh output above",
+            "--frozen 沙箱启动失败（已兜底 stop 清理残留）——详见上方 sandbox.sh 输出",
+        ));
     }
     let stop_sb = || {
         let ok = std::process::Command::new("bash")
             .args([sandbox_sh.as_str(), "stop", FROZEN_TAG])
             .status().map(|s| s.success()).unwrap_or(false);
-        if !ok { eprintln!("⚠ 沙箱 stop 失败——手动清理: scripts/sandbox.sh stop {FROZEN_TAG}"); }
+        if !ok {
+            if is_zh() {
+                eprintln!("⚠ 沙箱 stop 失败——手动清理: scripts/sandbox.sh stop {FROZEN_TAG}");
+            } else {
+                eprintln!("⚠ Sandbox stop failed — clean up manually: scripts/sandbox.sh stop {FROZEN_TAG}");
+            }
+        }
     };
 
     // 5. 子进程 eval（重入自身二进制；沙箱启动后所有失败路径先 stop 再 die）
-    let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("定位自身二进制失败: {e}")));
+    let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to locate current executable", "定位自身二进制失败"))));
     let child = std::process::Command::new(&exe)
         .args(frozen_child_args(a))
         .env("ST_CLI_BASE", format!("http://127.0.0.1:{FROZEN_PORT}"))
@@ -793,24 +964,39 @@ fn frozen_run(a: &Args) -> ! {
         .status();
     let rc = match child {
         Ok(s) => s.code().unwrap_or(-1),
-        Err(e) => { stop_sb(); die(&format!("eval 子进程启动失败: {e}")); }
+        Err(e) => { stop_sb(); die(&format!("{}: {e}", t("Failed to launch eval child process", "eval 子进程启动失败"))); }
     };
     stop_sb();
-    if rc != 0 && rc != 3 { die(&format!("eval 异常退出 rc={rc}（沙箱已清理）")); }
+    if rc != 0 && rc != 3 {
+        if is_zh() {
+            die(&format!("eval 异常退出 rc={rc}（沙箱已清理）"));
+        } else {
+            die(&format!("eval exited abnormally rc={rc} (sandbox cleaned up)"));
+        }
+    }
 
     // 6. 对照基线判门
     let rj_path = frozen_rjson();
     let rtext = std::fs::read_to_string(&rj_path)
-        .unwrap_or_else(|e| die(&format!("eval 未产出 {rj_path}: {e}")));
+        .unwrap_or_else(|e| die(&format!("{}: {e}", if is_zh() { format!("eval 未产出 {rj_path}") } else { format!("eval did not produce {rj_path}") })));
     let rep: Value = serde_json::from_str(&rtext)
-        .unwrap_or_else(|e| die(&format!("{rj_path} 不是合法 JSON: {e}")));
+        .unwrap_or_else(|e| die(&format!("{rj_path} {}: {e}", t("is not valid JSON", "不是合法 JSON"))));
     let (m, base_trap) = frozen_metrics(&rep, &ment).unwrap_or_else(|e| die(&e));
-    println!("\n── 冻结评测报告（--frozen）──");
-    println!("快照: {name}  manifest sha 前 8: {:.8}", sha_base);
-    println!("temporal 时间锚（冻结门口径）：");
-    println!("  vector·t : {}/5 ｜ trap {}", m[0], m[1]);
-    println!("  bm25·t   : {}/5 ｜ trap {}", m[2], m[3]);
-    println!("  hybrid·t : {}/5 ｜ trap {}   ← 冻结门（trap 对照 manifest 基线）", m[4], m[5]);
+    if is_zh() {
+        println!("\n── 冻结评测报告（--frozen）──");
+        println!("快照: {name}  manifest sha 前 8: {:.8}", sha_base);
+        println!("temporal 时间锚（冻结门口径）：");
+        println!("  vector·t : {}/5 ｜ trap {}", m[0], m[1]);
+        println!("  bm25·t   : {}/5 ｜ trap {}", m[2], m[3]);
+        println!("  hybrid·t : {}/5 ｜ trap {}   ← 冻结门（trap 对照 manifest 基线）", m[4], m[5]);
+    } else {
+        println!("\n── Frozen Eval Report (--frozen) ──");
+        println!("Snapshot: {name}  manifest sha prefix 8: {:.8}", sha_base);
+        println!("temporal anchors (frozen gate):");
+        println!("  vector·t : {}/5 | trap {}", m[0], m[1]);
+        println!("  bm25·t   : {}/5 | trap {}", m[2], m[3]);
+        println!("  hybrid·t : {}/5 | trap {}   <- frozen gate (trap vs manifest baseline)", m[4], m[5]);
+    }
     // 锚区参考值（--kind temporal 过滤时无锚区数据，自动跳过；门在滚动跑，此处仅参考）
     let pm = &rep["summary"]["per_mode"];
     let anchor_ref: Vec<String> = ["vector", "bm25", "hybrid"].iter().filter_map(|m| {
@@ -819,15 +1005,30 @@ fn frozen_run(a: &Args) -> ! {
         Some(format!("{m} {c}/{t}"))
     }).collect();
     if anchor_ref.len() == 3 {
-        println!("锚区参考（{}）——⚠ 锚区门在滚动跑，不得作锚区门依据", anchor_ref.join(" ｜ "));
+        if is_zh() {
+            println!("锚区参考（{}）——⚠ 锚区门在滚动跑，不得作锚区门依据", anchor_ref.join(" ｜ "));
+        } else {
+            println!("Anchor ref ({}) — ⚠ anchor gate runs on rolling eval, do not use as anchor gate", anchor_ref.join(" | "));
+        }
     }
     if m[5] == base_trap {
-        println!("PASS：hybrid·temporal trap={} 与冻结基线一致（同快照同代码 trap 恒定=确定性成立）", m[5]);
+        if is_zh() {
+            println!("PASS：hybrid·temporal trap={} 与冻结基线一致（同快照同代码 trap 恒定=确定性成立）", m[5]);
+        } else {
+            println!("PASS: hybrid·temporal trap={} matches frozen baseline (deterministic)", m[5]);
+        }
         std::process::exit(0);
     }
-    eprintln!("FAIL：temporal trap 与冻结基线不一致（{base_trap}→{}）——代码或机制变化，人工裁决", m[5]);
-    if m[5] < base_trap {
-        eprintln!("ⓘ trap 变少=改善态：确认机制升级后可更新本地清单中的基线");
+    if is_zh() {
+        eprintln!("FAIL：temporal trap 与冻结基线不一致（{base_trap}→{}）——代码或机制变化，人工裁决", m[5]);
+        if m[5] < base_trap {
+            eprintln!("ⓘ trap 变少=改善态：确认机制升级后可更新本地清单中的基线");
+        }
+    } else {
+        eprintln!("FAIL: temporal trap differs from frozen baseline ({base_trap}->{}) — code or mechanism changed, review manually", m[5]);
+        if m[5] < base_trap {
+            eprintln!("ⓘ Fewer traps = improvement: update baseline in local manifest after confirming");
+        }
     }
     std::process::exit(1);
 }
@@ -836,7 +1037,11 @@ fn frozen_run(a: &Args) -> ! {
 /// 工具链，Windows 暂不支持该子功能（可读降级拒绝，不半启沙箱）
 #[cfg(not(unix))]
 fn frozen_run(a: &Args) -> ! {
-    die(&format!("--frozen 冻结评测沙箱编排依赖 bash/sandbox.sh 与 lsof，Windows 暂不支持该子功能（参数已收: {} 个）", a.pos.len()));
+    if is_zh() {
+        die(&format!("--frozen 冻结评测沙箱编排依赖 bash/sandbox.sh 与 lsof，Windows 暂不支持该子功能（参数已收: {} 个）", a.pos.len()));
+    } else {
+        die(&format!("--frozen sandbox orchestration requires bash/sandbox.sh and lsof, unsupported on Windows (received {} args)", a.pos.len()));
+    }
 }
 
 pub(crate) fn eval_cmd(a: &Args) {
@@ -850,13 +1055,19 @@ pub(crate) fn eval_cmd(a: &Args) {
     }
     if a.flag("lock-model") {
         let fp = model_fingerprint();
-        if fp.is_empty() { die("模型不存在，无法锁定指纹"); }
+        if fp.is_empty() { die(t("Model file not found; cannot lock fingerprint", "模型不存在，无法锁定指纹")); }
         // MODEL.lock 读写同按仓根解析（与下方 eval 读锁同口径，从 desktop/ 跑不分裂）
         let lock_dir = repo_path("docs/evals");
         let lock_path = repo_path("docs/evals/MODEL.lock");
         let _ = std::fs::create_dir_all(&lock_dir);
-        std::fs::write(&lock_path, &fp).unwrap_or_else(|e| die(&format!("写 {lock_path} 失败: {e}")));
-        println!("模型指纹已锁定 → {lock_path}: {fp}");
+        std::fs::write(&lock_path, &fp).unwrap_or_else(|e| {
+            if is_zh() { die(&format!("写 {lock_path} 失败: {e}")); } else { die(&format!("Failed to write {lock_path}: {e}")); }
+        });
+        if is_zh() {
+            println!("模型指纹已锁定 → {lock_path}: {fp}");
+        } else {
+            println!("Model fingerprint locked -> {lock_path}: {fp}");
+        }
         return;
     }
     // H10：子命令形态（eval lint ／ eval diff <r1> <r2>）——位置参数不与既有开关冲突
@@ -867,7 +1078,10 @@ pub(crate) fn eval_cmd(a: &Args) {
     }
     // register-expected 与 --frozen 互斥（登记直打当前 TARGET 只读检索，不进冻结沙箱编排）
     if a.flag("register-expected") && a.flag("frozen") {
-        die("--register-expected 不与 --frozen 组合（登记模式直打当前内核，无冻结门语义）");
+        die(t(
+            "--register-expected cannot be combined with --frozen (registration hits current kernel directly)",
+            "--register-expected 不与 --frozen 组合（登记模式直打当前内核，无冻结门语义）",
+        ));
     }
     // D3b：--frozen 冻结门内接（manifest 校验→沙箱编排→基线对照；自身管退出码 0/1）
     if a.flag("frozen") { frozen_run(a); }
@@ -880,12 +1094,20 @@ pub(crate) fn eval_cmd(a: &Args) {
         || std::env::var("ST_MCP_BASE").is_ok()
         || crate::mcp_tools::client_config().is_some();
     if prod_direct_warning(&base_url, explicit_base) {
-        println!("⚠ 直连生产内核（未显式配置去向——设 ST_CLI_BASE 指向测试内核）");
+        println!("{}", t(
+            "⚠ Connecting directly to production kernel (no explicit target configured — set ST_CLI_BASE to point to test kernel)",
+            "⚠ 直连生产内核（未显式配置去向——设 ST_CLI_BASE 指向测试内核）",
+        ));
     }
     // 运行前提醒避免并发索引更新影响测量。
     let pause_on = std::env::var("ST_PAUSE_SESSION_AUTOIMPORT").ok().as_deref() == Some("1");
-    println!("ⓘ 建议测量窗口设 ST_PAUSE_SESSION_AUTOIMPORT=1（当前 {}）",
-        if pause_on { "已设" } else { "未设" });
+    if is_zh() {
+        println!("ⓘ 建议测量窗口设 ST_PAUSE_SESSION_AUTOIMPORT=1（当前 {}）",
+            if pause_on { "已设" } else { "未设" });
+    } else {
+        println!("ⓘ Recommend ST_PAUSE_SESSION_AUTOIMPORT=1 during eval (currently {})",
+            if pause_on { "set" } else { "unset" });
+    }
     // register-expected 纯登记模式（横幅先亮明去向——登记打的是只读检索，去向警示照旧）
     if a.flag("register-expected") { eval_register_expected(a); return; }
     const MODES: &[&str] = &["vector", "bm25", "hybrid"];
@@ -898,30 +1120,46 @@ pub(crate) fn eval_cmd(a: &Args) {
     // vector/bm25/hybrid 三模式共用 do_hybrid_timed——params 对三模式同时生效。
     let mut params: Option<Value> = a.opt("params").map(|s| {
         let v: Value = serde_json::from_str(s)
-            .unwrap_or_else(|e| die(&format!("--params JSON 解析失败: {e}")));
-        if !v.is_object() { die("--params 必须是 JSON 对象（如 '{\"rrf_k\":61}'）"); }
+            .unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to parse --params JSON", "--params JSON 解析失败"))));
+        if !v.is_object() {
+            die(t("--params must be a JSON object (e.g. '{\"rrf_k\":61}')", "--params 必须是 JSON 对象（如 '{\"rrf_k\":61}'）"));
+        }
         v
     });
     // budget low|mid|high —— 检索广度映射 lane_k 10/20/50（mid=内核缺省），
     // 折算后并入 params 经请求体通道透传；--params 显式给过 lane_k 时以用户为准。
     let budget_opt = a.opt("budget");
-    let budget_lane = budget_opt.map(|b| budget_lane_k(b).unwrap_or_else(|| die("--budget 只接受 low|mid|high（映射 lane_k 10/20/50）")));
+    let budget_lane = budget_opt.map(|b| budget_lane_k(b).unwrap_or_else(|| die(t(
+        "--budget only accepts low|mid|high (maps to lane_k 10/20/50)",
+        "--budget 只接受 low|mid|high（映射 lane_k 10/20/50）",
+    ))));
     if let Some(lane) = budget_lane {
         let p = params.get_or_insert_with(|| json!({}));
         if p.get("lane_k").is_some() {
-            eprintln!("ⓘ --params 显式 lane_k 优先于 --budget 映射（lane_k={}）", p["lane_k"]);
+            if is_zh() {
+                eprintln!("ⓘ --params 显式 lane_k 优先于 --budget 映射（lane_k={}）", p["lane_k"]);
+            } else {
+                eprintln!("ⓘ Explicit lane_k in --params overrides --budget mapping (lane_k={})", p["lane_k"]);
+            }
         } else {
             p["lane_k"] = json!(lane);
         }
     }
     if let Some(p) = &params {
-        eprintln!("ⓘ --params 已校验：{}（随请求体透传，内核请求级生效）",
-            serde_json::to_string(p).unwrap_or_default());
+        let p_str = serde_json::to_string(p).unwrap_or_default();
+        if is_zh() {
+            eprintln!("ⓘ --params 已校验：{p_str}（随请求体透传，内核请求级生效）");
+        } else {
+            eprintln!("ⓘ --params validated: {p_str} (passed per-request to kernel)");
+        }
     }
     // max-tokens N —— 结果装填 token 预算（启发式粗估：CJK 1 字/1 token，ASCII 4 字符/1 token），
     // recall 判定只数装填进预算内的结果前缀；缺省不启用=与现状逐位一致。
     let max_tokens: Option<u64> = a.opt("max-tokens").map(|v| v.parse::<u64>()
-        .unwrap_or_else(|_| die("--max-tokens 需要非负整数（结果装填 token 预算）")));
+        .unwrap_or_else(|_| die(t(
+            "--max-tokens requires a non-negative integer (result packing token budget)",
+            "--max-tokens 需要非负整数（结果装填 token 预算）",
+        ))));
     // trap-lenient —— trap 放宽档（decoy 排在 gold 之前才算；缺省严格档：decoy 进 top-k 即 trap）
     let trap_lenient = a.flag("trap-lenient");
     // top-n 检索窗口（缺省 15=C1-⑤ 口径，clamp 1..=20）——既喂检索 top_n 也喂秩敏感指标 k
@@ -940,15 +1178,32 @@ pub(crate) fn eval_cmd(a: &Args) {
             exp_map = expected_files_map_from(&src);
             crate::questions::parse_eval_questions(&src)
         }
-        other => die(&format!("未知 --set {other}（可用：50=内嵌语义锚 / 150=训练分区）")),
+        other => {
+            if is_zh() {
+                die(&format!("未知 --set {other}（可用：50=内嵌语义锚 / 150=训练分区）"));
+            } else {
+                die(&format!("Unknown --set {other} (available: 50=embedded semantic anchors / 150=training split)"));
+            }
+        }
     };
     // D3b：kind 过滤（缺省不过滤=现状全量）；--set 组合生效（--set 50 --kind temporal=只跑 5 题）
     let qs = match filter_by_kind(qs, kind_filter) {
         Some(qs) => qs,
-        None => die(&format!("--kind {} 过滤后 0 题（该题集无此 kind）", kind_filter.unwrap_or("?"))),
+        None => {
+            let kf = kind_filter.unwrap_or("?");
+            if is_zh() {
+                die(&format!("--kind {kf} 过滤后 0 题（该题集无此 kind）"));
+            } else {
+                die(&format!("--kind {kf} matched 0 questions in this set"));
+            }
+        }
     };
     if let Some(k) = kind_filter {
-        println!("ⓘ kind 过滤：{k}（{} 题）", qs.len());
+        if is_zh() {
+            println!("ⓘ kind 过滤：{k}（{} 题）", qs.len());
+        } else {
+            println!("ⓘ kind filter: {k} ({} questions)", qs.len());
+        }
     }
     // deep 抽样——前 10 题走记忆管道 deep 模式（LLM 配额感知，口径独立不与基线混比）
     // deep 与 --kind temporal 组合矛盾——deep 的口径假设「前 10 题全为锚区」，
@@ -964,7 +1219,10 @@ pub(crate) fn eval_cmd(a: &Args) {
         }
     }
     if deep_mode && kind_filter == Some("temporal") {
-        die("--deep 与 --kind temporal 矛盾：deep 抽样口径假设前 10 题为锚区（headline 只计 anchor 桶），temporal 过滤后该假设不成立");
+        die(t(
+            "--deep conflicts with --kind temporal: deep samples first 10 anchor questions, which does not hold under temporal filter",
+            "--deep 与 --kind temporal 矛盾：deep 抽样口径假设前 10 题为锚区（headline 只计 anchor 桶），temporal 过滤后该假设不成立",
+        ));
     }
     let deep_n = 10usize;
     let mode_names: Vec<String> = if deep_mode { vec!["deep-mem".to_string()] }
@@ -977,16 +1235,32 @@ pub(crate) fn eval_cmd(a: &Args) {
     let mut stats: Vec<(String, ModeStat)> = mode_names.iter().map(|m| (m.clone(), ModeStat::default())).collect();
     let mut tstats: Vec<(String, ModeStat)> = mode_names.iter().map(|m| (m.clone(), ModeStat::default())).collect();
     let mut report = vec![if deep_mode {
-        "# 评测报告：deep 抽样 10 题 × deep-memory（LLM 路，非基线口径）".to_string()
+        t(
+            "# Eval Report: deep sample 10 questions x deep-memory (LLM path, non-baseline)",
+            "# 评测报告：deep 抽样 10 题 × deep-memory（LLM 路，非基线口径）",
+        ).to_string()
     } else if n_temporal > 0 {
-        format!("# 评测报告：锚区 {} 题 + temporal {} 题 × {} 模式（Recall@{top_n}，Rust 原生；锚区口径分列）",
-            qs.len() - n_temporal, n_temporal, modes_run.len())
+        if is_zh() {
+            format!("# 评测报告：锚区 {} 题 + temporal {} 题 × {} 模式（Recall@{top_n}，Rust 原生；锚区口径分列）",
+                qs.len() - n_temporal, n_temporal, modes_run.len())
+        } else {
+            format!("# Eval Report: {} anchor + {} temporal questions x {} modes (Recall@{top_n}, Rust native; anchor split)",
+                qs.len() - n_temporal, n_temporal, modes_run.len())
+        }
     } else {
-        format!("# 评测报告：{} 题 × {} 模式（Recall@{top_n}，Rust 原生）", set_label, modes_run.len())
+        if is_zh() {
+            format!("# 评测报告：{} 题 × {} 模式（Recall@{top_n}，Rust 原生）", set_label, modes_run.len())
+        } else {
+            format!("# Eval Report: {} questions x {} modes (Recall@{top_n}, Rust native)", set_label, modes_run.len())
+        }
     }, String::new()];
     // D3b：--kind 过滤标注（报告与 json 双口径，见 build_report_json mode.kind）
     if let Some(k) = kind_filter {
-        report.push(format!("kind 过滤：{k}（{} 题）", qs.len()));
+        if is_zh() {
+            report.push(format!("kind 过滤：{k}（{} 题）", qs.len()));
+        } else {
+            report.push(format!("kind filter: {k} ({} questions)", qs.len()));
+        }
         report.push(String::new());
     }
     // 带 decoy 题计数——trap 展示/否决门按桶分流（temporal 题的门见 temporal_veto_on）
@@ -1082,91 +1356,164 @@ pub(crate) fn eval_cmd(a: &Args) {
         }
         root
     };
-    report.push("## 汇总".into());
+    report.push(t("## Summary", "## 汇总").into());
     // 锚区 headline 分母=非 temporal 题数（--set 50 时保持 50，趋势锚零回退）；
     // temporal 时间锚另列，不进 headline 分母。
     // D3b：--kind temporal 时锚区 0 题（denom=0）——headline 让位 temporal 段，不除零。
     let n_anchor = qs.len() - n_temporal;
     let denom = if deep_mode { deep_n } else { n_anchor };
     if n_temporal > 0 {
-        println!("── 汇总（锚区 {n_anchor} 题 + temporal {n_temporal} 题）──");
-        report.push(format!("> 锚区 {n_anchor} 题（语义召回锚，趋势口径）+ temporal {n_temporal} 题（时间锚，H7 定版证据），按 kind 分列。"));
+        if is_zh() {
+            println!("── 汇总（锚区 {n_anchor} 题 + temporal {n_temporal} 题）──");
+            report.push(format!("> 锚区 {n_anchor} 题（语义召回锚，趋势口径）+ temporal {n_temporal} 题（时间锚，H7 定版证据），按 kind 分列。"));
+        } else {
+            println!("── Summary ({n_anchor} anchor + {n_temporal} temporal) ──");
+            report.push(format!("> {n_anchor} anchor (semantic recall, trend) + {n_temporal} temporal (time anchors), split by kind."));
+        }
     } else {
-        println!("── 汇总（{} 题）──", qs.len());
+        if is_zh() {
+            println!("── 汇总（{} 题）──", qs.len());
+        } else {
+            println!("── Summary ({} questions) ──", qs.len());
+        }
     }
     if denom == 0 {
-        println!("ⓘ 锚区 0 题（kind 过滤）——headline 见 temporal 时间锚段");
-        report.push("> 锚区 0 题（kind 过滤）——headline 见 temporal 时间锚段。".into());
+        println!("{}", t(
+            "ⓘ 0 anchor questions (kind filter) — see temporal section below",
+            "ⓘ 锚区 0 题（kind 过滤）——headline 见 temporal 时间锚段",
+        ));
+        report.push(t(
+            "> 0 anchor questions (kind filter) — see temporal section below.",
+            "> 锚区 0 题（kind 过滤）——headline 见 temporal 时间锚段。",
+        ).into());
     } else {
         for (m, st) in &stats {
             let pct = st.correct as f64 / denom as f64;
             // trap_count 与正确率并列报告（仅当题集带 decoy 时出现）
-            let trap_part = if decoy_qs > 0 { format!(" ｜ trap {}", st.trap) } else { String::new() };
+            let trap_part = if decoy_qs > 0 {
+                if is_zh() { format!(" ｜ trap {}", st.trap) } else { format!(" | trap {}", st.trap) }
+            } else {
+                String::new()
+            };
             report.push(format!("- **{m}**: {}/{} = {:.0}%{}", st.correct, denom, pct * 100.0, trap_part));
             println!("{m}: {}/{} = {:.0}%{}", st.correct, denom, pct * 100.0, trap_part);
         }
     }
     // temporal 时间锚分列指标（与锚区口径不混比；锚区零回退口径=上面 anchor 行）
     if n_temporal > 0 && !deep_mode {
-        report.push(format!("\n### temporal 时间锚（{n_temporal} 题）"));
+        if is_zh() {
+            report.push(format!("\n### temporal 时间锚（{n_temporal} 题）"));
+        } else {
+            report.push(format!("\n### temporal anchors ({n_temporal} questions)"));
+        }
         for (m, tst) in &tstats {
             if tst.n == 0 { continue; }
             let pct = tst.correct as f64 / tst.n as f64;
-            report.push(format!("- **{m}·temporal**: {}/{} = {:.0}% ｜ trap {}", tst.correct, tst.n, pct * 100.0, tst.trap));
-            println!("{m}·temporal: {}/{} = {:.0}% ｜ trap {}", tst.correct, tst.n, pct * 100.0, tst.trap);
+            let sep = if is_zh() { "｜" } else { "|" };
+            report.push(format!("- **{m}·temporal**: {}/{} = {:.0}% {sep} trap {}", tst.correct, tst.n, pct * 100.0, tst.trap));
+            println!("{m}·temporal: {}/{} = {:.0}% {sep} trap {}", tst.correct, tst.n, pct * 100.0, tst.trap);
         }
-        report.push("> 时间锚判定=gold（目标时间窗文档标识符）命中且 decoy（跨期孪生标识符）出窗；".into());
-        report.push("> 逐题 boost=0→0.1 鉴别力矩阵由定版证据运行（--params temporal_boost）产出并归档。".into());
+        report.push(t(
+            "> Temporal judgment = gold (target time-window doc ID) hit AND decoy (cross-window twin ID) out of window;",
+            "> 时间锚判定=gold（目标时间窗文档标识符）命中且 decoy（跨期孪生标识符）出窗；",
+        ).into());
+        report.push(t(
+            "> Per-question boost=0->0.1 discrimination matrix is generated via --params temporal_boost.",
+            "> 逐题 boost=0→0.1 鉴别力矩阵由定版证据运行（--params temporal_boost）产出并归档。",
+        ).into());
     }
     let lat_parts: Vec<String> = stats.iter()
         .filter(|(_, st)| st.n > 0)
         .map(|(m, st)| format!("{m} {:.0}ms", st.ms_sum / st.n as f64)).collect();
     if !lat_parts.is_empty() {
-        report.push(format!("- 延迟avg：{}", lat_parts.join(" · ")));
-        println!("延迟avg：{}", lat_parts.join(" · "));
+        let label = t("Latency avg", "延迟avg");
+        let sep = if is_zh() { " · " } else { ", " };
+        report.push(format!("- {label}: {}", lat_parts.join(sep)));
+        println!("{label}: {}", lat_parts.join(sep));
     }
-    report.push("\n> 命中判定为关键词法（保守），语义命中但字面不含关键词会计 miss，人工复核可上调。".into());
+    report.push(t(
+        "\n> Hit judgment uses keyword matching (conservative); semantic hits lacking literal keywords count as miss.",
+        "\n> 命中判定为关键词法（保守），语义命中但字面不含关键词会计 miss，人工复核可上调。",
+    ).into());
     if decoy_qs > 0 {
         // strict 档文案随 --top-n 窗口口径（缺省 15=C1-⑤ 口径，文案随窗口走）
-        let trap_rule = if trap_lenient { "不得排在 gold 之前".to_string() } else { format!("不得进入 top-{top_n}") };
-        report.push(format!("\n> trap 判定：{} 题带 decoy（诱饵=孪生近失条目锚词）；{}档——decoy {}。",
-            decoy_qs, if trap_lenient { "lenient" } else { "strict" }, trap_rule));
+        if is_zh() {
+            let trap_rule = if trap_lenient { "不得排在 gold 之前".to_string() } else { format!("不得进入 top-{top_n}") };
+            report.push(format!("\n> trap 判定：{} 题带 decoy（诱饵=孪生近失条目锚词）；{}档——decoy {}。",
+                decoy_qs, if trap_lenient { "lenient" } else { "strict" }, trap_rule));
+        } else {
+            let trap_rule = if trap_lenient { "must not rank ahead of gold".to_string() } else { format!("must not enter top-{top_n}") };
+            report.push(format!("\n> trap judgment: {} questions with decoy; {} mode — decoy {}.",
+                decoy_qs, if trap_lenient { "lenient" } else { "strict" }, trap_rule));
+        }
     }
     if decoy_qs_temporal > 0 {
         // 报告口径与实现对齐（按有效值判定）
-        report.push(format!("\n> temporal 时间锚 {} 题的 trap 门按 temporal_boost 有效值判定：无 --params 时用内核缺省 0.1=启用，仅显式 temporal_boost=0 的纯趋势运行不否决；门按模式收口到 hybrid，vector/bm25 车道的 temporal trap 仅留痕。",
-            decoy_qs_temporal));
+        if is_zh() {
+            report.push(format!("\n> temporal 时间锚 {} 题的 trap 门按 temporal_boost 有效值判定：无 --params 时用内核缺省 0.1=启用，仅显式 temporal_boost=0 的纯趋势运行不否决；门按模式收口到 hybrid，vector/bm25 车道的 temporal trap 仅留痕。",
+                decoy_qs_temporal));
+        } else {
+            report.push(format!("\n> temporal trap gate ({} questions) uses effective temporal_boost (default 0.1=enabled; only explicit temporal_boost=0 disables veto); gate applies to hybrid mode, vector/bm25 temporal traps are logged only.",
+                decoy_qs_temporal));
+        }
     }
     // 语料规模戳——chunks 数变化时分数波动优先归因语料漂移而非代码回归
     let stats_api = get("/api/stats", &[]);
     let files = stats_api["corpus_files"].as_i64().unwrap_or(-1);
-    report.push(format!("\n语料规模：corpus_files≈{files}（与历史分数比较前先核对——语料增长本身就可能改变单题命中）"));
+    if is_zh() {
+        report.push(format!("\n语料规模：corpus_files≈{files}（与历史分数比较前先核对——语料增长本身就可能改变单题命中）"));
+    } else {
+        report.push(format!("\nCorpus size: corpus_files~={files} (check before comparing with historical scores — corpus growth alone can shift per-question hits)"));
+    }
     // 模型指纹锁定——与 docs/evals/MODEL.lock 不符（或未锁定）时打警告标
     let fp = model_fingerprint();
     // MODEL.lock 按仓根解析（与 --lock-model 写入同口径）
     let lock = std::fs::read_to_string(repo_path("docs/evals/MODEL.lock")).unwrap_or_default().trim().to_string();
     if fp.is_empty() {
-        report.push("\n⚠️ unlocked-model：嵌入模型不存在，本次结果不可与历史比较".into());
-        println!("⚠️ unlocked-model（模型缺失）");
+        report.push(t(
+            "\n⚠️ unlocked-model: embedding model missing; results cannot be compared with history",
+            "\n⚠️ unlocked-model：嵌入模型不存在，本次结果不可与历史比较",
+        ).into());
+        println!("{}", t("⚠️ unlocked-model (model missing)", "⚠️ unlocked-model（模型缺失）"));
     } else if lock.is_empty() {
-        report.push(format!("\n⚠️ unlocked-model：模型指纹未锁定（当前 {fp}）——用 `st-cli eval --lock-model` 登记"));
-        println!("⚠️ unlocked-model（未锁定，当前 {fp}）");
+        if is_zh() {
+            report.push(format!("\n⚠️ unlocked-model：模型指纹未锁定（当前 {fp}）——用 `st-cli eval --lock-model` 登记"));
+            println!("⚠️ unlocked-model（未锁定，当前 {fp}）");
+        } else {
+            report.push(format!("\n⚠️ unlocked-model: model fingerprint not locked (current {fp}) — register with `st-cli eval --lock-model`"));
+            println!("⚠️ unlocked-model (unlocked, current {fp})");
+        }
     } else if lock != fp {
-        report.push(format!("\n⛔ unlocked-model：模型指纹 {fp} 与登记 {lock} 不符——结果与历史不可比"));
-        println!("⛔ unlocked-model（{fp} ≠ {lock}）");
+        if is_zh() {
+            report.push(format!("\n⛔ unlocked-model：模型指纹 {fp} 与登记 {lock} 不符——结果与历史不可比"));
+        } else {
+            report.push(format!("\n⛔ unlocked-model: model fingerprint {fp} differs from locked {lock} — results not comparable"));
+        }
+        println!("⛔ unlocked-model ({fp} != {lock})");
     } else {
-        report.push(format!("\n模型指纹 {fp}（与 MODEL.lock 一致）"));
-        println!("模型指纹一致 {fp}");
+        if is_zh() {
+            report.push(format!("\n模型指纹 {fp}（与 MODEL.lock 一致）"));
+            println!("模型指纹一致 {fp}");
+        } else {
+            report.push(format!("\nModel fingerprint {fp} (matches MODEL.lock)"));
+            println!("Model fingerprint matched: {fp}");
+        }
     }
     // 未指定输出位置时使用临时目录。
     let (out, out_explicit) = eval_out_path(a.opt("out"),
         &chrono::Utc::now().format("%Y-%m-%dT%H%M%SZ").to_string());
     if let Some(dir) = std::path::Path::new(&out).parent() { let _ = std::fs::create_dir_all(dir); }
-    std::fs::write(&out, report.join("\n")).unwrap_or_else(|e| die(&format!("写 {out} 失败: {e}")));
-    println!("报告 → {out}");
+    std::fs::write(&out, report.join("\n")).unwrap_or_else(|e| {
+        if is_zh() { die(&format!("写 {out} 失败: {e}")); } else { die(&format!("Failed to write {out}: {e}")); }
+    });
+    println!("{} -> {out}", t("Report", "报告"));
     // docs/ 判定剥 "./" 前缀（--out ./docs/x.md 曾漏判），提醒带 ⚠ 前缀进留痕
     if out_explicit && out.trim_start_matches("./").starts_with("docs/") {
-        println!("⚠ 已写 tracked 路径 {out}（显式指定——进 git，确认意图）");
+        if is_zh() {
+            println!("⚠ 已写 tracked 路径 {out}（显式指定——进 git，确认意图）");
+        } else {
+            println!("⚠ Wrote to tracked path {out} (explicitly specified — confirm git intent)");
+        }
     }
     // H10：--output <path> → report.json（UTC 时间戳/模式旋钮/git SHA/题集 SHA256/正确率/trap/by-kind/每题延迟与命中明细）
     if let Some(jp) = a.opt("output") {
@@ -1184,8 +1531,10 @@ pub(crate) fn eval_cmd(a: &Args) {
             &params, mrl, deep_mode, git_sha(), sha256_hex(&canon), judged, &stats, &by_kind, &results_json,
             top_n, &lane_aps, &chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), kind_filter);
         if let Some(dir) = std::path::Path::new(jp).parent() { if !dir.as_os_str().is_empty() { let _ = std::fs::create_dir_all(dir); } }
-        std::fs::write(jp, pretty(&rep)).unwrap_or_else(|e| die(&format!("写 {jp} 失败: {e}")));
-        println!("report.json → {jp}");
+        std::fs::write(jp, pretty(&rep)).unwrap_or_else(|e| {
+            if is_zh() { die(&format!("写 {jp} 失败: {e}")); } else { die(&format!("Failed to write {jp}: {e}")); }
+        });
+        println!("report.json -> {jp}");
     }
     // trap 默认阻断门——trap_count>0 退出码非零（退出码约定：0=通过，2=操作/数据错误，3=trap 否决）
     // temporal 时间锚的门单独启用（修正注释口径）——按有效值判定：
@@ -1193,7 +1542,11 @@ pub(crate) fn eval_cmd(a: &Args) {
     // temporal 题 decoy 入窗是预期态（时间锚在无时间加成时本就该 trap），不否决。
     let trap_total: u32 = stats.iter().map(|(_, st)| st.trap).sum();
     if decoy_qs > 0 && trap_total > 0 {
-        eprintln!("⛔ trap 一票否决门：{trap_total} 处诱饵入窗（--trap-lenient={trap_lenient}，{decoy_qs} 题带 decoy）——不放行");
+        if is_zh() {
+            eprintln!("⛔ trap 一票否决门：{trap_total} 处诱饵入窗（--trap-lenient={trap_lenient}，{decoy_qs} 题带 decoy）——不放行");
+        } else {
+            eprintln!("⛔ trap veto gate: {trap_total} decoy(s) entered window (--trap-lenient={trap_lenient}, {decoy_qs} questions with decoy) — rejected");
+        }
         std::process::exit(3);
     }
     let trap_temporal: u32 = tstats.iter().map(|(_, st)| st.trap).sum();
@@ -1203,17 +1556,24 @@ pub(crate) fn eval_cmd(a: &Args) {
         .filter(|(m, _)| m == "hybrid" || m.starts_with("hybrid-mrl"))
         .map(|(_, st)| st.trap).sum();
     if decoy_qs_temporal > 0 && temporal_veto_on(&params) && trap_temporal_hybrid > 0 {
-        eprintln!("⛔ trap 一票否决门（temporal·hybrid）：{trap_temporal_hybrid} 处跨期诱饵入窗（--trap-lenient={trap_lenient}，{decoy_qs_temporal} 题带 decoy，temporal_boost>0；vector/bm25 车道 temporal trap={trap_temporal} 仅留痕）——不放行");
+        if is_zh() {
+            eprintln!("⛔ trap 一票否决门（temporal·hybrid）：{trap_temporal_hybrid} 处跨期诱饵入窗（--trap-lenient={trap_lenient}，{decoy_qs_temporal} 题带 decoy，temporal_boost>0；vector/bm25 车道 temporal trap={trap_temporal} 仅留痕）——不放行");
+        } else {
+            eprintln!("⛔ trap veto gate (temporal·hybrid): {trap_temporal_hybrid} cross-window decoy(s) entered window (--trap-lenient={trap_lenient}, {decoy_qs_temporal} questions with decoy, temporal_boost>0; vector/bm25 temporal trap={trap_temporal} logged only) — rejected");
+        }
         std::process::exit(3);
     }
 }
 
 /// 仅允许登记到仓库之外的自建题集。先解析符号链接，再检查目标所在目录。
 fn external_eval_path(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let path = path.canonicalize().map_err(|e| format!("读取 ST_EVAL_FILE 失败: {e}"))?;
+    let path = path.canonicalize().map_err(|e| format!("{}: {e}", t("Failed to read ST_EVAL_FILE", "读取 ST_EVAL_FILE 失败")))?;
     if !path.is_file() || path.ancestors().skip(1).any(|dir|
         dir.join(".git").exists() || is_repo_root(dir)) {
-        return Err("ST_EVAL_FILE 须为仓库外部的独立 JSONL 文件".into());
+        return Err(t(
+            "ST_EVAL_FILE must be a standalone JSONL file outside the repository",
+            "ST_EVAL_FILE 须为仓库外部的独立 JSONL 文件",
+        ).into());
     }
     Ok(path)
 }
@@ -1228,39 +1588,66 @@ fn eval_register_expected(a: &Args) {
     // 值吞噬守卫：--register-expected 不在 main.rs BOOL_FLAGS 白名单，后随非 -- 词会被
     // 解析器吞成值——吞了值即用法错误，早退指路（合法形态：--register-expected --set 150）
     if let Some(v) = a.opt("register-expected") {
-        die(&format!("--register-expected 是布尔开关不接值（收到 {v}）——用法: st-cli eval --register-expected --set 150"));
+        if is_zh() {
+            die(&format!("--register-expected 是布尔开关不接值（收到 {v}）——用法: st-cli eval --register-expected --set 150"));
+        } else {
+            die(&format!("--register-expected is a boolean flag and takes no value (got {v}) — usage: st-cli eval --register-expected --set 150"));
+        }
     }
     if a.opt("set") != Some("150") {
-        die("--register-expected 仅支持 --set 150（50 题集为内嵌语义锚，无 expected_files 登记面）");
+        die(t(
+            "--register-expected only supports --set 150 (the 50-question set is embedded without expected_files)",
+            "--register-expected 仅支持 --set 150（50 题集为内嵌语义锚，无 expected_files 登记面）",
+        ));
     }
     // 登记口径固定标准三车道——改变检索语义的旋钮全拒（防非标登记混进基线全集）
     for knob in ["kind", "mrl", "params", "budget", "max-tokens"] {
         if a.opt(knob).is_some() {
-            die(&format!("--register-expected 登记口径固定标准三车道，不支持 --{knob}"));
+            if is_zh() {
+                die(&format!("--register-expected 登记口径固定标准三车道，不支持 --{knob}"));
+            } else {
+                die(&format!("--register-expected uses standard 3 lanes and does not support --{knob}"));
+            }
         }
     }
     for knob in ["deep", "trap-lenient"] {
         if a.flag(knob) {
-            die(&format!("--register-expected 登记口径固定标准三车道，不支持 --{knob}"));
+            if is_zh() {
+                die(&format!("--register-expected 登记口径固定标准三车道，不支持 --{knob}"));
+            } else {
+                die(&format!("--register-expected uses standard 3 lanes and does not support --{knob}"));
+            }
         }
     }
     let top_n = parse_top_n(a.opt("top-n"));
     // 磁盘文件是登记读写对象（嵌入快照仅评测口径）；坏行直接拒——写路径不吞脏输入
     let input = std::env::var("ST_EVAL_FILE").ok().filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| die("登记需要显式设置 ST_EVAL_FILE，使用仓库外部的题集副本"));
+        .unwrap_or_else(|| die(t(
+            "Registration requires ST_EVAL_FILE pointing to a question set copy outside the repository",
+            "登记需要显式设置 ST_EVAL_FILE，使用仓库外部的题集副本",
+        )));
     let target = external_eval_path(std::path::Path::new(&input)).unwrap_or_else(|e| die(&e));
     let path = "ST_EVAL_FILE";
     let text = std::fs::read_to_string(&target)
-        .unwrap_or_else(|e| die(&format!("读 {path} 失败: {e}")));
+        .unwrap_or_else(|e| die(&format!("{}: {e}", if is_zh() { format!("读 {path} 失败") } else { format!("Failed to read {path}") })));
     let mut candidates: Vec<String> = vec![];
     let mut filled_cnt = 0usize;
     let mut anomaly: Vec<String> = vec![];
     for line in text.lines() {
         if line.trim().is_empty() { continue; }
-        let v: Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| die(&format!("{path} 存在无法解析的行（{e}）——登记中止，先修复该行")));
+        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            if is_zh() {
+                die(&format!("{path} 存在无法解析的行（{e}）——登记中止，先修复该行"));
+            } else {
+                die(&format!("{path} contains an unparseable line ({e}) — registration aborted"));
+            }
+        });
         if !v.is_object() {
-            die(&format!("{path} 存在非对象行（jsonl 题集须逐行 JSON 对象）——登记中止，先修复该行"));
+            if is_zh() {
+                die(&format!("{path} 存在非对象行（jsonl 题集须逐行 JSON 对象）——登记中止，先修复该行"));
+            } else {
+                die(&format!("{path} contains a non-object line (JSONL requires one JSON object per line) — registration aborted"));
+            }
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
         match expected_state(&v) {
@@ -1301,13 +1688,19 @@ fn eval_register_expected(a: &Args) {
         done += 1;
         if files.is_empty() {
             miss_cnt += 1;
-            summary.push((q.id.clone(), "跳过：gold 全 miss（三车道窗口无命中），留空".to_string()));
+            summary.push((q.id.clone(), t(
+                "skipped: gold missed in all 3 lanes, left empty",
+                "跳过：gold 全 miss（三车道窗口无命中），留空",
+            ).to_string()));
         } else {
             let list: Vec<String> = files.into_iter().collect();
-            summary.push((q.id.clone(), format!("登记 {} 个文件", list.len())));
+            let outcome = if is_zh() { format!("登记 {} 个文件", list.len()) } else { format!("registered {} file(s)", list.len()) };
+            summary.push((q.id.clone(), outcome));
             regs.insert(q.id.clone(), list);
         }
-        if done % 25 == 0 { println!("… 进度 {done}/{}", candidates.len()); }
+        if done % 25 == 0 {
+            if is_zh() { println!("… 进度 {done}/{}", candidates.len()); } else { println!("... progress {done}/{}", candidates.len()); }
+        }
     }
     // 同目录新文件替换，防止硬链接连带改写样例；备份只保留在用户自己的目录。
     let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%fZ").to_string();
@@ -1325,44 +1718,75 @@ fn eval_register_expected(a: &Args) {
         }
         options.open(p)?.write_all(content.as_bytes())
     };
-    write_new(&backup, &text).unwrap_or_else(|e| die(&format!("题集备份失败: {e}")));
+    write_new(&backup, &text).unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to back up question set", "题集备份失败"))));
     write_new(&temp, &new_text).and_then(|_| std::fs::rename(&temp, &target))
-        .unwrap_or_else(|e| die(&format!("题集写回失败: {e}")));
+        .unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to write back question set", "题集写回失败"))));
     // 登记摘要表（题 id → 登记的 files / 跳过原因）
-    println!("── 登记摘要（候选 {} 题，窗口 top-{top_n}）──", candidates.len());
-    for (id, outcome) in &summary { println!("{id}: {outcome}"); }
-    println!("登记 {} ｜ 全 miss 跳过 {miss_cnt} ｜ 已有登记跳过 {filled_cnt}（逐字节未动）", regs.len());
-    if !anomaly.is_empty() {
-        println!("⚠ 形态异常跳过 {} 行（expected_files 非数组非 null，不自动覆盖）: {}",
-            anomaly.len(), anomaly.join(","));
+    if is_zh() {
+        println!("── 登记摘要（候选 {} 题，窗口 top-{top_n}）──", candidates.len());
+        for (id, outcome) in &summary { println!("{id}: {outcome}"); }
+        println!("登记 {} ｜ 全 miss 跳过 {miss_cnt} ｜ 已有登记跳过 {filled_cnt}（逐字节未动）", regs.len());
+        if !anomaly.is_empty() {
+            println!("⚠ 形态异常跳过 {} 行（expected_files 非数组非 null，不自动覆盖）: {}",
+                anomaly.len(), anomaly.join(","));
+        }
+        println!("写回 {path}（回填 {filled_n} 行，原样保留 {kept_n} 行已登记）");
+        println!("继续使用同一 ST_EVAL_FILE 和 --set 150 评测即可读取新登记。");
+    } else {
+        println!("── Registration Summary ({} candidates, window top-{top_n}) ──", candidates.len());
+        for (id, outcome) in &summary { println!("{id}: {outcome}"); }
+        println!("Registered {} | skipped (all miss) {miss_cnt} | skipped (already filled) {filled_cnt} (byte-identical)", regs.len());
+        if !anomaly.is_empty() {
+            println!("⚠ Skipped {} malformed line(s) (expected_files not array/null, not overwritten): {}",
+                anomaly.len(), anomaly.join(","));
+        }
+        println!("Wrote back {path} (backfilled {filled_n} lines, preserved {kept_n} already registered)");
+        println!("Re-run with the same ST_EVAL_FILE and --set 150 to use the new registrations.");
     }
-    println!("写回 {path}（回填 {filled_n} 行，原样保留 {kept_n} 行已登记）");
-    println!("继续使用同一 ST_EVAL_FILE 和 --set 150 评测即可读取新登记。");
 }
 
 /// H10：eval lint——题集静态校验（不依赖内核/检索）；违规逐条列出，硬违规>0 退出码 2。
 /// 硬违规：id 空/重复、题面空/重复、gold 锚词缺失/空白/同题重复、decoy 类型非法/为空/与本题 gold 相同或互为子串。
 /// 警告（不致失败）：跨题共享 gold 锚词、跨题锚词集完全相同、decoy 与他题 gold 子串相交、decoy 出现在本题题面。
 fn eval_lint(a: &Args) {
+    let embedded_label = t("evalset50(embedded)", "evalset50(内嵌)");
     let sets: Vec<(String, Vec<EvalQ>)> = match a.opt("set") {
-        Some("50") => vec![("evalset50(内嵌)".into(), eval_q_50())],
+        Some("50") => vec![(embedded_label.into(), eval_q_50())],
         Some("150") => vec![("evalset150".into(), eval_q_150())],
-        Some(o) => die(&format!("未知 --set {o}（可用：50 / 150，缺省两者都查）")),
-        None => vec![("evalset50(内嵌)".into(), eval_q_50()), ("evalset150".into(), eval_q_150())],
+        Some(o) => {
+            if is_zh() {
+                die(&format!("未知 --set {o}（可用：50 / 150，缺省两者都查）"));
+            } else {
+                die(&format!("Unknown --set {o} (available: 50 / 150; omit to check both)"));
+            }
+        }
+        None => vec![(embedded_label.into(), eval_q_50()), ("evalset150".into(), eval_q_150())],
     };
     let mut hard_total = 0usize;
     let mut warn_total = 0usize;
     for (name, qs) in &sets {
-        println!("── eval lint：{name}（{} 题）──", qs.len());
+        if is_zh() {
+            println!("── eval lint：{name}（{} 题）──", qs.len());
+        } else {
+            println!("── eval lint: {name} ({} questions) ──", qs.len());
+        }
         let (hard, warn) = lint_set(name, qs);
         for h in &hard { println!("⛔ {h}"); }
         for w in &warn { println!("⚠️ {w}"); }
-        println!("{name}：硬违规 {}，警告 {} → {}", hard.len(), warn.len(),
-            if hard.is_empty() { "PASS" } else { "FAIL" });
+        let verdict = if hard.is_empty() { "PASS" } else { "FAIL" };
+        if is_zh() {
+            println!("{name}：硬违规 {}，警告 {} → {verdict}", hard.len(), warn.len());
+        } else {
+            println!("{name}: {} hard violation(s), {} warning(s) -> {verdict}", hard.len(), warn.len());
+        }
         hard_total += hard.len();
         warn_total += warn.len();
     }
-    println!("lint 完成：硬违规 {hard_total}，警告 {warn_total}");
+    if is_zh() {
+        println!("lint 完成：硬违规 {hard_total}，警告 {warn_total}");
+    } else {
+        println!("lint complete: {hard_total} hard violation(s), {warn_total} warning(s)");
+    }
     if hard_total > 0 { std::process::exit(2); }
 }
 
@@ -1370,27 +1794,46 @@ fn eval_lint(a: &Args) {
 /// 逐题涨跌汇总（修复 miss / 新增 miss / trap 变化 / 延迟变化）+ 题集变动 + 模式旋钮差异提示。
 fn eval_diff(a: &Args) {
     let (p1, p2) = (a.pos(1), a.pos(2));
-    if p1.is_empty() || p2.is_empty() { die("用法: st-cli eval diff <report1.json> <report2.json>"); }
+    if p1.is_empty() || p2.is_empty() {
+        die(t("Usage: st-cli eval diff <report1.json> <report2.json>", "用法: st-cli eval diff <report1.json> <report2.json>"));
+    }
     let load = |p: &str| -> Value {
-        let t = std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("读 {p} 失败: {e}")));
-        let v: Value = serde_json::from_str(&t).unwrap_or_else(|e| die(&format!("{p} 不是合法 JSON: {e}")));
+        let t_str = std::fs::read_to_string(p).unwrap_or_else(|e| {
+            if is_zh() { die(&format!("读 {p} 失败: {e}")); } else { die(&format!("Failed to read {p}: {e}")); }
+        });
+        let v: Value = serde_json::from_str(&t_str).unwrap_or_else(|e| {
+            if is_zh() { die(&format!("{p} 不是合法 JSON: {e}")); } else { die(&format!("{p} is not valid JSON: {e}")); }
+        });
         if v["results"].as_array().is_none() || v["summary"]["per_mode"].is_null() {
-            die(&format!("{p} 缺少 results/summary.per_mode——须为 `eval --output` 产出的 report.json"));
+            if is_zh() {
+                die(&format!("{p} 缺少 results/summary.per_mode——须为 `eval --output` 产出的 report.json"));
+            } else {
+                die(&format!("{p} missing results/summary.per_mode — expected report.json from `eval --output`"));
+            }
         }
         v
     };
     let r1 = load(p1);
     let r2 = load(p2);
-    println!("── eval diff：{p1} → {p2} ──");
+    println!("── eval diff: {p1} -> {p2} ──");
     let m1 = &r1["mode"]; let m2 = &r2["mode"];
     let knob = |m: &Value, k: &str| m[k].to_string();
     let diffs: Vec<&str> = ["set", "budget", "max_tokens", "trap_lenient", "params", "mrl", "deep"].iter()
         .filter(|k| knob(m1, k) != knob(m2, k)).map(|k| *k).collect();
     if diffs.is_empty() {
-        println!("模式旋钮一致（set={} budget={} max_tokens={} trap_lenient={}）", m1["set"], m1["budget"].as_str().unwrap_or("null"),
-            m1["max_tokens"], m1["trap_lenient"]);
+        if is_zh() {
+            println!("模式旋钮一致（set={} budget={} max_tokens={} trap_lenient={}）", m1["set"], m1["budget"].as_str().unwrap_or("null"),
+                m1["max_tokens"], m1["trap_lenient"]);
+        } else {
+            println!("Mode knobs match (set={} budget={} max_tokens={} trap_lenient={})", m1["set"], m1["budget"].as_str().unwrap_or("null"),
+                m1["max_tokens"], m1["trap_lenient"]);
+        }
     } else {
-        println!("⚠️ 模式旋钮不同：{}——涨跌结论须考虑口径差异", diffs.join("/"));
+        if is_zh() {
+            println!("⚠️ 模式旋钮不同：{}——涨跌结论须考虑口径差异", diffs.join("/"));
+        } else {
+            println!("⚠️ Mode knobs differ: {} — account for configuration differences", diffs.join("/"));
+        }
     }
     // 索引：id → mode → cell
     let index = |r: &Value| -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>> {
@@ -1408,7 +1851,11 @@ fn eval_diff(a: &Args) {
     let modes2: Vec<String> = i2.values().flat_map(|m| m.keys().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let common: Vec<&String> = modes.iter().filter(|m| modes2.contains(m)).collect();
     if common.len() < modes.len().max(modes2.len()) {
-        println!("⚠️ 两份报告模式集不一致：[{modes:?}] vs [{modes2:?}]——只对比共有模式");
+        if is_zh() {
+            println!("⚠️ 两份报告模式集不一致：[{modes:?}] vs [{modes2:?}]——只对比共有模式");
+        } else {
+            println!("⚠️ Mode sets differ: [{modes:?}] vs [{modes2:?}] — comparing common modes only");
+        }
     }
     let only1: Vec<&String> = i1.keys().filter(|id| !i2.contains_key(*id)).collect();
     let only2: Vec<&String> = i2.keys().filter(|id| !i1.contains_key(*id)).collect();
@@ -1425,25 +1872,50 @@ fn eval_diff(a: &Args) {
             let (ms1v, ms2v) = (c1["ms"].as_f64().unwrap_or(0.0), c2["ms"].as_f64().unwrap_or(0.0));
             ms_sum1 += ms1v; ms_sum2 += ms2v; n1 += 1; n2 += 1;
             let mut tags: Vec<String> = vec![];
-            if !h1 && h2 { fixed += 1; tags.push("✅ 修复 miss".into()); }
-            if h1 && !h2 { regressed += 1; tags.push("⛔ 新增 miss".into()); }
-            if !t1 && t2 { ta += 1; tags.push("⛔ trap 新增".into()); }
-            if t1 && !t2 { tr += 1; tags.push("✅ trap 消除".into()); }
+            if !h1 && h2 { fixed += 1; tags.push(t("✅ fixed miss", "✅ 修复 miss").into()); }
+            if h1 && !h2 { regressed += 1; tags.push(t("⛔ new miss", "⛔ 新增 miss").into()); }
+            if !t1 && t2 { ta += 1; tags.push(t("⛔ trap added", "⛔ trap 新增").into()); }
+            if t1 && !t2 { tr += 1; tags.push(t("✅ trap removed", "✅ trap 消除").into()); }
             if !tags.is_empty() {
-                lines.push(format!("  {id}  {}  延迟 {ms1v:.0}ms→{ms2v:.0}ms", tags.join(" ｜ ")));
+                let lat_label = t("latency", "延迟");
+                let sep = if is_zh() { " ｜ " } else { " | " };
+                lines.push(format!("  {id}  {}  {lat_label} {ms1v:.0}ms->{ms2v:.0}ms", tags.join(sep)));
             }
         }
         let avg1 = if n1 > 0 { ms_sum1 / n1 as f64 } else { 0.0 };
         let avg2 = if n2 > 0 { ms_sum2 / n2 as f64 } else { 0.0 };
         let rate = |r: &Value, m: &str| r["summary"]["per_mode"][m]["correct_rate"].as_f64().unwrap_or(0.0);
-        println!("{m}：hit {:.1}%→{:.1}%（修复 {fixed}，新增 miss {regressed}）｜ trap 变化 +{ta}/-{tr} ｜ 延迟avg {avg1:.0}ms→{avg2:.0}ms（{:+.0}ms）",
-            rate(&r1, m) * 100.0, rate(&r2, m) * 100.0, avg2 - avg1);
+        if is_zh() {
+            println!("{m}：hit {:.1}%→{:.1}%（修复 {fixed}，新增 miss {regressed}）｜ trap 变化 +{ta}/-{tr} ｜ 延迟avg {avg1:.0}ms→{avg2:.0}ms（{:+.0}ms）",
+                rate(&r1, m) * 100.0, rate(&r2, m) * 100.0, avg2 - avg1);
+        } else {
+            println!("{m}: hit {:.1}%->{:.1}% (fixed {fixed}, new miss {regressed}) | trap +{ta}/-{tr} | latency avg {avg1:.0}ms->{avg2:.0}ms ({:+.0}ms)",
+                rate(&r1, m) * 100.0, rate(&r2, m) * 100.0, avg2 - avg1);
+        }
         for l in &lines { println!("{l}"); }
         grand.0 += fixed; grand.1 += regressed; grand.2 += ta; grand.3 += tr;
     }
-    if !only1.is_empty() { println!("题集变动：仅 r1 有 {} 题（{}）", only1.len(), snip(&only1.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","), 120)); }
-    if !only2.is_empty() { println!("题集变动：仅 r2 有 {} 题（{}）", only2.len(), snip(&only2.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","), 120)); }
-    println!("总计：修复 {} ｜ 新增 miss {} ｜ trap 新增 {} ｜ trap 消除 {}", grand.0, grand.1, grand.2, grand.3);
+    if !only1.is_empty() {
+        let ids = snip(&only1.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","), 120);
+        if is_zh() {
+            println!("题集变动：仅 r1 有 {} 题（{ids}）", only1.len());
+        } else {
+            println!("Question set diff: {} only in r1 ({ids})", only1.len());
+        }
+    }
+    if !only2.is_empty() {
+        let ids = snip(&only2.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","), 120);
+        if is_zh() {
+            println!("题集变动：仅 r2 有 {} 题（{ids}）", only2.len());
+        } else {
+            println!("Question set diff: {} only in r2 ({ids})", only2.len());
+        }
+    }
+    if is_zh() {
+        println!("总计：修复 {} ｜ 新增 miss {} ｜ trap 新增 {} ｜ trap 消除 {}", grand.0, grand.1, grand.2, grand.3);
+    } else {
+        println!("Total: fixed {} | new miss {} | trap added {} | trap removed {}", grand.0, grand.1, grand.2, grand.3);
+    }
 }
 
 // ═══ //H10 评测工程化单测（纯函数，不连内核）═══
@@ -1644,20 +2116,20 @@ mod eval_eng_tests {
             }
         };
         // id 重复 + 题面重复
-        let (hard, _) = lint_set("t", &[mk("A", "题面x", vec!["k1"], vec![]), mk("A", "题面x", vec!["k2"], vec![])]);
+        let (hard, _) = lint_set_with_zh("t", &[mk("A", "题面x", vec!["k1"], vec![]), mk("A", "题面x", vec!["k2"], vec![])], true);
         assert!(hard.iter().any(|h| h.contains("id 重复")), "{hard:?}");
         assert!(hard.iter().any(|h| h.contains("题面重复")), "{hard:?}");
         // 无 gold 锚词
-        let (hard, _) = lint_set("t", &[mk("B", "题面y", vec![], vec![])]);
+        let (hard, _) = lint_set_with_zh("t", &[mk("B", "题面y", vec![], vec![])], true);
         assert!(hard.iter().any(|h| h.contains("无 gold 锚词")), "{hard:?}");
         // decoy 与本题 gold 相同
-        let (hard, _) = lint_set("t", &[mk("C", "题面z", vec!["k1", "k2"], vec!["k2"])]);
+        let (hard, _) = lint_set_with_zh("t", &[mk("C", "题面z", vec!["k1", "k2"], vec!["k2"])], true);
         assert!(hard.iter().any(|h| h.contains("与本题 gold 锚词")), "{hard:?}");
         // decoy 与本题 gold 互为子串
-        let (hard, _) = lint_set("t", &[mk("D", "题面w", vec!["a1b2c3d4e5"], vec!["a1b2c3"])]);
+        let (hard, _) = lint_set_with_zh("t", &[mk("D", "题面w", vec!["a1b2c3d4e5"], vec!["a1b2c3"])], true);
         assert!(hard.iter().any(|h| h.contains("互为子串") || h.contains("与本题 gold 锚词")), "{hard:?}");
         // 同题重复锚词
-        let (hard, _) = lint_set("t", &[mk("E", "题面v", vec!["k1", "k1"], vec![])]);
+        let (hard, _) = lint_set_with_zh("t", &[mk("E", "题面v", vec!["k1", "k1"], vec![])], true);
         assert!(hard.iter().any(|h| h.contains("重复 gold 锚词")), "{hard:?}");
     }
 
@@ -1679,7 +2151,7 @@ mod eval_eng_tests {
             mk("C", "含 xxAA11BB22xx 的题面", vec!["c1"], vec!["AA11BB22"]),
             mk("D", "题面4", vec!["xAA11BB22yy"], vec![]),
         ];
-        let (_, warn) = lint_set("t", &qs);
+        let (_, warn) = lint_set_with_zh("t", &qs, true);
         assert!(warn.iter().any(|w| w.contains("共享") && w.contains("A,B")), "{warn:?}");
         assert!(warn.iter().any(|w| w.contains("C") && w.contains("成包含关系")), "{warn:?}");
         assert!(warn.iter().any(|w| w.contains("检索偏置")), "{warn:?}");
@@ -1698,7 +2170,7 @@ mod eval_eng_tests {
             decoy_present: true,
             decoy_invalid: false,
         }];
-        let (hard, warn) = lint_set("t", &qs);
+        let (hard, warn) = lint_set_with_zh("t", &qs, false);
         assert!(hard.is_empty(), "short decoy should warn, not hard-fail: {hard:?}");
         for expected in ["decoy '7'", "decoy 'ab'", "decoy '9'", "decoy '测试'"] {
             assert!(
@@ -1713,6 +2185,32 @@ mod eval_eng_tests {
     }
 
     #[test]
+    fn bilingual_eval_en_no_cjk_leaks() {
+        let mk = |id: &str, q: &str, kws: Vec<&str>, decoy: Vec<&str>| {
+            let present = !decoy.is_empty();
+            EvalQ {
+                id: id.into(), question: q.into(),
+                keywords: kws.into_iter().map(String::from).collect(),
+                space: String::new(), decoy: decoy.into_iter().map(String::from).collect(),
+                kind: "note".into(), search_kind: String::new(), decoy_present: present, decoy_invalid: false,
+            }
+        };
+        let qs = vec![
+            mk("A", "q1", vec!["shared", "k1"], vec![]),
+            mk("A", "q1", vec!["shared", "k2", "k2"], vec!["k2"]),
+            mk("B", "contains AA11BB22", vec![], vec!["AA11BB22", "7"]),
+        ];
+        let (hard, warn) = lint_set_with_zh("t", &qs, false);
+        assert!(!hard.is_empty() && !warn.is_empty());
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        for msg in hard.iter().chain(warn.iter()) {
+            assert!(!has_cjk(msg), "CJK leak in en lint output: {msg}");
+        }
+        let err1 = frozen_metrics_with_zh(&json!({"summary": {"by_kind": {}}}), &json!({}), false).unwrap_err();
+        assert!(!has_cjk(&err1), "CJK leak in en frozen_metrics error: {err1}");
+    }
+
+    #[test]
     fn search_kind_parsing_lint_resolution_and_blob_of() {
         let src = r#"{"id":"Q1","question":"q1","keywords":["mem_abc123"],"type":"preference","search_kind":"memory"}
 {"id":"Q2","question":"q2","keywords":["k2"],"type":"fact","search_kind":"bogus"}"#;
@@ -1720,7 +2218,7 @@ mod eval_eng_tests {
         assert_eq!(qs[0].search_kind, "memory");
         assert_eq!(qs[1].search_kind, "bogus");
 
-        let (hard, _) = lint_set("sk", &qs);
+        let (hard, _) = lint_set_with_zh("sk", &qs, false);
         assert!(!hard.iter().any(|h| h.contains("Q1:")), "valid search_kind must pass: {hard:?}");
         assert!(hard.iter().any(|h| h.contains("Q2:") && h.contains("invalid search_kind 'bogus'")), "{hard:?}");
 

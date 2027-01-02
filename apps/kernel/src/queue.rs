@@ -303,7 +303,7 @@ pub(crate) fn init_run_schema(conn: &Connection) -> Result<(), rusqlite::Error> 
         if *kind == "wiki_roll" && !wiki_roll_pre_existed {
             if let Err(e) = seed_wiki_roll_definition_and_schedule(conn, &id, label, &now) {
                 log_event("warn", "automation",
-                    &format!("wiki_roll 定义+缺省排程已回滚（下次重启自动重试 seeding）: {e}"));
+                    &format!("wiki_roll definition and default schedule rolled back (will retry seeding on next restart): {e}"));
             }
             continue;
         }
@@ -360,8 +360,8 @@ pub(crate) fn seed_wiki_roll_schedule(conn: &Connection) -> Result<bool, rusqlit
         Ok(v) => v,
         Err(e) => {
             log_event("warn", "automation",
-                &format!("wiki_roll 缺省排程表达式计算失败（常量表达式属代码级缺陷，\
-                          重试无意义；定义保持注册可经 automations API 手工补排程）: {e}"));
+                &format!("failed to compute wiki_roll default schedule expression (constant expression bug; \
+                          retry skipped; definition remains registered for manual scheduling via automations API): {e}"));
             return Ok(false);
         }
     };
@@ -373,11 +373,11 @@ pub(crate) fn seed_wiki_roll_schedule(conn: &Connection) -> Result<bool, rusqlit
     )?;
     if n == 0 {
         log_event("info", "automation",
-            "wiki_roll 缺省排程未种：排程行已存在（升级遗留孤儿排程行，尊重既有行）");
+            "wiki_roll default schedule not seeded: schedule row already exists (preserving existing row)");
         return Ok(false);
     }
     log_event("info", "automation",
-        &format!("wiki_roll 缺省排程已种（monthly@1@03:37，下次 {next}）——缺省开，暂停走 automations API"));
+        &format!("wiki_roll default schedule seeded (monthly@1@03:37, next {next}) - enabled by default, pause via automations API"));
     Ok(true)
 }
 
@@ -423,7 +423,7 @@ pub(crate) fn queue_conn() -> Option<Connection> {
     let c = match Connection::open(queue_db_path()) {
         Ok(c) => c,
         Err(e) => {
-            log_event("error", "queue", &format!("queue.db 打开失败: {e}"));
+            log_event("error", "queue", &format!("failed to open queue.db: {e}"));
             eprintln!("[queue] queue.db 打开失败: {e}");
             return None;
         }
@@ -433,7 +433,7 @@ pub(crate) fn queue_conn() -> Option<Connection> {
         kind TEXT,label TEXT,argv TEXT,status TEXT DEFAULT 'queued',progress TEXT,
         pid INTEGER,exit_code INTEGER,created_at TEXT,started_at TEXT,finished_at TEXT,
         log TEXT DEFAULT '');") {
-        log_event("error", "queue", &format!("queue jobs 表初始化失败: {e}"));
+        log_event("error", "queue", &format!("failed to initialize queue jobs table: {e}"));
         eprintln!("[queue] queue jobs 表初始化失败: {e}");
         return None;
     }
@@ -445,7 +445,7 @@ pub(crate) fn queue_conn() -> Option<Connection> {
         "ALTER TABLE jobs ADD COLUMN dead_letter INTEGER NOT NULL DEFAULT 0",
     ] { c.execute(sql, []).ok(); }
     if let Err(e) = init_run_schema(&c) {
-        log_event("error", "queue", &format!("run 控制面 schema 初始化失败: {e}"));
+        log_event("error", "queue", &format!("failed to initialize run control-plane schema: {e}"));
         eprintln!("[queue] run 控制面 schema 初始化失败: {e}");
         return None;
     }
@@ -517,7 +517,7 @@ pub(crate) fn maybe_retry_automatic(conn: &Connection, jid: i64) {
         if trigger == "automatic" {
             // 失败时预算正被拦≈因预算而败——按恢复时刻延排且不计重试次数（等待≠失败）
             let budget_wait = token_budget_check().is_err();
-            if budget_wait { log_event("info", "budget", "自动任务因 token 预算暂停，将按窗口恢复时间自动续跑"); }
+            if budget_wait { log_event("info", "budget", "automation job paused due to token budget; will resume automatically when window resets"); }
             let _ = enqueue_job_retry(conn, jid, false, budget_wait);
             return; // 真实 automatic 伴随行走既有重试通道，不走 timer 补排（两通道互斥）
         }
@@ -564,9 +564,9 @@ pub(crate) fn maybe_requeue_timer_job(conn: &Connection, jid: i64) {
         "INSERT INTO jobs(kind,label,argv,status,created_at,retry_of,attempt,max_attempts,next_attempt_at)
          SELECT kind,COALESCE(label,''),COALESCE(argv,'[]'),'queued',?1,?2,2,2,?3 FROM jobs WHERE id=?2",
         rusqlite::params![now_utc(), jid, next],
-    ).inspect_err(|e| log_event("warn", "queue", &format!("#{jid} timer 重排失败: {e}"))).unwrap_or(0);
+    ).inspect_err(|e| log_event("warn", "queue", &format!("#{jid} timer requeue failed: {e}"))).unwrap_or(0);
     if n > 0 {
-        log_event("info", "queue", &format!("#{jid} [{kind}] 定时链失败，已重排 30min 后补跑一次"));
+        log_event("info", "queue", &format!("#{jid} [{kind}] timer chain failed, requeued for retry in 30min"));
         eprintln!("[queue] #{jid} [{kind}] 定时链失败，已重排 30min 后补跑一次");
     }
 }
@@ -857,7 +857,7 @@ fn native_usage_context(conn: &Connection, jid: i64) -> (String, String) {
 pub(crate) fn native_job_body_db<F>(qdb: String, jid: i64, label: &str, work: F, done: std::sync::mpsc::Sender<bool>)
 where F: FnOnce() -> Result<serde_json::Value, String> {
     let Some(_inflight) = crate::shutdown::InflightGuard::acquire() else {
-        log_event("warn", "queue", &format!("关停中：job#{jid} {label} 跳过执行（退出静默，重启后 stale 重排兜底）"));
+        log_event("warn", "queue", &format!("shutting down: skipping job#{jid} {label} (quiet exit; stale requeue on restart)"));
         eprintln!("[queue] 关停中：job#{jid} {label} 跳过执行（退出静默）");
         return;
     };
@@ -1466,7 +1466,7 @@ pub(crate) fn queue_manual_retry(conn: &Connection, jid: i64) -> Result<(i64, i6
                 format!("manual-retry:{jid}:{}", uuid_v4()), "人工重跑", now_utc()],
         ).map_err(|e| ManualRetryError::Db(e.to_string()))?;
     }
-    log_event("info", "queue", &format!("#{jid} [{kind}] 人工重跑 → 新任务 #{new_jid}（attempt {new_attempt}）"));
+    log_event("info", "queue", &format!("#{jid} [{kind}] manual rerun -> new job #{new_jid} (attempt {new_attempt})"));
     Ok((new_jid, root, new_attempt))
 }
 

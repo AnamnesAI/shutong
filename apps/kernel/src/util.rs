@@ -214,7 +214,7 @@ pub(crate) fn lock_probe_alert_loop() {
                 s.last_alert_ms.store(now, Ordering::Relaxed);
                 let who = probe_thread_name(tid).unwrap_or_else(|| format!("#{tid}"));
                 // 附线程号——多个 tokio-rt-worker 同名撞名，第四案现场无法辨认持锁者
-                log_event("warn", "lock-probe", &format!("{name} 持有 {}s+ by {who}#{tid}", held / 1000));
+                log_event("warn", "lock-probe", &format!("{name} held {}s+ by {who}#{tid}", held / 1000));
             }
         }
     }

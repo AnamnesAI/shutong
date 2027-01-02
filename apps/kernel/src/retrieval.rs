@@ -246,7 +246,7 @@ pub(crate) fn kg_index_load() -> KgEntityIndex {
         Ok(c) => c,
         Err(e) => {
             log_event("warn", "index",
-                &format!("kg_entities 常驻装载打开失败，entity 车道降级空结果: {e}"));
+                &format!("failed to open kg_entities for resident load, entity lane degraded to empty: {e}"));
             return KgEntityIndex { db_path, stamp: (-1, -1), rows: vec![],
                 conn: Connection::open_in_memory()
                     .or_else(|_| Connection::open(":memory:"))
@@ -270,7 +270,7 @@ pub(crate) fn kg_index_load() -> KgEntityIndex {
         Err(e) => {
             // 表缺失（fresh 库/迁移前）→ 空索引；下轮按表状态自愈（行数>0 即重灌）
             log_event("warn", "index",
-                &format!("kg_entities 查询失败，entity 车道降级空结果: {e}"));
+                &format!("kg_entities query failed, entity lane degraded to empty: {e}"));
             vec![]
         }
     };
@@ -322,7 +322,7 @@ pub(crate) fn load_chunks_live() -> Vec<(String, String, String, String, String,
         Ok(c) => c,
         Err(e) => {
             log_event("warn", "graph_search",
-                &format!("kernel.db 打开失败，支撑语料降级空: {e}"));
+                &format!("failed to open kernel.db, supporting corpus degraded to empty: {e}"));
             return vec![];
         }
     };
@@ -335,7 +335,7 @@ pub(crate) fn load_chunks_live() -> Vec<(String, String, String, String, String,
         Ok(v) => v,
         Err(e) => {
             log_event("warn", "graph_search",
-                &format!("chunks 活表装载失败，支撑语料降级空: {e}"));
+                &format!("failed to load active chunks table, supporting corpus degraded to empty: {e}"));
             vec![]
         }
     }
@@ -444,16 +444,26 @@ pub(crate) fn tokenize_field_bag(file: &str, section: &str) -> Vec<String> {
 /// Tight syntactic-only stopwords stripped on the BM25 query side so question boilerplate
 /// does not drown out rare domain identifiers.
 pub(crate) fn is_bm25_query_stopword(tok: &str) -> bool {
+    let low = if tok.is_ascii() {
+        std::borrow::Cow::Owned(tok.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(tok)
+    };
     matches!(
-        tok,
+        low.as_ref(),
         "的" | "得" | "地" | "了" | "着" | "过" | "是" | "在" | "有"
             | "吗" | "呢" | "啊" | "吧" | "嘛" | "呀"
             | "什么" | "哪些" | "哪个" | "哪" | "如何" | "怎么" | "怎样" | "为什么" | "为何" | "请问"
             | "关于" | "有关" | "针对" | "以及" | "或者" | "和" | "与" | "或" | "对" | "把" | "被" | "为"
             | "从" | "中" | "里" | "这" | "那" | "这个" | "那个" | "这项" | "这些" | "那些"
             | "之" | "其" | "于"
-            | "the" | "is" | "are" | "was" | "were" | "of" | "to" | "in" | "for" | "on" | "with"
-            | "what" | "how" | "why" | "and" | "or"
+            | "the" | "is" | "are" | "was" | "were" | "been" | "have" | "has" | "had"
+            | "does" | "did" | "can" | "could" | "would" | "should"
+            | "of" | "to" | "in" | "for" | "on" | "with" | "from" | "about"
+            | "into" | "over" | "under" | "between"
+            | "what" | "how" | "why" | "when" | "where" | "who" | "which"
+            | "that" | "this" | "there" | "their" | "your" | "our"
+            | "and" | "or"
     )
 }
 
@@ -568,10 +578,10 @@ pub(crate) fn rescore_f32_conn(conn: &Connection, qv: &[f32], cands: Vec<(i64, f
         }) {
             Ok(it) => { for (id, blob) in it.filter_map(row_ok) { vmap.insert(id, blob_to_vec(&blob)); } }
             Err(e) => log_event("info", "index",
-                &format!("精排回查失败，向量/影子车道本轮降级空结果（{} 候选全弃）: {e}", ids.len())),
+                &format!("rescore lookup failed, vector/shadow lanes degraded to empty for this round ({} candidates dropped): {e}", ids.len())),
         },
         Err(e) => log_event("info", "index",
-            &format!("精排回查 prepare 失败，向量/影子车道本轮降级空结果（{} 候选全弃）: {e}", ids.len())),
+            &format!("rescore lookup prepare failed, vector/shadow lanes degraded to empty for this round ({} candidates dropped): {e}", ids.len())),
     }
     let mut stale = 0usize;
     let mut precise: Vec<(i64, f64)> = cands.into_iter()
@@ -587,7 +597,7 @@ pub(crate) fn rescore_f32_conn(conn: &Connection, qv: &[f32], cands: Vec<(i64, f
     if stale > 0 {
         // 每轮（每次精排调用）最多一条汇总，防刷屏；重嵌衔接见函数头注
         log_event("warn", "index", &format!(
-            "0.6.86 W4 维度守卫：精排弃 {} 个旧维候选（查询维 {}），待 refresh 重嵌", stale, qv.len()));
+            "0.6.86 W4 dimension guard: rescore dropped {stale} stale-dim candidates (query dim {}), awaiting refresh re-embed", qv.len()));
     }
     precise.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     precise.into_iter().take(top_n).collect()
@@ -774,7 +784,7 @@ pub(crate) fn warn_dim_minority(rows: &[ChunkRow], i8_mode: bool) {
     let minor = total - major_cnt;
     if minor > 0 {
         log_event("warn", "index", &format!(
-            "0.6.86 W4 维度守卫：库内主流维 {major}，{minor} 行旧维向量不参与向量打分（待 refresh 重嵌）"));
+            "0.6.86 W4 dimension guard: majority dim {major}, {minor} stale-dim vector rows excluded from vector scoring (awaiting refresh re-embed)"));
     }
 }
 
@@ -818,7 +828,7 @@ impl FlatIndex {
         match FlatIndex::try_load(conn, space) {
             Ok(ix) => ix,
             Err((conn, e)) => {
-                log_event("warn", "index", &format!("FlatIndex 装载失败，降级空索引（脏戳=下轮强制重装自愈）: {e}"));
+                log_event("warn", "index", &format!("FlatIndex load failed, degraded to empty index (dirty stamp will force reload on next round): {e}"));
                 FlatIndex::empty(conn)
             }
         }
@@ -969,7 +979,7 @@ impl FlatIndex {
         };
         if stale > 0 && indices.is_none() {
             log_event("warn", "index", &format!(
-                "0.6.86 W4 维度守卫：{} 行向量维≠查询维 {}，本轮向量路跳过（待 refresh 重嵌）",
+                "0.6.86 W4 dimension guard: {} vector rows dim != query dim {}, skipping vector lane this round (awaiting refresh re-embed)",
                 stale, qv.len()));
         }
         lane.sort_by(|a, b| {
@@ -2268,7 +2278,7 @@ pub(crate) fn hybrid_params() -> HybridParams {
             Ok(p) => Some(p),
             Err(e) => {
                 log_event("warn", "search",
-                    &format!("0.6.84 A2: ST_HYBRID_PARAMS 解析失败，检索走缺省参数: {e}"));
+                    &format!("0.6.84 A2: failed to parse ST_HYBRID_PARAMS, using default search params: {e}"));
                 None
             }
         },
@@ -3481,7 +3491,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
     let idx = match flat_for_search(space) {
         Ok(i) => i,
         Err(e) => {
-            log_event("warn", "search", &format!("索引获取失败，检索降级空结果: {e}"));
+            log_event("warn", "search", &format!("index acquisition failed, search degraded to empty: {e}"));
             return (vec![], t);
         }
     };
@@ -3532,7 +3542,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
         // occurred/新鲜度元数据连接打开失败旧实现静默空映射
         //（freshness/H7 时间窗车道无声降级、零观测）——补一条 info 级失败日志
         //（失败才记，稳态零噪声；主检索路不受影响，正文扫描走常驻索引）。
-        log_event("info", "search", "kernel.db 元数据连接打开失败，freshness/H7 时间窗车道本轮降级空映射");
+        log_event("info", "search", "failed to open kernel.db metadata connection, freshness/H7 time-window lane degraded to empty map this round");
     }
     let apply_fresh = mode == "hybrid" && do_fresh;
     // bm25 单路排他开关：hybrid/vector 恒 false（语义见 HybridParams 注释）——
@@ -3591,7 +3601,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
             bm25_lane = Some(lane);
             match erx.recv_timeout(std::time::Duration::from_secs(3)) {
                 Ok(v) => qv_cache = Some(v),
-                Err(_) => log_event("warn", "search", "嵌入车道 3s 未归，本轮向量/实体道降级（bm25 照常）"),
+                Err(_) => log_event("warn", "search", "embed lane timed out after 3s, degrading vector/entity lanes this round (bm25 unaffected)"),
             }
             t.embed_ms += RetrievalTiming::ms(te);
         } else if qv_cache.is_none() {
@@ -3602,7 +3612,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
             qv_cache = embed_query_bounded(query, std::time::Duration::from_secs(3));
             if qv_cache.is_none() {
                 skip_vector_lane = true;
-                log_event("warn", "search", "vector 单路嵌入 3s 未归或线程异常，本轮向量道降级");
+                log_event("warn", "search", "vector single-lane embed timed out after 3s or thread failed, degrading vector lane this round");
             }
             t.embed_ms += RetrievalTiming::ms(te);
         }
@@ -3686,7 +3696,7 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
             match embed_query_bounded(query, std::time::Duration::from_secs(3)) {
                 Some(v) => qv_cache = Some(v),
                 None => log_event("warn", "search",
-                    "实体道嵌入 3s 未归（EMBEDDER 锁占用/线程异常），本轮实体道降级跳过，检索其余车道照常"),
+                    "entity lane embed timed out after 3s (EMBEDDER lock held or thread failed), skipping entity lane this round; other lanes unaffected"),
             }
         }
         t.embed_ms += RetrievalTiming::ms(te);
@@ -3793,9 +3803,9 @@ pub(crate) fn do_hybrid_timed(query: &str, top_n: usize, mode: Option<&str>, spa
     if temporal_on {
         if let Some((ws, we, abs)) = h7_win.as_ref() {
             log_event("info", "search",
-                &format!("H7 时间窗车道启用: 窗口 [{ws} ~ {we}] boost={} penalty=(p0={},p1={},D={},exempt_k={}) 锚型={}",
+                &format!("H7 time-window lane active: window [{ws} ~ {we}] boost={} penalty=(p0={},p1={},D={},exempt_k={}) anchor={}",
                     hp.temporal_boost, hp.temporal_penalty_base, hp.temporal_penalty_grad,
-                    hp.temporal_penalty_span, hp.temporal_penalty_exempt_k, if *abs { "绝对" } else { "相对" }));
+                    hp.temporal_penalty_span, hp.temporal_penalty_exempt_k, if *abs { "abs" } else { "rel" }));
         }
     }
     // proof boost——新鲜度加权之后的第五乘法信号（机制与公式见 h8_proof_boost /
@@ -4142,7 +4152,7 @@ pub(crate) fn do_hybrid_two_hop(query: &str, top_n: usize, mode: Option<&str>, s
     let kconn = match Connection::open(kernel_db()) {
         Ok(c) => c,
         Err(e) => {
-            log_event("info", "search", &format!("二跳第一跳 kernel.db 打开失败，透传第一跳结果: {e}"));
+            log_event("info", "search", &format!("two-hop first-hop kernel.db open failed, passing through first-hop results: {e}"));
             return (out, t);
         }
     };
@@ -4156,7 +4166,7 @@ pub(crate) fn do_hybrid_two_hop(query: &str, top_n: usize, mode: Option<&str>, s
     let mconn = match crate::util::mem_db_raw() {
         Ok(c) => c,
         Err(e) => {
-            log_event("info", "search", &format!("二跳第一跳 memory.db 打开失败，透传第一跳结果: {e}"));
+            log_event("info", "search", &format!("two-hop first-hop memory.db open failed, passing through first-hop results: {e}"));
             return (out, t);
         }
     };
@@ -4186,7 +4196,7 @@ pub(crate) fn do_hybrid_two_hop(query: &str, top_n: usize, mode: Option<&str>, s
     }
     let merged = two_hop_merge_hits(out2, &out, top_n);
     log_event("info", "search",
-        &format!("P0 二跳触发: cov={cov:.2} top1_rrf={top1_rrf:.6} expanded={expanded:?}"));
+        &format!("P0 two-hop triggered: cov={cov:.2} top1_rrf={top1_rrf:.6} expanded={expanded:?}"));
     (merged, t.merge(t2))
 }
 
@@ -5040,10 +5050,10 @@ pub(crate) mod g_live_table_tests {
         // 降级日志落盘锚（本线程 log_event → ST_HOME 下 kernel.log；冲刷后读）
         crate::log::log_flush_wait(5000);
         let log = std::fs::read_to_string(crate::log::log_path_override_get()).unwrap_or_default();
-        assert!(log.contains("实体道嵌入 3s 未归"),
-            "实体道降级 warn 须落盘（含「实体道」「3s」监测锚词）:\n{log}");
-        assert!(log.contains("嵌入车道 3s 未归"),
-            "hybrid 嵌入车道既有降级 warn 须同场落盘:\n{log}");
+        assert!(log.contains("entity lane embed timed out after 3s"),
+            "entity lane degraded warn must be logged:\n{log}");
+        assert!(log.contains("embed lane timed out after 3s"),
+            "hybrid embed lane degraded warn must also be logged:\n{log}");
         drop(wedge); // 仅消 unused 警告语义：线程自灭，绝不 join（join 会白等楔子满 10s）
     }
 
@@ -5173,6 +5183,22 @@ pub(crate) mod g_live_table_tests {
         assert!(toks.contains(&"hotel_supply_rate_config".to_string()));
         let only_stop = bm25_query_tokens("关于的是什么");
         assert!(!only_stop.is_empty(), "stopword-only query should fall back to raw tokens");
+    }
+
+    #[test]
+    fn bm25_query_tokens_filters_english_stopwords_and_preserves_identifiers() {
+        let toks = bm25_query_tokens(
+            "What does FlatIndex do with Cargo.toml and hotel_supply between your nodes?",
+        );
+        for stop in ["what", "does", "with", "and", "between", "your"] {
+            assert!(!toks.iter().any(|t| t == stop), "stopword {stop} should be stripped: {toks:?}");
+        }
+        for ident in ["flatindex", "cargo.toml", "hotel_supply", "nodes"] {
+            assert!(toks.contains(&ident.to_string()), "missing identifier {ident} in {toks:?}");
+        }
+        let only_en_stop = bm25_query_tokens("What could have been there for your");
+        assert!(!only_en_stop.is_empty(), "English stopword-only query should fall back to raw tokens");
+        assert!(only_en_stop.contains(&"what".to_string()));
     }
 
     #[test]

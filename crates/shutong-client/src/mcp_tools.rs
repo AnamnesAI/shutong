@@ -29,73 +29,73 @@ fn bridge_client(timeout_secs: u64) -> &'static reqwest::blocking::Client {
 }
 
 pub const TOOLS: &[(&str, &str, &str)] = &[
-    ("search_work_memory", "POST /api/search", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"检索查询（必填，空串/纯空白 400；模型缺失降级 503）"},"top_n":{"type":"integer","description":"返回条数（缺省 5，钳制 1-100；kind=all 时两车道各至多 top_n，trim 时为总数上限）"},"mode":{"type":"string","enum":["hybrid","vector","bm25","deep"],"description":"检索模式（缺省 hybrid；deep=记忆管道深检索，chunks 车道按 hybrid）"},"kind":{"type":"string","enum":["chunk","memory","all"],"description":"检索面（缺省 chunk=只搜语料块；memory=记忆混合；all=记忆在前语料在后）"},"graph_lanes":{"type":"string","enum":["off"],"description":"关图谱扩展路（缺省开）"},"log":{"type":"boolean","description":"写访问日志（缺省 true；评测确定性传 false）"},"fresh":{"type":"boolean","description":"用 freshness 衰减（缺省 true；评测确定性传 false）"},"deep_rerank":{"type":"boolean","description":"deep 精排（缺省 false）"},"space":{"type":"string","description":"空间过滤（缺省全空间）"},"event_from":{"type":"string","description":"事件窗起点 YYYY-MM-DD"},"event_to":{"type":"string","description":"事件窗终点 YYYY-MM-DD"},"params":{"type":"object","description":"融合参数覆盖（如 lane_k；坏参 400）"},"trim":{"type":"boolean","description":"瘦身模式（缺省 false）：截正文 200 字并带 text_truncated:true；两车道各保底一半名额，余量双向互让——回填对方可占满 top_n；未命中≠库中无关——换关键词或去 trim 复核"},"timing":{"type":"boolean","description":"耗时对象（缺省 false）"},"mrl":{"type":"integer","description":"MRL 截断维实验参数（如 512）"}},"example":{"query":"检索词","top_n":5,"mode":"hybrid","kind":"all"}}"#),
-    ("recall_memory", "GET /api/memories", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间过滤（缺省全空间）"}},"example":{}}"#),
-    ("remember", "POST /api/remember", r#"{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"记忆正文（必填，空串报错；cosine≥0.92 判重拒写 duplicate，重试无用——换措辞或加细节）"},"title":{"type":"string","description":"标题（缺省取正文前 40 字）"},"type":{"type":"string","enum":["fact","decision","lesson","procedure","preference","plan","context"],"description":"记忆类型（缺省 fact）"},"importance":{"type":"number","description":"重要性 0-1（缺省 0.5）"},"event_date":{"type":"string","description":"事件日期 YYYY-MM-DD（事件发生日；缺省不记）"},"valid_until":{"type":"string","description":"有效期至 YYYY-MM-DD（环境事实建议给，到期挂复核票）"},"space":{"type":"string","description":"目标空间（身份作用域内注入授权空间）"},"author":{"type":"string","description":"作者归因覆盖（声明性；缺省=通道身份，响应回显生效 owner）"},"source_kind":{"type":"string","enum":["human_explicit","agent_experience","tool_trace","llm_inferred"],"description":"来源信任层（缺省空=中性；human_explicit 最高，llm_inferred 最低）"}},"example":{"content":"结论文本","title":"标题","type":"fact","importance":0.5,"event_date":"2026-10-11"}}"#),
+    ("search_work_memory", "POST /api/search", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"Query (required; blank->400; no model->503)"},"top_n":{"type":"integer","description":"Count (default 5, 1-100; kind=all per lane, trim total)"},"mode":{"type":"string","enum":["hybrid","vector","bm25","deep"],"description":"Mode (default hybrid; deep=deep memory, chunks hybrid)"},"kind":{"type":"string","enum":["chunk","memory","all"],"description":"Target (default chunk; memory; all=memory then chunk)"},"graph_lanes":{"type":"string","enum":["off"],"description":"Disable graph lanes (on by default)"},"log":{"type":"boolean","description":"Log access (default true; false for eval)"},"fresh":{"type":"boolean","description":"Freshness decay (default true; false for eval)"},"deep_rerank":{"type":"boolean","description":"Deep rerank (default false)"},"space":{"type":"string","description":"Space filter (default all)"},"event_from":{"type":"string","description":"Event start YYYY-MM-DD"},"event_to":{"type":"string","description":"Event end YYYY-MM-DD"},"params":{"type":"object","description":"Fusion overrides (e.g. lane_k; invalid->400)"},"trim":{"type":"boolean","description":"Trim (default false): 200-char text + text_truncated:true; half quota/lane with bidirectional backfill to fill top_n; retry untrimmed on miss"},"timing":{"type":"boolean","description":"Timing info (default false)"},"mrl":{"type":"integer","description":"MRL dim (e.g. 512)"}},"example":{"query":"检索词","top_n":5,"mode":"hybrid","kind":"all"}}"#),
+    ("recall_memory", "GET /api/memories", r#"{"type":"object","properties":{"space":{"type":"string","description":"Space filter (default all spaces)"}},"example":{}}"#),
+    ("remember", "POST /api/remember", r#"{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"Memory content (required; cosine>=0.92 rejects duplicate)"},"title":{"type":"string","description":"Title (default first 40 chars)"},"type":{"type":"string","enum":["fact","decision","lesson","procedure","preference","plan","context"],"description":"Type (default fact)"},"importance":{"type":"number","description":"Importance 0-1 (default 0.5)"},"event_date":{"type":"string","description":"Event date YYYY-MM-DD"},"valid_until":{"type":"string","description":"Valid until YYYY-MM-DD (flags review on expiry)"},"space":{"type":"string","description":"Target space (scoped injection)"},"author":{"type":"string","description":"Author attribution override (default channel; echoes effective owner)"},"source_kind":{"type":"string","enum":["human_explicit","agent_experience","tool_trace","llm_inferred"],"description":"Trust tier (default neutral; human_explicit>llm_inferred)"}},"example":{"content":"结论文本","title":"标题","type":"fact","importance":0.5,"event_date":"2026-10-11"}}"#),
     // C2 走查 F1 同步：title 描述声明 kb:true 必填门槛（内核 handler 已前置守卫）
     // 补 space 参数透传——身份作用域内分发层注入授权
     // 空间（缺省注入首个授权空间，非 default 硬编码），新卷 chunks.space_id 落注入
     // 空间；kb 覆写路径先例卷空间不在授权集则拒。root/直连不带 space=default 行为不变。
-    ("add_document", "POST /api/add_document", r#"{"type":"object","required":["content"],"properties":{"title":{"type":"string","description":"文档标题（kb:true 时必填=稳定文件名锚点）"},"content":{"type":"string","description":"文档正文（必填，空串报错；入库前脱敏）"},"type":{"type":"string","description":"类型标签（缺省 design）"},"kb":{"type":"boolean","description":"知识库模式：type=lib、稳定文件名、同名覆写更新"},"parent":{"type":"string","description":"母卷文件名：登记增补关系（child=本文档）；失败不阻断，回执 parent_registered"},"space":{"type":"string","description":"目标空间（注入授权空间；kb 覆写先例卷空间不在授权集则拒）"}},"example":{"title":"设计文档","content":"正文","type":"design"}}"#),
-    ("list_pending_memories", "GET /api/pending", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间过滤（缺省全空间；上限 20）"}},"example":{}}"#),
-    ("resolve_pending_memory", "POST /api/pending_resolve", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"待确认条目 id（不存在报 not found）"},"accept":{"type":"boolean","description":"true=转正入库；缺省拒绝"}},"example":{"id":"待确认id","accept":true}}"#),
+    ("add_document", "POST /api/add_document", r#"{"type":"object","required":["content"],"properties":{"title":{"type":"string","description":"Title (required if kb:true)"},"content":{"type":"string","description":"Body (required; redacted)"},"type":{"type":"string","description":"Type tag (default design)"},"kb":{"type":"boolean","description":"KB mode: type=lib, overwrites by title"},"parent":{"type":"string","description":"Parent filename for supplement (returns parent_registered)"},"space":{"type":"string","description":"Target space (scoped; kb rejects unauthorized space)"}},"example":{"title":"设计文档","content":"正文","type":"design"}}"#),
+    ("list_pending_memories", "GET /api/pending", r#"{"type":"object","properties":{"space":{"type":"string","description":"Space filter (default all spaces; limit 20)"}},"example":{}}"#),
+    ("resolve_pending_memory", "POST /api/pending_resolve", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Pending item id (returns not found if missing)"},"accept":{"type":"boolean","description":"true=promote to memory; default false=reject"}},"example":{"id":"待确认id","accept":true}}"#),
     // S3-2：top_n 钳制 1-100—— 票已在本树落地（api_native.rs graph_search
     // top_n.clamp(1,100)，同 search_api 先例），按实况声明；query 空→400 亦 S4 所加。
     // G 语料支撑自 kernel.db chunks 活表实时检索（原「快照缺失
     // 503 指引 /api/search」声明随快照门退役移除——F 收口曾按 C1 走查④补入，此处翻案）。
-    ("graph_search", "POST /api/graph_search", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"查询文本（实体语义命中名拼检索，取支撑语料块；模型缺失降级 503）"},"top_n":{"type":"integer","description":"条数（缺省 4，钳制 1-100）"}},"example":{"query":"实体或主题","top_n":3}}"#),
+    ("graph_search", "POST /api/graph_search", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"Query text (entity semantic+name search for supporting chunks; missing model degrades to 503)"},"top_n":{"type":"integer","description":"Result count (default 4, clamped 1-100)"}},"example":{"query":"实体或主题","top_n":3}}"#),
     // 会话写入落库空间透传——身份作用域内 dispatch 注入
     // space（缺省=首个授权空间，显式经 space_gate 校验白名单）+ scope_spaces 授权集，
     // 端点 session_write_space 消费落 chunks.space_id（原落列缺省 default）；root/
     // 直连不带 space=default 行为不变。upload_session 保持 READONLY_POST（viewer
     // 会话回流=写自己空间， 语义保留）。
-    ("upload_session", "POST /api/session_upload", r#"{"type":"object","required":["messages"],"properties":{"tool":{"type":"string","description":"来源工具名（缺省 custom）"},"messages":{"type":"array","items":{"type":"object","properties":{"role":{"type":"string"},"content":{"type":"string"}}},"description":"消息数组 [{role,content}]（必填，空数组报错）"},"metadata":{"type":"object","description":"会话元数据（session_id 缺省自动生成）"},"space":{"type":"string","description":"目标空间（注入授权空间）"},"cwd":{"type":"string","description":"工作目录（未指定 space 时按路由选空间）"}},"example":{"tool":"zcode","messages":[{"role":"user","content":"消息"}]}}"#),
+    ("upload_session", "POST /api/session_upload", r#"{"type":"object","required":["messages"],"properties":{"tool":{"type":"string","description":"Source tool (default custom)"},"messages":{"type":"array","items":{"type":"object","properties":{"role":{"type":"string"},"content":{"type":"string"}}},"description":"Messages [{role,content}] (required, non-empty)"},"metadata":{"type":"object","description":"Session metadata (auto session_id)"},"space":{"type":"string","description":"Target space (scoped)"},"cwd":{"type":"string","description":"Working directory (routes space if space omitted)"}},"example":{"tool":"zcode","messages":[{"role":"user","content":"消息"}]}}"#),
     // 内核 POST /api/doc_supplement（增补篇登记/解除）——child 为 parent 母卷的
     // 增补篇（语料面写操作，空间一致性由端点内 register 校验 chunks.space_id 把关）
-    ("doc_link_supplement", "POST /api/doc_supplement", r#"{"type":"object","required":["action","child"],"properties":{"action":{"type":"string","enum":["register","unregister"],"description":"register=登记增补（双方须 type=lib 卷）；unregister=解除"},"child":{"type":"string","description":"增补篇文件名"},"parent":{"type":"string","description":"母卷文件名（register 必填）"},"note":{"type":"string","description":"备注"}},"example":{"action":"register","child":"2026-10-18-manual-note-x-a1b2c3d4.md","parent":"02-核心表结构与数据模型.md","note":"核心数据模型增补"}}"#),
+    ("doc_link_supplement", "POST /api/doc_supplement", r#"{"type":"object","required":["action","child"],"properties":{"action":{"type":"string","enum":["register","unregister"],"description":"register=link supplement (both must be type=lib); unregister=unlink"},"child":{"type":"string","description":"Supplement filename"},"parent":{"type":"string","description":"Parent filename (required for register)"},"note":{"type":"string","description":"Optional note"}},"example":{"action":"register","child":"2026-10-18-manual-note-x-a1b2c3d4.md","parent":"02-核心表结构与数据模型.md","note":"核心数据模型增补"}}"#),
     // POST /api/write_document——仅 chunks.type='lib'
     // 知识库文档（手写成品，团队知识库 24 卷等）放行全量覆写；lib 判型在内核端点
     // （write_document_core：非 lib 拒「会话语料不可改」），frontmatter 端点自动维护。
-    ("write_document", "POST /api/write_document", r#"{"type":"object","required":["file","content"],"properties":{"file":{"type":"string","description":"知识库文档文件名（type=lib；文件名可用 fs_find(find) 查询）"},"content":{"type":"string","description":"新正文全文（Markdown）"}},"example":{"file":"lib-xx.md","content":"修订后的新正文全文…"}}"#),
-    ("scan_sessions", "GET /api/session_scan", r#"{"type":"object","properties":{"tool":{"type":"string","enum":["all","zcode","claude_code","openclaw","codex"],"description":"扫描的会话目录（缺省 all）"},"limit":{"type":"integer","description":"条数（缺省 10，按 mtime）"}},"example":{"tool":"all","limit":10}}"#),
-    ("import_session", "POST /api/session_import", r#"{"type":"object","required":["file"],"properties":{"file":{"type":"string","description":"会话文件路径（必填；不存在报错）"},"tool":{"type":"string","enum":["zcode","codex","custom"],"description":"解析器（zcode=model-io；codex=rollout；缺省 custom）"},"space":{"type":"string","description":"目标空间（注入授权空间）"}},"example":{"file":"/path/to/session.jsonl","tool":"zcode"}}"#),
-    ("improve_memory", "POST /api/improve", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"记忆 id（不存在报 not found）"},"rating":{"type":"integer","description":"1=有益；-1=无用；缺省 0=仅记反馈"},"feedback":{"type":"string","description":"反馈文本（过时关键词触发矛盾判定）"}},"example":{"id":"记忆id","rating":1,"feedback":"有帮助"}}"#),
-    ("recall_with_evidence", "GET /api/recall_evidence", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"查询文本（必填，空串报错；模型缺失降级 503）"},"top_n":{"type":"integer","description":"条数（缺省 3）"}},"example":{"query":"查询词","top_n":3}}"#),
-    ("forget_stale_memories", "POST /api/forget", r#"{"type":"object","properties":{"dry_run":{"type":"boolean","description":"true=只出清理计划不执行（缺省 true）"},"execute":{"type":"boolean","description":"true=执行归档（须 dry_run=false；决策/偏好/计划/流程/教训等保护类型不自动删）"}},"example":{"dry_run":true,"execute":false}}"#),
-    ("list_flags", "GET /api/flags", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间过滤（缺省全空间；仅 open，上限 30）"}},"example":{}}"#),
-    ("resolve_flag", "POST /api/flag_resolve", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"flag id（缺 id 报错）"},"action":{"type":"string","enum":["resolved","ignored"],"description":"处置动作（缺省 resolved）"}},"example":{"id":"flag id","action":"resolved"}}"#),
+    ("write_document", "POST /api/write_document", r#"{"type":"object","required":["file","content"],"properties":{"file":{"type":"string","description":"KB document filename (type=lib; query filenames via fs_find(find))"},"content":{"type":"string","description":"Full new Markdown body"}},"example":{"file":"lib-xx.md","content":"修订后的新正文全文…"}}"#),
+    ("scan_sessions", "GET /api/session_scan", r#"{"type":"object","properties":{"tool":{"type":"string","enum":["all","zcode","claude_code","openclaw","codex"],"description":"Session directory to scan (default all)"},"limit":{"type":"integer","description":"Max results (default 10, sorted by mtime)"}},"example":{"tool":"all","limit":10}}"#),
+    ("import_session", "POST /api/session_import", r#"{"type":"object","required":["file"],"properties":{"file":{"type":"string","description":"Session file path (required; errors if missing)"},"tool":{"type":"string","enum":["zcode","codex","custom"],"description":"Parser (zcode=model-io; codex=rollout; default custom)"},"space":{"type":"string","description":"Target space (injected with authorized space)"}},"example":{"file":"/path/to/session.jsonl","tool":"zcode"}}"#),
+    ("improve_memory", "POST /api/improve", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Memory id (returns not found if missing)"},"rating":{"type":"integer","description":"1=helpful; -1=unhelpful; default 0=feedback only"},"feedback":{"type":"string","description":"Feedback text (outdated keywords trigger contradiction check)"}},"example":{"id":"记忆id","rating":1,"feedback":"有帮助"}}"#),
+    ("recall_with_evidence", "GET /api/recall_evidence", r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"Query text (required; empty errors; missing model degrades to 503)"},"top_n":{"type":"integer","description":"Result count (default 3)"}},"example":{"query":"查询词","top_n":3}}"#),
+    ("forget_stale_memories", "POST /api/forget", r#"{"type":"object","properties":{"dry_run":{"type":"boolean","description":"true=preview cleanup plan only (default true)"},"execute":{"type":"boolean","description":"true=archive candidates (requires dry_run=false; protected types like decision/preference/plan/procedure/lesson are skipped)"}},"example":{"dry_run":true,"execute":false}}"#),
+    ("list_flags", "GET /api/flags", r#"{"type":"object","properties":{"space":{"type":"string","description":"Space filter (default all spaces; open flags only, limit 30)"}},"example":{}}"#),
+    ("resolve_flag", "POST /api/flag_resolve", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Flag id (required)"},"action":{"type":"string","enum":["resolved","ignored"],"description":"Resolution action (default resolved)"}},"example":{"id":"flag id","action":"resolved"}}"#),
     ("list_crystals", "GET /api/crystals", r#"{"type":"object","properties":{},"example":{}}"#),
     ("get_briefing", "GET /api/briefing", r#"{"type":"object","properties":{},"example":{}}"#),
     ("related_entities", "GET /api/graph_bridges", r#"{"type":"object","properties":{},"example":{}}"#),
     ("wiki_list", "GET /api/wiki_list", r#"{"type":"object","properties":{},"example":{}}"#),
-    ("wiki_read", "POST /api/wiki_read", r#"{"type":"object","required":["entity"],"properties":{"entity":{"type":"string","description":"实体名（含 / 或 .. 拒绝；未命中返回 found:false+hint）"}},"example":{"entity":"实体名"}}"#),
+    ("wiki_read", "POST /api/wiki_read", r#"{"type":"object","required":["entity"],"properties":{"entity":{"type":"string","description":"Entity name (rejects / or ..; returns found:false+hint if missing)"}},"example":{"entity":"实体名"}}"#),
     // wiki gen 上 MCP 工具面——POST /api/wiki_gen
     //（LLM 生成实体 wiki 页，落内核主机 wiki/{entity}.md；st-cli wiki gen 远端通道
     // 同款映射）。已存在页 cached:true 短路/force 重生的判定在内核端点。
-    ("wiki_gen", "POST /api/wiki_gen", r#"{"type":"object","required":["entity"],"properties":{"entity":{"type":"string","description":"实体名（不得含 / 与 ..）"},"force":{"type":"boolean","description":"true=已存在页也强制重生（缺省 false：已存在返回 cached）"}},"example":{"entity":"实体名","force":true}}"#),
+    ("wiki_gen", "POST /api/wiki_gen", r#"{"type":"object","required":["entity"],"properties":{"entity":{"type":"string","description":"Entity name (no / or ..)"},"force":{"type":"boolean","description":"true=force regenerate even if cached (default false=return cached)"}},"example":{"entity":"实体名","force":true}}"#),
     // C6 同wiki topics 上 MCP 工具面——GET /api/v2/wiki/topics（主题投影清单，
     // 无参；st-cli wiki topics 同端点。--rebuild 重建分支是 POST 写面，未挂工具）。
     ("wiki_topics", "GET /api/v2/wiki/topics", r#"{"type":"object","properties":{},"example":{}}"#),
     ("queue_status", "GET /api/queue_status", r#"{"type":"object","properties":{},"example":{}}"#),
-    ("queue_add", "POST /api/queue/add", r#"{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["ingest","entities_rebuild","memory_health","crystal","followup_scan","graph_index","import_inbox","source_distill","refresh_kernel","daily_briefing","insights","wiki_auto","wiki_roll","review_detect","review_auto","chunks_dedup"],"description":"任务类型（未知值报错并列出可选集）"},"args":{"type":"array","items":{"type":"string","enum":["--backlog","--dry-run","--report","--execute","--vacuum"]},"description":"按类型的旗标（--dry-run 类零写入；--execute 真执行）"}},"example":{"kind":"chunks_dedup","args":["--dry-run"]}}"#),
+    ("queue_add", "POST /api/queue/add", r#"{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["ingest","entities_rebuild","memory_health","crystal","followup_scan","graph_index","import_inbox","source_distill","refresh_kernel","daily_briefing","insights","wiki_auto","wiki_roll","review_detect","review_auto","chunks_dedup"],"description":"Job kind (unknown value errors with valid options)"},"args":{"type":"array","items":{"type":"string","enum":["--backlog","--dry-run","--report","--execute","--vacuum"]},"description":"Kind-specific flags (--dry-run is read-only; --execute mutates)"}},"example":{"kind":"chunks_dedup","args":["--dry-run"]}}"#),
     ("queue_jobs", "GET /api/queue", r#"{"type":"object","properties":{},"example":{}}"#),
     ("evolve_chain", "GET /api/memory_graph", r#"{"type":"object","properties":{},"example":{}}"#),
-    ("adjudicate", "POST /api/adjudicate", r#"{"type":"object","required":["mem_a","mem_b","action","note"],"properties":{"mem_a":{"type":"string","description":"记忆 A id"},"mem_b":{"type":"string","description":"记忆 B id（不得与 A 相同；须同空间）"},"action":{"type":"string","enum":["keep_memory","keep_both_linked","mark_unrelated"],"description":"审裁动作"},"note":{"type":"string","description":"审裁理由（必填非空）"},"keep":{"type":"string","description":"action=keep_memory 时必填：保留方 id"}},"example":{"mem_a":"id_a","mem_b":"id_b","action":"keep_memory","note":"理由","keep":"id_a"}}"#),
-    ("entity_search", "GET /api/graph", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间过滤（缺省全库；实体 top 60+边 top 200）"}},"example":{}}"#),
+    ("adjudicate", "POST /api/adjudicate", r#"{"type":"object","required":["mem_a","mem_b","action","note"],"properties":{"mem_a":{"type":"string","description":"Memory A id"},"mem_b":{"type":"string","description":"Memory B id (must differ from A and share space)"},"action":{"type":"string","enum":["keep_memory","keep_both_linked","mark_unrelated"],"description":"Adjudication action"},"note":{"type":"string","description":"Adjudication rationale (required non-empty)"},"keep":{"type":"string","description":"Id to keep (required when action=keep_memory)"}},"example":{"mem_a":"id_a","mem_b":"id_b","action":"keep_memory","note":"理由","keep":"id_a"}}"#),
+    ("entity_search", "GET /api/graph", r#"{"type":"object","properties":{"space":{"type":"string","description":"Space filter (default all; top 60 entities + top 200 edges)"}},"example":{}}"#),
     ("topics_list", "GET /api/graph_insight_hist", r#"{"type":"object","properties":{},"example":{}}"#),
-    ("memory_link", "POST /api/memory_link", r#"{"type":"object","required":["src","dst","relation"],"properties":{"src":{"type":"string","description":"源记忆 id"},"dst":{"type":"string","description":"目标记忆 id（须存在）"},"relation":{"type":"string","enum":["supports","challenges","same_topic","depends_on","generalizes","example_of","enriches","confirms"],"description":"关系类型"},"confidence":{"type":"number","description":"置信度 0-1（缺省 1.0）"}},"example":{"src":"id_src","dst":"id_dst","relation":"supports"}}"#),
+    ("memory_link", "POST /api/memory_link", r#"{"type":"object","required":["src","dst","relation"],"properties":{"src":{"type":"string","description":"Source memory id"},"dst":{"type":"string","description":"Target memory id (must exist)"},"relation":{"type":"string","enum":["supports","challenges","same_topic","depends_on","generalizes","example_of","enriches","confirms"],"description":"Relation type"},"confidence":{"type":"number","description":"Confidence 0-1 (default 1.0)"}},"example":{"src":"id_src","dst":"id_dst","relation":"supports"}}"#),
     ("kg_stats", "GET /api/stats", r#"{"type":"object","properties":{},"example":{}}"#),
     ("follow_up", "GET /api/follow_ups", r#"{"type":"object","properties":{},"example":{}}"#),
     ("skill_report", "GET /api/skill_list", r#"{"type":"object","properties":{},"example":{}}"#),
-    ("artifact_create", "POST /api/artifact_save", r#"{"type":"object","required":["title"],"properties":{"title":{"type":"string","description":"产物标题（必填非空）"},"kind":{"type":"string","description":"类型（缺省 note）"},"content_md":{"type":"string","description":"正文 markdown"},"source_refs":{"type":"array","items":{"type":"string"},"description":"出处引用清单"}},"example":{"title":"标题","kind":"note","content_md":"正文"}}"#),
-    ("artifact_update", "POST /api/artifact_save", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"产物 id（不存在报错；写新版本）"},"title":{"type":"string","description":"新标题（缺省沿用）"},"content_md":{"type":"string","description":"新正文（缺省空串；仅改标题不带正文会把正文置空）"},"source_refs":{"type":"array","items":{"type":"string"},"description":"出处引用清单"}},"example":{"id":"art_xxx","content_md":"新正文"}}"#),
-    ("session_search", "GET /api/session_scan", r#"{"type":"object","properties":{"tool":{"type":"string","enum":["all","zcode","claude_code","openclaw","codex"],"description":"扫描的会话目录（缺省 all）"},"limit":{"type":"integer","description":"条数（缺省 10，按 mtime）"}},"example":{"tool":"all","limit":10}}"#),
+    ("artifact_create", "POST /api/artifact_save", r#"{"type":"object","required":["title"],"properties":{"title":{"type":"string","description":"Artifact title (required non-empty)"},"kind":{"type":"string","description":"Artifact kind (default note)"},"content_md":{"type":"string","description":"Markdown body"},"source_refs":{"type":"array","items":{"type":"string"},"description":"Source reference list"}},"example":{"title":"标题","kind":"note","content_md":"正文"}}"#),
+    ("artifact_update", "POST /api/artifact_save", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Artifact id (errors if missing; writes new version)"},"title":{"type":"string","description":"New title (keeps existing if omitted)"},"content_md":{"type":"string","description":"New body (defaults to empty string; omitting clears body)"},"source_refs":{"type":"array","items":{"type":"string"},"description":"Source reference list"}},"example":{"id":"art_xxx","content_md":"新正文"}}"#),
+    ("session_search", "GET /api/session_scan", r#"{"type":"object","properties":{"tool":{"type":"string","enum":["all","zcode","claude_code","openclaw","codex"],"description":"Session directory to scan (default all)"},"limit":{"type":"integer","description":"Max results (default 10, sorted by mtime)"}},"example":{"tool":"all","limit":10}}"#),
     ("ontology_read", "GET /api/ontology", r#"{"type":"object","properties":{},"example":{}}"#),
     // T10语义修直：旧名 tags_list 谎称标签表——端点 GET /api/memories
     // 实为记忆列表（importance+rowid 倒序、LIMIT 50 硬编码、limit 参数不生效），
     // 内核无独立标签表查询端点。改名 memories_recent 如实声明，schema 去掉不生效的
     // limit、只留真实支持的 space 过滤。
-    ("memories_recent", "GET /api/memories", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间过滤（缺省全空间）"}},"example":{"space":"default"}}"#),
+    ("memories_recent", "GET /api/memories", r#"{"type":"object","properties":{"space":{"type":"string","description":"Space filter (default all spaces)"}},"example":{"space":"default"}}"#),
     ("artifacts_list", "GET /api/artifacts", r#"{"type":"object","properties":{},"example":{}}"#),
     ("adjudicate_plans", "GET /api/adjudicate_plans", r#"{"type":"object","properties":{},"example":{}}"#),
     // 审裁执行段上 MCP 工具面——此前 /api/adjudicate_apply
@@ -106,18 +106,18 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     //（两段式第一段恰恰要省略它）；②id 语义如实声明（=本工具预览响应带回的 flag
     // 票据 id，非 adjudication_plans 的 plan_xxx）；③描述区分两套 plan 体系（防下一
     // 个调用方把 plan_xxx 打进本工具——本工具查 flags 表，plan_xxx 必报「不存在」）。
-    ("adjudicate_apply", "POST /api/v2/review/act", r#"{"type":"object","required":["id","action"],"properties":{"id":{"type":"string","description":"flag 票据 id（=本工具预览原样带回——非 adjudication_plans 的 plan_xxx，那套走 /api/adjudicate_apply 端点）"},"action":{"type":"string","description":"预览返回的合法动作（keep_newer/keep_older/merge 等；错误响应会列合法集）"},"confirm_plan_id":{"type":"string","description":"两段式第二段才带：先预览取 plan- 票 id 原样带回重发；票当日有效，数据变动即失效"},"kind":{"type":"string","description":"固定传 flag"}},"example":{"id":"evt-dup-xxx","action":"keep_newer","confirm_plan_id":"plan-0000000000000000","kind":"flag"}}"#),
+    ("adjudicate_apply", "POST /api/v2/review/act", r#"{"type":"object","required":["id","action"],"properties":{"id":{"type":"string","description":"Flag ticket id from preview (not adjudication_plans plan_xxx, which uses /api/adjudicate_apply endpoint)"},"action":{"type":"string","description":"Valid action returned by preview (keep_newer/keep_older/merge; error lists valid set)"},"confirm_plan_id":{"type":"string","description":"Step 2 only: pass plan- token from preview; valid today, invalidated on data change"},"kind":{"type":"string","description":"Pass fixed value flag"}},"example":{"id":"evt-dup-xxx","action":"keep_newer","confirm_plan_id":"plan-0000000000000000","kind":"flag"}}"#),
     // schema 补 space 声明（移 SCOPED 的注入前提——
     // 身份作用域内注入授权空间，pending 与 auto 转正均落该空间）
-    ("extract_memories", "POST /api/extract_memories", r#"{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"待萃取文本（必填，空串报错；分流 auto/pending，同文候选按指纹表抑制）"},"doc_type":{"type":"string","description":"类型标签（缺省 design）"},"source_ref":{"type":"string","description":"出处引用（入审计流水）"},"space":{"type":"string","description":"目标空间（注入授权空间）"}},"example":{"content":"文本","doc_type":"design","source_ref":"file.md"}}"#),
+    ("extract_memories", "POST /api/extract_memories", r#"{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"Text to extract (required; empty errors; routes auto/pending with fingerprint dedup)"},"doc_type":{"type":"string","description":"Type tag (default design)"},"source_ref":{"type":"string","description":"Source reference (recorded in audit log)"},"space":{"type":"string","description":"Target space (injected with authorized space)"}},"example":{"content":"文本","doc_type":"design","source_ref":"file.md"}}"#),
     // S3-1：text 补两管道 LLM 消耗差异（缺省=召回 top3 后逐条候选记忆调
     // LLM 判定、消耗配额；句级 sentences=true 单次 LLM 更省）；sentences 补响应形状
     // 差异声明（缺省=数组逐条裁定，句级={sentences,counts,verdict}）。
-    ("claims_check", "POST /api/claims_check", r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"主张文本（必填，空串报错；缺省管道逐条候选记忆调 LLM 判定，消耗配额；句级单次 LLM 更省）"},"sentences":{"type":"boolean","description":"句级管道（缺省 false）；缺省=数组逐条裁定，句级={sentences,counts,verdict}"},"llm":{"type":"boolean","description":"句级用 LLM 判定（缺省 false）"},"space":{"type":"string","description":"候选记忆空间过滤（两条管道均支持 space）"}},"example":{"text":"主张文本","sentences":true}}"#),
-    ("memory_relation_suggest", "POST /api/v2/links/suggest", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"记忆 id（须有向量镜像，否则报记忆不存在）"},"top":{"type":"integer","description":"建议条数（缺省 3，钳 1-10）"}},"example":{"id":"记忆id","top":3}}"#),
-    ("ingest_corpus", "POST /api/ingest", r#"{"type":"object","properties":{"dir":{"type":"string","description":"摄取目录路径（缺省 inbox；目录不存在报错）"}},"example":{"dir":"inbox"}}"#),
-    ("fs_find", "GET /api/v2/fs", r#"{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":["ls","cat","grep","recall","find"],"description":"ls/cat=读写路径；grep/recall=查询；find=按类型/日期过滤"},"path":{"type":"string","description":"ls/cat 的记忆树路径，如 /memories/{id}"},"q":{"type":"string","description":"grep/recall 查询词（必填；recall=结构化子串检索）"},"limit":{"type":"integer","description":"条数（缺省 20，钳 1-50）"},"type":{"type":"string","enum":["memory","crystal","entity"],"description":"类型过滤（entity 须配 mentions）"},"label":{"type":"string","description":"过滤词（按类型匹配标签/标题）"},"since":{"type":"string","description":"起始 YYYY-MM-DD"},"until":{"type":"string","description":"截止 YYYY-MM-DD"},"mentions":{"type":"string","description":"提及过滤（type=entity 必填）"},"prefix":{"type":"string","description":"find 字面量前缀过滤（按空间/标题/实体名匹配，% 与 _ 按字面转义）"}},"example":{"op":"find","type":"memory","label":"","since":"2026-09-01","limit":20}}"#),
-    ("fs_write", "POST /api/v2/fs", r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"白名单路径 /memories/{id}（写闸默认关，须 ST_FS_WRITE=1 开启）"},"body":{"type":"string","description":"新正文（body/title/labels 至少一项）"},"title":{"type":"string","description":"新标题（缺省沿用）"},"labels":{"type":"string","description":"新标签（缺省沿用）"}},"example":{"path":"/memories/{id}","body":"新正文","title":"标题","labels":"标签"}}"#),
+    ("claims_check", "POST /api/claims_check", r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Claim text (required; empty errors; default pipeline calls LLM per candidate memory using quota; sentences=true uses single LLM call)"},"sentences":{"type":"boolean","description":"Sentence pipeline (default false); default=per-claim array, sentences=true returns {sentences,counts,verdict}"},"llm":{"type":"boolean","description":"Use LLM in sentence mode (default false)"},"space":{"type":"string","description":"Candidate memory space filter (both pipelines support space)"}},"example":{"text":"主张文本","sentences":true}}"#),
+    ("memory_relation_suggest", "POST /api/v2/links/suggest", r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Memory id (must have vector mirror, else not found)"},"top":{"type":"integer","description":"Suggestion count (default 3, clamped 1-10)"}},"example":{"id":"记忆id","top":3}}"#),
+    ("ingest_corpus", "POST /api/ingest", r#"{"type":"object","properties":{"dir":{"type":"string","description":"Corpus directory path (default inbox; errors if missing)"}},"example":{"dir":"inbox"}}"#),
+    ("fs_find", "GET /api/v2/fs", r#"{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":["ls","cat","grep","recall","find"],"description":"ls/cat=read path; grep/recall=search; find=filter"},"path":{"type":"string","description":"Tree path for ls/cat, e.g. /memories/{id}"},"q":{"type":"string","description":"Query for grep/recall (required; recall=structured substring)"},"limit":{"type":"integer","description":"Count (default 20, 1-50)"},"type":{"type":"string","enum":["memory","crystal","entity"],"description":"Type filter (entity requires mentions)"},"label":{"type":"string","description":"Label/title filter"},"since":{"type":"string","description":"Start YYYY-MM-DD"},"until":{"type":"string","description":"End YYYY-MM-DD"},"mentions":{"type":"string","description":"Mention filter (required if type=entity)"},"prefix":{"type":"string","description":"Literal prefix for find (% and _ escaped)"}},"example":{"op":"find","type":"memory","label":"","since":"2026-09-01","limit":20}}"#),
+    ("fs_write", "POST /api/v2/fs", r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"Allowlisted path /memories/{id} (disabled by default; requires ST_FS_WRITE=1)"},"body":{"type":"string","description":"New body (at least one of body/title/labels required)"},"title":{"type":"string","description":"New title (keeps existing if omitted)"},"labels":{"type":"string","description":"New labels (keeps existing if omitted)"}},"example":{"path":"/memories/{id}","body":"新正文","title":"标题","labels":"标签"}}"#),
     // 远端 SessionStart 钩子上下文通道（GET → viewer 只读自动放行）。
     // （审计 ）：space 缺省如实声明 default（端点 缺省即 default 非「全空间」，
     // 身份作用域注入首个授权空间）；agent_id 显形（端点 Query 消费，按 agent 档案过滤——
@@ -127,15 +127,15 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     //（全局简报文件/洞察/待处理标记不可见）；agent_id 在身份作用域内被剥离。
     // cwd 显形——钩子 SessionStart 的同款参数（命中路由表
     // 时追加该空间的规则；cwd 只作匹配输入不落库不写日志）。
-    ("context_bundle", "GET /api/v2/context/bundle", r#"{"type":"object","properties":{"space":{"type":"string","description":"空间（缺省 default；注入首个授权空间）"},"agent_id":{"type":"string","description":"按 agent 档案过滤（仅 root/直连生效；身份作用域内剥离）"},"cwd":{"type":"string","description":"工作目录；命中路由表时追加该空间的规则"}},"example":{}}"#),
+    ("context_bundle", "GET /api/v2/context/bundle", r#"{"type":"object","properties":{"space":{"type":"string","description":"Space (default default; injects first authorized space when scoped)"},"agent_id":{"type":"string","description":"Filter by agent profile (root/local only; stripped when scoped)"},"cwd":{"type":"string","description":"Working directory; appends routed space rules when matched"}},"example":{}}"#),
     // pack 身份语义同步声明（规则栈仅 space 层/全局技能省略/图谱按授权空间过滤）
-    ("context_pack", "POST /api/v2/context/pack", r#"{"type":"object","properties":{"query":{"type":"string","description":"自然语言查询（query/diff_text/ticket 至少一项非空）"},"diff_text":{"type":"string","description":"diff 文本（至少一项非空）"},"ticket":{"type":"string","description":"工单号（至少一项非空）"},"depth":{"type":"integer","description":"上下文深度（缺省 2，钳制 1-5）"},"space":{"type":"string","description":"空间（注入/校验授权空间）"}},"example":{"query":"查询","diff_text":"diff","ticket":"TICKET-1001","depth":2}}"#),
+    ("context_pack", "POST /api/v2/context/pack", r#"{"type":"object","properties":{"query":{"type":"string","description":"Natural language query (at least one of query/diff_text/ticket required)"},"diff_text":{"type":"string","description":"Diff text (at least one required)"},"ticket":{"type":"string","description":"Ticket id (at least one required)"},"depth":{"type":"integer","description":"Context depth (default 2, clamped 1-5)"},"space":{"type":"string","description":"Space (injected/validated against authorized spaces)"}},"example":{"query":"查询","diff_text":"diff","ticket":"TICKET-1001","depth":2}}"#),
     // 变更→影响面——从 diff 抽代码锚点（类名/方法名/表名），反查
     // 引用了被改代码的现行记忆与规则；open=true 给命中记忆挂 impact 复核票。diff 正文只作
     // 锚点抽取输入，绝不落库（票里只有记忆 id、工单号、锚点）。SCOPED：命中按授权空间过滤。
-    ("impact_scan", "POST /api/v2/impact/scan", r#"{"type":"object","properties":{"diff_text":{"type":"string","description":"变更文本（与 ticket/anchors 至少一项非空；只用于抽代码锚点，绝不落库）"},"ticket":{"type":"string","description":"工单号（写进复核票原因）"},"anchors":{"type":"array","items":{"type":"string"},"description":"显式代码锚点（类名/方法名/表名）；非空时优先于自动抽取"},"open":{"type":"boolean","description":"true=给命中记忆挂 impact 复核票（缺省 false 只看不挂）"},"limit":{"type":"integer","description":"记忆命中上限（缺省 20，钳 1-100）"}},"example":{"diff_text":"变更文本","ticket":"TICKET-1001","open":false}}"#),
+    ("impact_scan", "POST /api/v2/impact/scan", r#"{"type":"object","properties":{"diff_text":{"type":"string","description":"Diff text (need diff_text, ticket, or anchors; anchor extraction only, never stored)"},"ticket":{"type":"string","description":"Ticket id (saved in flag reason)"},"anchors":{"type":"array","items":{"type":"string"},"description":"Explicit code anchors (class/method/table; overrides auto)"},"open":{"type":"boolean","description":"true=open impact review flags (default false)"},"limit":{"type":"integer","description":"Max hits (default 20, 1-100)"}},"example":{"diff_text":"变更文本","ticket":"TICKET-1001","open":false}}"#),
     // Session V2 Phase 2A：结构化会话消息级 FTS5 全文检索与索引覆盖状态（SCOPED/GET 只读）
-    ("search_sessions", "GET /api/v2/sessions/search", r#"{"type":"object","properties":{"q":{"type":"string","description":"检索关键词（status=true时可省）"},"tool":{"type":"string","description":"工具过滤"},"space":{"type":"string","description":"空间（默认全授权，all不收窄）"},"scope":{"type":"string","enum":["all","conversation","user"],"description":"匹配范围(all/conversation/user)"},"since":{"type":"string","description":"时间下界(7d/2026-12-01)"},"sort":{"type":"string","enum":["relevance","newest"],"description":"排序(relevance/newest)"},"limit":{"type":"integer","description":"每页(1-50，缺省20)"},"cursor":{"type":"string","description":"翻页游标"},"fresh":{"type":"boolean","description":"强制同步索引"},"status":{"type":"boolean","description":"仅查索引状态"},"export_key":{"type":"string","description":"按会话键导出(如 codex:id，设此项走导出)"},"format":{"type":"string","enum":["handoff","md","json"],"description":"导出格式(缺省 handoff)"},"redact":{"type":"boolean","description":"导出脱敏(缺省 false)"},"recent":{"type":"integer","description":"handoff 最近轮数(1-40，缺省 12)"}},"example":{"q":"ERR_RESET","scope":"conversation","limit":10}}"#),
+    ("search_sessions", "GET /api/v2/sessions/search", r#"{"type":"object","properties":{"q":{"type":"string","description":"Query (optional if status=true)"},"tool":{"type":"string","description":"Tool filter"},"space":{"type":"string","description":"Space (default authorized; 'all' unfiltered)"},"scope":{"type":"string","enum":["all","conversation","user"],"description":"Match scope"},"since":{"type":"string","description":"Min time (7d/2026-12-01)"},"sort":{"type":"string","enum":["relevance","newest"],"description":"Sort order"},"limit":{"type":"integer","description":"Page size (1-50, default 20)"},"cursor":{"type":"string","description":"Cursor"},"fresh":{"type":"boolean","description":"Force sync index"},"status":{"type":"boolean","description":"Index status only"},"export_key":{"type":"string","description":"Export key (e.g. codex:id)"},"format":{"type":"string","enum":["handoff","md","json"],"description":"Export format (default handoff)"},"redact":{"type":"boolean","description":"Redact export (default false)"},"recent":{"type":"integer","description":"Handoff turns (1-40, default 12)"}},"example":{"q":"ERR_RESET","scope":"conversation","limit":10}}"#),
 ];
 
 // ═══ MCP 工具档位——core 档面向轻量宿主/小上下文模型 ═══
@@ -193,27 +193,27 @@ impl Drop for ProfileGuard {
 fn tool_description(name: &str) -> String {
     match name {
         "memories_recent" =>
-            "书童工具：列出最近记忆（按重要性倒序，固定上限 50 条，支持 space 过滤；非标签表查询）".into(),
+            "Shutong tool: list recent memories (sorted by importance desc, fixed limit 50, supports space filter; not a tags table)".into(),
         "related_entities" =>
             // 身份语义如实声明（移 UNSUPPORTED——跨空间全局层）
-            "书童工具：图谱桥 Top 12（跨社区高共现实体对；实为 graph_bridges 查询，非某实体的关联实体清单；跨空间全局层，身份 key 不可用）".into(),
+            "Shutong tool: top 12 graph bridges (cross-community co-occurring entity pairs; queries graph_bridges, not per-entity relations; global cross-space, unavailable to scoped keys)".into(),
         "evolve_chain" =>
-            "书童工具：记忆图谱快照（记忆节点+links 边，上限 50 节点；不按 id 演化链过滤，演化链查询走 CLI evolve chain 的客户端连通分量）".into(),
+            "Shutong tool: memory graph snapshot (memory nodes + links edges, limit 50 nodes; does not filter by id—use CLI evolve chain for connected components)".into(),
         "skill_report" =>
             // 身份语义如实声明（移 UNSUPPORTED——skills 无空间归属）
-            "书童工具：技能清单（skills 表全量：名称/正文/启用态/徽章；非使用统计报告；skills 无空间归属，身份 key 不可用）".into(),
+            "Shutong tool: skills catalog (all rows from skills table: name/body/enabled/badge; not a usage report; no space ownership, unavailable to scoped keys)".into(),
         // 治理面三工具身份语义如实声明
         "forget_stale_memories" =>
-            "书童工具：主动遗忘（低重要性+矛盾候选清理计划，保护类型不自动删；身份作用域内候选集仅限授权空间——dry-run 与 execute 同口径）".into(),
+            "Shutong tool: active forgetting (cleanup plan for low-importance/contradicted memories; protected types skipped; scoped to authorized spaces in both dry-run and execute)".into(),
         "resolve_flag" =>
-            "书童工具：flag 处置（resolved/ignored；身份作用域内 flag 关联记忆空间须 ∈ 授权空间，逐 id 校验）".into(),
+            "Shutong tool: resolve flag (resolved/ignored; when scoped, flag's linked memory space must be in authorized spaces)".into(),
         "resolve_pending_memory" =>
-            "书童工具：待确认记忆裁决（accept 转正/拒绝；转正落 pending 行自身空间；身份作用域内行空间须 ∈ 授权空间）".into(),
+            "Shutong tool: resolve pending memory (accept/reject; promoted memory lands in pending row's space; when scoped, row space must be authorized)".into(),
         "adjudicate" =>
             // 身份语义如实声明（建单授权集闸）
             // （G-5）：消除「adjudicate_apply 端点」歧义陷阱——plan_xxx 执行走
             // HTTP 端点/st-cli，MCP adjudicate_apply 工具是 evt 票据另一套（两体系区分）
-            "书童工具：记忆对审裁预演（校验后建 adjudication_plan 返回 plan_xxx 票；执行须走 /api/adjudicate_apply HTTP 端点或 st-cli evolve apply——MCP adjudicate_apply 工具是审阅事件 evt 票另一套体系，勿传 plan_xxx；身份作用域内两条记忆空间须 ∈ 授权空间，越权建单拒）".into(),
+            "Shutong tool: preview memory-pair adjudication (creates adjudication_plan returning plan_xxx; apply via /api/adjudicate_apply HTTP endpoint or st-cli evolve apply—MCP adjudicate_apply uses evt tickets, do not pass plan_xxx; scoped keys require both memories in authorized spaces)".into(),
         // 审裁执行段此前无 MCP 工具（只能建单不能执行）——两段式第二段
         "adjudicate_apply" =>
             // （G-5，）：描述改写与真实端点一致——本工具实打
@@ -221,74 +221,74 @@ fn tool_description(name: &str) -> String {
             // 体系；id 语义与「先预览后应用」如实声明；两套 plan 体系显式区分
             //（防调用方把 adjudicate 建的 plan_xxx 打进本工具必报「不存在」）。
             // 身份语义保留（目标 flag 归属校验）。
-            "书童工具：审裁执行段（实打 /api/v2/review/act kind=flag 的审阅事件两段式，非 adjudication_plans 体系：id=审阅事件 flag 票据 id（list_flags 可见，evt- 形态；adjudicate 工具建的 plan_xxx 走 /api/adjudicate_apply 端点或 st-cli evolve apply，勿传本工具）；先不带 confirm_plan_id 调本工具预览，取响应 plan- 当日票原样带回重发才写库并关事件；票当日有效，数据变动即失效；身份作用域内目标 flag 关联记忆空间须 ∈ 授权空间）".into(),
+            "Shutong tool: two-step review action (/api/v2/review/act kind=flag, not adjudication_plans: id=evt- flag ticket from list_flags; for plan_xxx use /api/adjudicate_apply or st-cli evolve apply; call without confirm_plan_id to preview, then resend with plan- token; token expires daily or on data change; scoped keys require authorized flag space)".into(),
         // S3-3：adjudicate_plans 上限与状态机如实声明（lib.rs LIMIT 30；
         // pending→applied 幂等 already、dismissed 终态、expired 过期须重新预览）
         "adjudicate_plans" =>
             // 身份语义如实声明（计划按空间过滤）
-            "书童工具：审裁计划列表（上限 30 条；状态机 pending/applied/dismissed/expired；身份作用域内仅返回 mem_a/mem_b 均在授权空间的计划）".into(),
+            "Shutong tool: list adjudication plans (limit 30; states: pending/applied/dismissed/expired; scoped keys only see plans where both mem_a and mem_b are authorized)".into(),
         // （三席审计 //）：历史遗留名与默认描述无语义的工具补覆写，如实声明真实行为
         "recall_memory" =>
-            "书童工具：历史遗留名：实为记忆列表（50 条 importance 倒序，无查询参数，与 memories_recent 同端点）；查某条详情用 fs_find find 或 search_work_memory".into(),
+            "Shutong tool: legacy name—actually lists memories (50 by importance desc, no query param, same endpoint as memories_recent); use fs_find find or search_work_memory for lookup".into(),
         "entity_search" =>
-            "书童工具：图谱快照：按频次 top60 实体+共现边（不支持按名检索；按名找实体用 graph_search）".into(),
+            "Shutong tool: graph snapshot of top 60 entities + co-occurrence edges by frequency (does not search by name; use graph_search for name lookup)".into(),
         "topics_list" =>
-            "书童工具：最近 8 条洞察检测历史（非主题清单；主题浏览用 wiki_list）".into(),
+            "Shutong tool: recent 8 insight detection runs (not topic list; use wiki_list for topics)".into(),
         "session_search" =>
             // 身份脱敏语义如实声明
-            "书童工具：历史遗留别名=scan_sessions（按 mtime 列会话文件清单，非内容检索；内容检索用 search_work_memory；身份作用域内 file 脱敏只留文件名，不暴露宿主目录）".into(),
+            "Shutong tool: legacy alias for scan_sessions (lists session files by mtime, not content search; use search_work_memory or search_sessions; scoped keys see filenames only)".into(),
         // 两上下文工具身份语义如实声明（root/本机全量不变）
         "context_bundle" =>
-            "书童工具：上下文包（会话启动拉齐身份/空间/规则栈/简报预览；身份作用域内逐段收口：规则栈仅授权空间 space 层（global/owner 层省略并标注）、简报预览按空间渲染（全局洞察/待处理标记/他空间记忆与语料不可见）；root/本机全量）".into(),
+            "Shutong tool: session-start context bundle (identity/space/rules/briefing preview; scoped keys get space-only rules with global/owner omitted and space-filtered briefing; root/local gets full)".into(),
         "context_pack" =>
-            "书童工具：变更影响知识包（关键词三路检索三级包；身份作用域内规则栈仅 space 层、全局技能省略、图谱邻域按授权空间过滤；root/本机全量）".into(),
+            "Shutong tool: change-impact context pack (3-lane keyword retrieval; scoped keys get space-only rules, no global skills, and space-filtered graph neighborhood; root/local gets full)".into(),
         "queue_status" =>
             // 身份语义如实声明（保留可用+身份裁剪）
-            "书童工具：记忆萃取队列（extraction_queue）状态与最近 5 条流水——非 queue_add 任务队列；任务队列用 queue_jobs；身份作用域下仅返回纯全局计数（recent 流水剥除）".into(),
+            "Shutong tool: extraction_queue status and 5 recent items—not queue_add job queue (use queue_jobs); scoped keys receive global counts only (recent stripped)".into(),
         "memory_link" =>
             // 原「跨空间链接允许（不做校验）」撤回——
             // 身份作用域内 src/dst 记忆空间须同在授权集（黑盒观测表明跨空间建链后收口）
-            "书童工具：建立记忆关系边（幂等（INSERT OR REPLACE）；身份作用域内 src/dst 记忆空间须同在授权集——跨空间建链拒；root/本机不限）".into(),
+            "Shutong tool: link two memories (idempotent INSERT OR REPLACE; scoped keys require both src/dst in authorized spaces—cross-space rejected; unrestricted for root/local)".into(),
         "doc_link_supplement" =>
-            "书童工具：增补篇登记/解除（child 为 parent 母卷的增补篇；单父模型：换母卷须先 unregister）".into(),
+            "Shutong tool: register/unregister document supplement (child supplements parent; single-parent model—unregister before changing parent)".into(),
         "import_session" =>
-            "书童工具：导入本地会话文件入库（解析阈值：≥3 条消息才入库，≤50 条，单条截 3000 字；身份作用域内会话块落授权空间）".into(),
+            "Shutong tool: import local session file (requires >=3 messages, caps at 50 messages and 3000 chars/msg; scoped keys write chunks to authorized space)".into(),
         // 会话写入/扫描工具身份语义如实声明
         "upload_session" =>
-            "书童工具：上传会话（≥3 条消息入库、≤50 条、单条截 3000 字；身份作用域内会话块落授权空间（缺省首个授权空间），viewer 可回流自有会话）".into(),
+            "Shutong tool: upload session (>=3 messages, max 50 messages, 3000 chars/msg; scoped keys write to authorized space (default first authorized); viewers may upload own sessions)".into(),
         "scan_sessions" =>
-            "书童工具：扫描本机会话目录列最新会话文件（按 mtime；身份作用域内 file 脱敏只留文件名，不暴露宿主目录；tool 过滤语义保持）".into(),
+            "Shutong tool: scan local session directories by mtime (scoped keys see filenames only without host paths; tool filter preserved)".into(),
         "search_sessions" =>
-            "书童工具：按关键词检索已归档原始会话正文与代码标识符（FTS5 + 中文分词，支持 scope=all/conversation/user 与翻页游标；status=true 查索引状态；export_key 导出 handoff/md/json；严格按授权空间过滤）".into(),
+            "Shutong tool: full-text search over archived session messages & code identifiers (FTS5 + CJK tokenizer, scope=all/conversation/user, cursor pagination, status=true for index state, export_key for handoff/md/json; strictly filtered by authorized spaces)".into(),
         // 列举/全局层收口后的身份语义如实声明
         "wiki_list" =>
-            "书童工具：wiki 页清单（根页+topics 主题页索引；跨空间全局层，身份 key 不可用）".into(),
+            "Shutong tool: list wiki pages (root + topic pages index; global cross-space, unavailable to scoped keys)".into(),
         // wiki 生成/主题投影两工具——wiki 面无空间维度
         //（wiki_list 先例同语义，跨空间全局层身份拒；生成落点为主机 wiki 目录）
         "wiki_gen" =>
-            "书童工具：生成实体 wiki 页（LLM 管线，已存在页返回 cached 须 force 才重生；生成页落内核主机磁盘；跨空间全局层，身份 key 不可用）".into(),
+            "Shutong tool: generate entity wiki page via LLM pipeline (returns cached if exists unless force=true; writes to host disk; global cross-space, unavailable to scoped keys)".into(),
         "wiki_topics" =>
-            "书童工具：wiki 主题投影清单（topics 聚类视图，无参只读；跨空间全局层，身份 key 不可用）".into(),
+            "Shutong tool: list wiki topic projections (read-only topic cluster view; global cross-space, unavailable to scoped keys)".into(),
         "ontology_read" =>
-            "书童工具：全库本体词表（关系类型词表+映射统计；跨空间全局层，身份 key 不可用）".into(),
+            "Shutong tool: read global ontology vocabulary (relation types + mapping stats; global cross-space, unavailable to scoped keys)".into(),
         "artifacts_list" =>
-            "书童工具：产物清单（artifacts 最新版+wiki 虚拟条目；跨空间全局层（D3 方案 a），身份 key 不可用）".into(),
+            "Shutong tool: list artifacts (latest artifact versions + virtual wiki entries; global cross-space, unavailable to scoped keys)".into(),
         "queue_jobs" =>
-            "书童工具：任务队列（jobs 最近 40 条+kinds 注册表；实例级运维面无空间归属，身份 key 不可用）".into(),
+            "Shutong tool: list background job queue (last 40 jobs + kinds registry; instance-level ops without space, unavailable to scoped keys)".into(),
         "kg_stats" =>
-            "书童工具：总览统计（跨空间知识计数+LLM 用量；身份作用域下仅返回纯全局运维数字（queries/llm/版本），跨空间聚合计数剥除）".into(),
+            "Shutong tool: overview stats (cross-space knowledge counts + LLM usage; scoped keys receive global ops metrics only with cross-space counts stripped)".into(),
         // 萃取/产物写/队列运维/摄取身份语义如实声明
         "extract_memories" =>
-            "书童工具：文本萃取（LLM 候选→噪声过滤→指纹止重→置信分流 auto/pending；身份作用域内 pending 行与 auto 转正记忆均落授权空间（缺省首个授权空间），root/本机缺省 default）".into(),
+            "Shutong tool: extract memories from text (LLM candidates -> noise filter -> fingerprint dedup -> auto/pending; scoped keys write to authorized space, root/local defaults to default)".into(),
         "artifact_create" =>
-            "书童工具：新建产物（artifacts 版本链 v1 起；artifacts 无空间列（跨空间全局层，D3 方案 a），身份 key 不可用——写面与 artifacts_list 读面同拒）".into(),
+            "Shutong tool: create artifact (versioned from v1; global cross-space without space column, unavailable to scoped keys)".into(),
         "artifact_update" =>
-            "书童工具：产物更新（写入为新版本=最新版+1；artifacts 无空间列（跨空间全局层，D3 方案 a），身份 key 不可用——写面与 artifacts_list 读面同拒）".into(),
+            "Shutong tool: update artifact (writes new version = latest + 1; global cross-space without space column, unavailable to scoped keys)".into(),
         "queue_add" =>
-            "书童工具：任务入队（全局队列运维：入队任务作用于全库跨空间数据；身份 key 不可用，root/本机可用）。失败任务重跑入口见 UI 任务页「重跑」按钮（重试接口实现细节见 docs/MCP-RUST-DESIGN.md 工具实现说明）".into(),
+            "Shutong tool: enqueue background job (global cross-space ops; unavailable to scoped keys, root/local only; rerun failed jobs via UI Jobs page)".into(),
         "ingest_corpus" =>
-            "书童工具：语料目录摄取（批量扫描 corpus/inbox 入库；内核机路径运维动作，身份 key 不可用，root/本机可用）".into(),
-        _ => format!("书童工具：{name}"),
+            "Shutong tool: ingest corpus directory (batch scan corpus/inbox on kernel host; unavailable to scoped keys, root/local only)".into(),
+        _ => format!("Shutong tool: {name}"),
     }
 }
 
@@ -1443,7 +1443,7 @@ mod t5_t10_review_h6_m10_tests {
         let item = cat.as_array().unwrap().iter()
             .find(|t| t["name"] == "memories_recent").unwrap();
         let desc = item["description"].as_str().unwrap();
-        assert!(desc.contains("50") && desc.contains("非标签表"),
+        assert!(desc.contains("50") && desc.contains("not a tags table"),
             "描述须如实声明 50 上限与非标签表: {desc}");
         assert!(SPACE_SCOPED_TOOLS.contains(&"memories_recent"),
             "空间闸分类须随改名同步（space 注入对新名生效）");
@@ -1605,9 +1605,9 @@ mod t13_m10_json_schema_tests {
         let (_, _, s) = TOOLS.iter().find(|t| t.0 == "search_work_memory").unwrap();
         let d = serde_json::from_str::<Value>(s).unwrap()
             ["properties"]["trim"]["description"].as_str().unwrap_or_default().to_string();
-        assert!(d.contains("各保底一半名额") && d.contains("余量双向互让"),
+        assert!(d.contains("half quota/lane") && d.contains("bidirectional backfill"),
             "trim 描述须含保底+互让双措辞: {d}");
-        assert!(d.contains("回填对方") && d.contains("占满 top_n"),
+        assert!(d.contains("fill top_n"),
             "互让方向与单车道占满语义须写明: {d}");
     }
 
@@ -1674,13 +1674,13 @@ mod t13_m10_json_schema_tests {
                 .as_str().unwrap().to_string()
         };
         let re = desc_of("related_entities");
-        assert!(re.contains("图谱桥") && re.contains("graph_bridges"),
+        assert!(re.contains("graph bridges") && re.contains("graph_bridges"),
             "related_entities 描述须声明实为 graph_bridges 查询: {re}");
         let ec = desc_of("evolve_chain");
-        assert!(ec.contains("记忆图谱") && ec.contains("50"),
+        assert!(ec.contains("memory graph") && ec.contains("50"),
             "evolve_chain 描述须声明实为记忆图谱快照（上限 50）: {ec}");
         let sr = desc_of("skill_report");
-        assert!(sr.contains("技能清单"),
+        assert!(sr.contains("skills catalog"),
             "skill_report 描述须声明实为技能清单: {sr}");
         // adjudicate 预演语义（建 plan 不执行）也不再藏在 handler 里
         let ad = desc_of("adjudicate");
@@ -1836,10 +1836,10 @@ mod c6_wiki_tool_surface_tests {
         let force_desc = schema["properties"]["force"]["description"].as_str().unwrap_or_default();
         assert!(force_desc.contains("cached"), "force 描述须声明已存在页 cached 短路语义: {force_desc}");
         let td = tool_description("wiki_gen");
-        assert!(td.contains("LLM") && td.contains("身份 key 不可用"),
+        assert!(td.contains("LLM") && td.contains("unavailable to scoped keys"),
             "wiki_gen 描述须声明生成管线与身份拒语义: {td}");
         let td2 = tool_description("wiki_topics");
-        assert!(td2.contains("主题投影") && td2.contains("身份 key 不可用"),
+        assert!(td2.contains("topic projections") && td2.contains("unavailable to scoped keys"),
             "wiki_topics 描述须声明主题投影与身份拒语义: {td2}");
     }
 }
@@ -1878,14 +1878,14 @@ mod s3_adjudicate_apply_tool_tests {
         assert_eq!(schema["properties"]["confirm_plan_id"]["type"], "string",
             "confirm_plan_id 仍在 properties（第二段带票应用）");
         let act = schema["properties"]["action"]["description"].as_str().unwrap_or_default();
-        assert!(act.contains("预览返回的合法动作") && act.contains("合法集"),
+        assert!(act.contains("returned by preview") && act.contains("valid set"),
             "action 须声明合法动作来自预览（错误响应列合法集）: {act}");
         let cp = schema["properties"]["confirm_plan_id"]["description"].as_str().unwrap_or_default();
-        assert!(cp.contains("预览") && cp.contains("当日有效"),
+        assert!(cp.contains("from preview") && cp.contains("valid today"),
             "confirm_plan_id 须声明先预览取票与当日有效/数据变动失效: {cp}");
         // id 描述须区分两套 plan 体系（evt 票据 vs adjudication_plans plan_xxx）
         let idd = schema["properties"]["id"]["description"].as_str().unwrap_or_default();
-        assert!(idd.contains("plan_xxx") && idd.contains("adjudicate_apply 端点"),
+        assert!(idd.contains("plan_xxx") && idd.contains("/api/adjudicate_apply"),
             "id 须声明=本工具预览带回的 flag 票据 id 且 plan_xxx 走另一链路: {idd}");
         // catalog 出口同在（客户端 tools/list 可见）
         assert!(tools_catalog().as_array().unwrap().iter()
@@ -1899,11 +1899,11 @@ mod s3_adjudicate_apply_tool_tests {
     #[test]
     fn fix3_adjudicate_apply_description_two_plan_systems() {
         let td = tool_description("adjudicate_apply");
-        assert!(td.contains("/api/v2/review/act") && td.contains("非 adjudication_plans 体系"),
+        assert!(td.contains("/api/v2/review/act") && td.contains("not adjudication_plans"),
             "描述须声明真实端点与两套 plan 体系之分: {td}");
         assert!(td.contains("plan_xxx") && td.contains("st-cli evolve apply"),
             "描述须指明 plan_xxx 的执行链路（/api/adjudicate_apply 端点/st-cli evolve apply）: {td}");
-        assert!(td.contains("先不带 confirm_plan_id"),
+        assert!(td.contains("without confirm_plan_id"),
             "描述须写明两段式第一段省略 confirm_plan_id: {td}");
         assert!(td.contains("evt-"), "描述须写明 id=evt- 形态票据 id: {td}");
     }
@@ -1938,12 +1938,12 @@ mod s3_adjudicate_apply_tool_tests {
         let (_, _, s) = *TOOLS.iter().find(|t| t.0 == "claims_check").unwrap();
         let schema: Value = serde_json::from_str(s).unwrap();
         let td = schema["properties"]["text"]["description"].as_str().unwrap();
-        assert!(td.contains("逐条候选记忆调 LLM 判定") && td.contains("消耗配额"),
+        assert!(td.contains("LLM per candidate memory") && td.contains("quota"),
             "claims_check text 须声明缺省管道逐条候选 LLM 消耗配额: {td}");
-        assert!(td.contains("单次 LLM 更省"),
+        assert!(td.contains("single LLM call"),
             "claims_check text 须指引句级 sentences=true 单次 LLM 更省: {td}");
         let sd = schema["properties"]["sentences"]["description"].as_str().unwrap();
-        assert!(sd.contains("数组逐条裁定") && sd.contains("{sentences,counts,verdict}"),
+        assert!(sd.contains("per-claim array") && sd.contains("{sentences,counts,verdict}"),
             "claims_check sentences 须声明响应形状差异（缺省=数组，句级={{sentences,counts,verdict}}）: {sd}");
     }
 
@@ -1955,9 +1955,9 @@ mod s3_adjudicate_apply_tool_tests {
         let (_, _, s) = *TOOLS.iter().find(|t| t.0 == "graph_search").unwrap();
         let d = serde_json::from_str::<Value>(s).unwrap()
             ["properties"]["top_n"]["description"].as_str().unwrap().to_string();
-        assert!(d.contains("钳制 1-100"),
+        assert!(d.contains("clamped 1-100"),
             "S4 已落地 clamp(1,100)，top_n 须声明钳制 1-100: {d}");
-        assert!(!d.contains("无钳制"),
+        assert!(!d.contains("unclamped"),
             "旧现状文案（无钳制）须随 S4 合入移除: {d}");
     }
 
@@ -2001,9 +2001,9 @@ mod r1_seat_audit_copy_tests {
     fn claims_check_space_supports_both_pipelines() {
         let d = schema_of("claims_check")["properties"]["space"]["description"]
             .as_str().unwrap().to_string();
-        assert!(d.contains("两条管道均支持 space"),
+        assert!(d.contains("both pipelines support space"),
             "claims_check space 须声明两管道均支持: {d}");
-        assert!(!d.contains("不支持 space"),
+        assert!(!d.contains("does not support space"),
             "旧文案（句级不支持 space）与 0.6.133 实现相反，须移除: {d}");
     }
 
@@ -2012,7 +2012,7 @@ mod r1_seat_audit_copy_tests {
     fn context_bundle_space_default_and_agent_id() {
         let s = schema_of("context_bundle");
         let d = s["properties"]["space"]["description"].as_str().unwrap();
-        assert!(d.contains("缺省 default") && d.contains("首个授权空间"),
+        assert!(d.contains("default default") && d.contains("first authorized space"),
             "context_bundle space 须声明缺省 default 与身份注入: {d}");
         let aid = &s["properties"]["agent_id"];
         assert_eq!(aid["type"], "string", "agent_id 须为 string");
@@ -2024,7 +2024,7 @@ mod r1_seat_audit_copy_tests {
     #[test]
     fn recall_memory_description_overridden() {
         let d = desc_of("recall_memory");
-        assert!(d.contains("历史遗留") && d.contains("memories_recent"),
+        assert!(d.contains("legacy name") && d.contains("memories_recent"),
             "recall_memory 须声明与 memories_recent 同端点: {d}");
     }
 
@@ -2032,10 +2032,10 @@ mod r1_seat_audit_copy_tests {
     #[test]
     fn drift_tool_descriptions_honest() {
         let es = desc_of("entity_search");
-        assert!(es.contains("图谱快照") && es.contains("graph_search"),
+        assert!(es.contains("graph snapshot") && es.contains("graph_search"),
             "entity_search 须声明实为图谱快照、按名检索走 graph_search: {es}");
         let tl = desc_of("topics_list");
-        assert!(tl.contains("洞察检测历史") && tl.contains("wiki_list"),
+        assert!(tl.contains("insight detection") && tl.contains("wiki_list"),
             "topics_list 须声明实为洞察检测历史、主题浏览走 wiki_list: {tl}");
         let ss = desc_of("session_search");
         assert!(ss.contains("scan_sessions") && ss.contains("search_work_memory"),
@@ -2063,7 +2063,7 @@ mod r1_seat_audit_copy_tests {
         let p = &schema_of("add_document")["properties"]["parent"];
         assert_eq!(p["type"], "string");
         let d = p["description"].as_str().unwrap_or_default();
-        assert!(d.contains("母卷") && d.contains("parent_registered"),
+        assert!(d.contains("Parent") && d.contains("parent_registered"),
             "add_document parent 描述须含母卷登记与 parent_registered 回执: {d}");
     }
 
@@ -2075,19 +2075,19 @@ mod r1_seat_audit_copy_tests {
         assert!(rc.contains("cosine") && rc.contains("duplicate"),
             "remember content 须声明判重拒写行为: {rc}");
         let ml = desc_of("memory_link");
-        assert!(ml.contains("幂等") && ml.contains("跨空间"),
+        assert!(ml.contains("idempotent") && ml.contains("cross-space"),
             "memory_link 须声明幂等与跨空间允许: {ml}");
         let ds = desc_of("doc_link_supplement");
-        assert!(ds.contains("单父模型"), "doc_link_supplement 须声明单父模型: {ds}");
+        assert!(ds.contains("single-parent"), "doc_link_supplement 须声明单父模型: {ds}");
         let im = desc_of("import_session");
-        assert!(im.contains("3 条") && im.contains("3000"),
+        assert!(im.contains("3 messages") && im.contains("3000"),
             "import_session 须声明解析阈值（≥3 条才入库、单条截 3000 字）: {im}");
         let wd = schema_of("write_document")["properties"]["file"]["description"]
             .as_str().unwrap().to_string();
         assert!(wd.contains("fs_find"), "write_document file 须指引 fs_find 查文件名: {wd}");
         let q = schema_of("fs_find")["properties"]["q"]["description"]
             .as_str().unwrap().to_string();
-        assert!(q.contains("结构化子串"), "fs_find q 须声明 recall=结构化子串检索: {q}");
+        assert!(q.contains("structured substring"), "fs_find q 须声明 recall=结构化子串检索: {q}");
     }
 }
 
@@ -2108,16 +2108,16 @@ mod c1_schema_consistency_tests {
     #[test]
     fn c1_fs_find_schema_declares_entity_mentions_gate() {
         let t = schema_of("fs_find")["properties"]["type"]["description"].as_str().unwrap_or("").to_string();
-        assert!(t.contains("entity 须配 mentions"), "type 描述须声明 entity 的 mentions 门槛: {t}");
+        assert!(t.contains("entity requires mentions"), "type 描述须声明 entity 的 mentions 门槛: {t}");
         let m = schema_of("fs_find")["properties"]["mentions"]["description"].as_str().unwrap_or("").to_string();
-        assert!(m.contains("type=entity 必填"), "mentions 描述须声明 entity 必填: {m}");
+        assert!(m.contains("type=entity"), "mentions 描述须声明 entity 必填: {m}");
     }
 
     /// search_work_memory：query 空串/纯空白 → 400（内核 S4 同款守卫的如实声明）
     #[test]
     fn c1_search_schema_declares_empty_query_gate() {
         let q = schema_of("search_work_memory")["properties"]["query"]["description"].as_str().unwrap_or("").to_string();
-        assert!(q.contains("空串/纯空白 400"), "query 描述须声明空值 400: {q}");
+        assert!(q.contains("blank->400"), "query 描述须声明空值 400: {q}");
     }
 
     /// wiki_read：未命中返回 found:false+hint（旧文案「拒绝返回空」与实际形态不符）
@@ -2746,7 +2746,7 @@ mod o_owner_attribution_tests {
         let a = &sch["properties"]["author"];
         assert_eq!(a["type"], "string", "author 须为 string: {a}");
         let d = a["description"].as_str().unwrap_or_default();
-        assert!(d.contains("归因"), "author 须声明归因语义: {d}");
+        assert!(d.contains("attribution"), "author 须声明归因语义: {d}");
         assert!(d.contains("owner"), "author 须声明响应回显实际生效 owner: {d}");
         assert!(!sch["required"].as_array().map_or(false, |r|
                 r.iter().any(|v| v.as_str() == Some("author"))),
@@ -2979,10 +2979,10 @@ mod u2_profile_slim_tests {
     /// ≤1,400（15 参数检索面）；fs_find、remember ≤800（9 参数结构骨架 / 7 参数判重
     /// 红线与双时间轴语义）；其余 ≤650。总量 ≤13,500（改前基线 15,874）。
     /// 原则：description 必保参数含义/缺省值/条件必填/格式/一条关键约束，只删机制注记。
-    const CAP_SEARCH_WORK_MEMORY: usize = 1400;
-    const CAP_FS_FIND: usize = 900;
-    const CAP_REMEMBER: usize = 1000;
-    const CAP_SEARCH_SESSIONS: usize = 1050;
+    const CAP_SEARCH_WORK_MEMORY: usize = 1550;
+    const CAP_FS_FIND: usize = 1000;
+    const CAP_REMEMBER: usize = 1100;
+    const CAP_SEARCH_SESSIONS: usize = 1150;
     const CAP_DEFAULT: usize = 650;
     /// upload_session 新增可选 cwd（+59 字，合计 13,528），
     /// 按 U2「语义优先、超限调整上限不砍语义」原则上调至 13,600。
@@ -2991,7 +2991,9 @@ mod u2_profile_slim_tests {
     /// Session V2 Phase 2A：search_sessions 入表，总量上限上调至 14,900。
     /// T1.1: expose export_key/format/redact/recent on search_sessions, raising cap to 15,200.
     /// T5.2: expose source_kind on remember and prefix on fs_find, raising cap to 15,600.
-    const CAP_TOTAL: usize = 15_600;
+    /// I1.3: translate tool & parameter descriptions to English, raising total cap to 18,500
+    /// (and search_work_memory=1550, fs_find=1000, remember=1100, search_sessions=1150).
+    const CAP_TOTAL: usize = 18_500;
 
     /// 去掉所有 description 键后的 schema 全量 canonical 串（工具名+\u{1}+JSON+\n 逐工具拼接）。
     /// serde_json Map=BTreeMap：to_string 键序稳定，哈希跨平台可复现。
@@ -3320,7 +3322,7 @@ mod route_context_bundle_cwd_tests {
         let cwd = &schema["properties"]["cwd"];
         assert_eq!(cwd["type"], serde_json::json!("string"), "cwd 须声明 type=string: {schema}");
         let d = cwd["description"].as_str().unwrap_or_default();
-        assert!(d.contains("工作目录") && d.contains("路由"),
+        assert!(d.contains("Working directory") && d.contains("routed"),
             "cwd description 须声明工作目录/路由语义: {d}");
         assert!(schema.get("required").is_none() || schema["required"].as_array()
             .map(|a| !a.iter().any(|r| r == "cwd")).unwrap_or(true),
@@ -3382,7 +3384,7 @@ mod session_route_upload_cwd_tests {
         let cwd = &schema["properties"]["cwd"];
         assert_eq!(cwd["type"], serde_json::json!("string"), "cwd 须声明 type=string: {schema}");
         let d = cwd["description"].as_str().unwrap_or_default();
-        assert!(d.contains("工作目录") && d.contains("路由"),
+        assert!(d.contains("Working directory") && d.contains("routes"),
             "cwd description 须声明工作目录/路由语义: {d}");
         assert!(schema["required"].as_array().map(|a| !a.iter().any(|r| r == "cwd")).unwrap_or(true),
             "cwd 不得进 required");

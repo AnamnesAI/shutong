@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::client::{mcp_call_soft, post_soft, remote_client_mode};
+use crate::i18n::{is_zh, t};
 use crate::{die, session_scan};
 
 pub(crate) const LAUNCHD_LABEL: &str = "com.shutong.sessions-watch";
@@ -147,10 +148,22 @@ fn load_state(path: &Path) -> Value {
 
 fn write_state_atomic(path: &Path, state: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建状态目录失败: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            if is_zh() {
+                format!("创建状态目录失败: {e}")
+            } else {
+                format!("Failed to create state directory: {e}")
+            }
+        })?;
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let body = serde_json::to_string_pretty(state).map_err(|e| format!("序列化状态失败: {e}"))?;
+    let body = serde_json::to_string_pretty(state).map_err(|e| {
+        if is_zh() {
+            format!("序列化状态失败: {e}")
+        } else {
+            format!("Failed to serialize state: {e}")
+        }
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -160,19 +173,45 @@ fn write_state_atomic(path: &Path, state: &Value) -> Result<(), String> {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)
-            .map_err(|e| format!("打开临时状态文件失败: {e}"))?;
-        f.write_all(body.as_bytes())
-            .map_err(|e| format!("写临时状态文件失败: {e}"))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("设置状态文件权限失败: {e}"))?;
+            .map_err(|e| {
+                if is_zh() {
+                    format!("打开临时状态文件失败: {e}")
+                } else {
+                    format!("Failed to open temporary state file: {e}")
+                }
+            })?;
+        f.write_all(body.as_bytes()).map_err(|e| {
+            if is_zh() {
+                format!("写临时状态文件失败: {e}")
+            } else {
+                format!("Failed to write temporary state file: {e}")
+            }
+        })?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            if is_zh() {
+                format!("设置状态文件权限失败: {e}")
+            } else {
+                format!("Failed to set state file permissions: {e}")
+            }
+        })?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&tmp, body).map_err(|e| format!("写临时状态文件失败: {e}"))?;
+        std::fs::write(&tmp, body).map_err(|e| {
+            if is_zh() {
+                format!("写临时状态文件失败: {e}")
+            } else {
+                format!("Failed to write temporary state file: {e}")
+            }
+        })?;
     }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("原子替换状态文件失败: {e}")
+        if is_zh() {
+            format!("原子替换状态文件失败: {e}")
+        } else {
+            format!("Failed to atomically replace state file: {e}")
+        }
     })
 }
 
@@ -382,7 +421,13 @@ fn read_jsonl_lines_from(
                 }
             }
             Ok(_) => break,
-            Err(e) => return Err(format!("读取会话增量失败: {e}")),
+            Err(e) => {
+                return Err(if is_zh() {
+                    format!("读取会话增量失败: {e}")
+                } else {
+                    format!("Failed to read session delta: {e}")
+                })
+            }
         }
     }
     Ok((cur_off, msgs))
@@ -394,7 +439,13 @@ fn read_jsonl_lines_from(
 /// 任一校验失败则安全归零从字节 0 全量重读，彻底防错位或截断丢失。
 fn tail_read_append_only(path: &Path, tool: &str, prev_entry: &Value) -> Result<TailReadOutcome, String> {
     let (dev, ino, cur_size) = file_dev_ino_size(path)
-        .ok_or_else(|| format!("无法读取文件元数据: {}", path.display()))?;
+        .ok_or_else(|| {
+            if is_zh() {
+                format!("无法读取文件元数据: {}", path.display())
+            } else {
+                format!("Failed to read file metadata: {}", path.display())
+            }
+        })?;
     let subformat = if tool == "cindy" {
         let saved = prev_entry["subformat"].as_str().unwrap_or("").trim();
         if !saved.is_empty() && saved != "jsonl" {
@@ -880,16 +931,24 @@ where
         report.ready += 1;
 
         if opts.dry_run {
-            report.details.push(format!(
-                "  [dry-run] [{tool}] {sid} ({total_msgs_count} msgs, {}/{} 尾窗待传{})",
-                changed_indices.len(),
-                indexed_batches.len(),
-                if cwd.is_empty() {
-                    String::new()
-                } else {
-                    format!(", cwd={cwd}")
-                }
-            ));
+            let cwd_note = if cwd.is_empty() {
+                String::new()
+            } else {
+                format!(", cwd={cwd}")
+            };
+            report.details.push(if is_zh() {
+                format!(
+                    "  [dry-run] [{tool}] {sid} ({total_msgs_count} msgs, {}/{} 尾窗待传{cwd_note})",
+                    changed_indices.len(),
+                    indexed_batches.len(),
+                )
+            } else {
+                format!(
+                    "  [dry-run] [{tool}] {sid} ({total_msgs_count} msgs, {}/{} pending batches{cwd_note})",
+                    changed_indices.len(),
+                    indexed_batches.len(),
+                )
+            });
             continue;
         }
 
@@ -957,7 +1016,7 @@ where
                 Ok(resp) => {
                     let msg = resp["error"]
                         .as_str()
-                        .unwrap_or("服务端拒绝写入")
+                        .unwrap_or(t("server rejected write", "服务端拒绝写入"))
                         .to_string();
                     report.errors.push(format!("[{tool}] {part_sid}: {msg}"));
                     sess_failed = true;
@@ -1175,7 +1234,13 @@ fn run_watch_tick_live(opts: &WatchOptions) -> TickReport {
             Some(l) => Some(l),
             None => {
                 if opts.verbose {
-                    eprintln!("ℹ️ 上一轮 sessions watch 仍在运行，本次跳过");
+                    eprintln!(
+                        "{}",
+                        t(
+                            "ℹ️ Previous sessions watch tick is still running, skipping this tick",
+                            "ℹ️ 上一轮 sessions watch 仍在运行，本次跳过",
+                        )
+                    );
                 }
                 return TickReport::default();
             }
@@ -1227,10 +1292,17 @@ pub(crate) fn watch_cmd(opts: WatchOptions) {
         return;
     }
     let interval = opts.interval_secs.clamp(10, 86_400);
-    println!(
-        "👀 已启动 sessions watch（tool={}，轮询间隔={}s，静默窗口={}s，按 Ctrl-C 退出）",
-        opts.tool, interval, opts.quiet_secs
-    );
+    if is_zh() {
+        println!(
+            "👀 已启动 sessions watch（tool={}，轮询间隔={}s，静默窗口={}s，按 Ctrl-C 退出）",
+            opts.tool, interval, opts.quiet_secs
+        );
+    } else {
+        println!(
+            "👀 Started sessions watch (tool={}, interval={}s, quiet={}s, press Ctrl-C to exit)",
+            opts.tool, interval, opts.quiet_secs
+        );
+    }
     loop {
         run_watch_tick_live(&opts);
         std::thread::sleep(Duration::from_secs(interval));
@@ -1338,13 +1410,19 @@ fn current_gui_target() -> Result<String, String> {
     let out = std::process::Command::new("id")
         .arg("-u")
         .output()
-        .map_err(|e| format!("获取当前 uid 失败: {e}"))?;
+        .map_err(|e| {
+            if is_zh() {
+                format!("获取当前 uid 失败: {e}")
+            } else {
+                format!("Failed to get current uid: {e}")
+            }
+        })?;
     if !out.status.success() {
-        return Err("id -u 执行失败".into());
+        return Err(t("id -u failed", "id -u 执行失败").into());
     }
     let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if uid.is_empty() {
-        return Err("uid 为空".into());
+        return Err(t("uid is empty", "uid 为空").into());
     }
     Ok(format!("gui/{uid}"))
 }
@@ -1353,26 +1431,50 @@ pub(crate) fn watch_install_cmd(opts: WatchOptions) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = opts;
-        die("sessions watch install 目前仅支持 macOS LaunchAgent；其他系统请直接用 crontab / systemd 调用 `st-cli sessions watch --once`");
+        die(t(
+            "sessions watch install currently supports macOS LaunchAgent only; on other platforms, invoke `st-cli sessions watch --once` via cron/systemd",
+            "sessions watch install 目前仅支持 macOS LaunchAgent；其他系统请直接用 crontab / systemd 调用 `st-cli sessions watch --once`",
+        ));
     }
 
     #[cfg(target_os = "macos")]
     {
-        let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("无法定位 st-cli 路径: {e}")));
+        let exe = std::env::current_exe().unwrap_or_else(|e| {
+            die(&if is_zh() {
+                format!("无法定位 st-cli 路径: {e}")
+            } else {
+                format!("Failed to locate st-cli executable: {e}")
+            })
+        });
         let exe_str = exe.to_string_lossy().to_string();
         let home = home_dir();
         let plist_path = launch_agent_plist_path(&home);
         let log_dir = Path::new(&home).join(".shutong/logs");
         if let Some(parent) = plist_path.parent() {
-            std::fs::create_dir_all(parent)
-                .unwrap_or_else(|e| die(&format!("创建 LaunchAgents 目录失败: {e}")));
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+                die(&if is_zh() {
+                    format!("创建 LaunchAgents 目录失败: {e}")
+                } else {
+                    format!("Failed to create LaunchAgents directory: {e}")
+                })
+            });
         }
-        std::fs::create_dir_all(&log_dir)
-            .unwrap_or_else(|e| die(&format!("创建日志目录失败: {e}")));
+        std::fs::create_dir_all(&log_dir).unwrap_or_else(|e| {
+            die(&if is_zh() {
+                format!("创建日志目录失败: {e}")
+            } else {
+                format!("Failed to create log directory: {e}")
+            })
+        });
 
         let xml = render_launchd_plist(&exe_str, &home, &opts);
-        std::fs::write(&plist_path, xml)
-            .unwrap_or_else(|e| die(&format!("写入 plist 失败: {e}")));
+        std::fs::write(&plist_path, xml).unwrap_or_else(|e| {
+            die(&if is_zh() {
+                format!("写入 plist 失败: {e}")
+            } else {
+                format!("Failed to write plist: {e}")
+            })
+        });
 
         let gui = current_gui_target().unwrap_or_else(|e| die(&e));
         let svc = format!("{gui}/{LAUNCHD_LABEL}");
@@ -1382,35 +1484,61 @@ pub(crate) fn watch_install_cmd(opts: WatchOptions) {
         let out = std::process::Command::new("launchctl")
             .args(["bootstrap", &gui, &plist_path.to_string_lossy()])
             .output()
-            .unwrap_or_else(|e| die(&format!("执行 launchctl bootstrap 失败: {e}")));
+            .unwrap_or_else(|e| {
+                die(&if is_zh() {
+                    format!("执行 launchctl bootstrap 失败: {e}")
+                } else {
+                    format!("Failed to run launchctl bootstrap: {e}")
+                })
+            });
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            die(&format!("launchctl bootstrap 失败: {}", stderr.trim()));
+            die(&if is_zh() {
+                format!("launchctl bootstrap 失败: {}", stderr.trim())
+            } else {
+                format!("launchctl bootstrap failed: {}", stderr.trim())
+            });
         }
 
-        println!("✅ 已安装并启用 LaunchAgent：{LAUNCHD_LABEL}");
-        println!("   plist：{}", plist_path.display());
-        println!(
-            "   日志：{}",
-            log_dir.join("sessions-watch.log").display()
-        );
-        println!(
-            "   配置：tool={} interval={}s quiet={}s max_age={}d limit={}",
-            opts.tool,
-            opts.interval_secs.clamp(10, 86_400),
-            opts.quiet_secs,
-            opts.max_age_days,
-            opts.limit.clamp(1, 200)
-        );
-        println!("   状态查看：st-cli sessions watch status");
-        println!("   卸载服务：st-cli sessions watch uninstall");
+        if is_zh() {
+            println!("✅ 已安装并启用 LaunchAgent：{LAUNCHD_LABEL}");
+            println!("   plist：{}", plist_path.display());
+            println!("   日志：{}", log_dir.join("sessions-watch.log").display());
+            println!(
+                "   配置：tool={} interval={}s quiet={}s max_age={}d limit={}",
+                opts.tool,
+                opts.interval_secs.clamp(10, 86_400),
+                opts.quiet_secs,
+                opts.max_age_days,
+                opts.limit.clamp(1, 200)
+            );
+            println!("   状态查看：st-cli sessions watch status");
+            println!("   卸载服务：st-cli sessions watch uninstall");
+        } else {
+            println!("✅ Installed and enabled LaunchAgent: {LAUNCHD_LABEL}");
+            println!("   plist: {}", plist_path.display());
+            println!("   log: {}", log_dir.join("sessions-watch.log").display());
+            println!(
+                "   config: tool={} interval={}s quiet={}s max_age={}d limit={}",
+                opts.tool,
+                opts.interval_secs.clamp(10, 86_400),
+                opts.quiet_secs,
+                opts.max_age_days,
+                opts.limit.clamp(1, 200)
+            );
+            println!("   status: st-cli sessions watch status");
+            println!("   uninstall: st-cli sessions watch uninstall");
+        }
     }
 }
 
 pub(crate) fn watch_uninstall_cmd() {
     #[cfg(not(target_os = "macos"))]
     {
-        die("sessions watch uninstall 目前仅支持 macOS LaunchAgent");
+        die(t(
+            "sessions watch uninstall currently supports macOS LaunchAgent only",
+            "sessions watch uninstall 目前仅支持 macOS LaunchAgent",
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -1424,17 +1552,39 @@ pub(crate) fn watch_uninstall_cmd() {
                 .output();
         }
         if plist_path.exists() {
-            std::fs::remove_file(&plist_path)
-                .unwrap_or_else(|e| die(&format!("删除 plist 失败: {e}")));
-            println!("✅ 已卸载 LaunchAgent 并删除：{}", plist_path.display());
+            std::fs::remove_file(&plist_path).unwrap_or_else(|e| {
+                die(&if is_zh() {
+                    format!("删除 plist 失败: {e}")
+                } else {
+                    format!("Failed to remove plist: {e}")
+                })
+            });
+            if is_zh() {
+                println!("✅ 已卸载 LaunchAgent 并删除：{}", plist_path.display());
+            } else {
+                println!("✅ Uninstalled LaunchAgent and removed: {}", plist_path.display());
+            }
         } else {
-            println!("ℹ️ LaunchAgent plist 不存在（已完成停用清理）");
+            println!(
+                "{}",
+                t(
+                    "ℹ️ LaunchAgent plist does not exist (already cleaned up)",
+                    "ℹ️ LaunchAgent plist 不存在（已完成停用清理）",
+                )
+            );
         }
         let state_path = watch_state_path(&watch_state_dir());
-        println!(
-            "ℹ️ 本地同步账本已保留（再次安装可断点续传）：{}",
-            state_path.display()
-        );
+        if is_zh() {
+            println!(
+                "ℹ️ 本地同步账本已保留（再次安装可断点续传）：{}",
+                state_path.display()
+            );
+        } else {
+            println!(
+                "ℹ️ Local sync ledger preserved (resumable on reinstall): {}",
+                state_path.display()
+            );
+        }
     }
 }
 
@@ -1515,35 +1665,64 @@ pub(crate) fn watch_status_cmd(json_out: bool) {
         println!(
             "LaunchAgent ({LAUNCHD_LABEL}): {}",
             if loaded {
-                "🟢 已加载"
+                t("🟢 loaded", "🟢 已加载")
             } else {
-                "⚪ 未加载"
+                t("⚪ not loaded", "⚪ 未加载")
             }
         );
         println!(
             "plist: {} ({})",
             plist_path_str,
-            if plist_exists { "存在" } else { "未安装" }
+            if plist_exists {
+                t("exists", "存在")
+            } else {
+                t("not installed", "未安装")
+            }
         );
     }
     #[cfg(not(target_os = "macos"))]
     {
-        println!("LaunchAgent: 当前平台非 macOS（请以 cron/systemd 状态为准）");
+        println!(
+            "{}",
+            t(
+                "LaunchAgent: non-macOS platform (check cron/systemd status)",
+                "LaunchAgent: 当前平台非 macOS（请以 cron/systemd 状态为准）",
+            )
+        );
     }
 
-    println!("状态文件: {}", state_path.display());
-    println!(
-        "最近检查: {} | 跟踪会话: {count} | 累计同步: {total_batches} 批 / {total_chunks} 块 | 最近错误: {}",
-        if last_tick == 0 {
-            "从未".to_string()
-        } else {
-            format!("unix:{last_tick}")
-        },
-        last_err.unwrap_or("无")
-    );
+    if is_zh() {
+        println!("状态文件: {}", state_path.display());
+        println!(
+            "最近检查: {} | 跟踪会话: {count} | 累计同步: {total_batches} 批 / {total_chunks} 块 | 最近错误: {}",
+            if last_tick == 0 {
+                "从未".to_string()
+            } else {
+                format!("unix:{last_tick}")
+            },
+            last_err.unwrap_or("无")
+        );
+    } else {
+        println!("State file: {}", state_path.display());
+        println!(
+            "Last tick: {} | Tracked sessions: {count} | Synced total: {total_batches} batches / {total_chunks} chunks | Last error: {}",
+            if last_tick == 0 {
+                "never".to_string()
+            } else {
+                format!("unix:{last_tick}")
+            },
+            last_err.unwrap_or("none")
+        );
+    }
 
     if !recent.is_empty() {
-        println!("最近同步会话（最多 5 条）:");
+        println!(
+            "{}",
+            t(
+                "Recently synced sessions (up to 5):",
+                "最近同步会话（最多 5 条）:",
+            )
+        );
         for item in &recent {
             println!(
                 "  [{}] {} ({} msgs) -> {}",
@@ -1556,7 +1735,11 @@ pub(crate) fn watch_status_cmd(json_out: bool) {
     }
 
     if let Some(len) = log_bytes {
-        println!("日志: {} ({} 字节)", log_path.display(), len);
+        if is_zh() {
+            println!("日志: {} ({} 字节)", log_path.display(), len);
+        } else {
+            println!("Log: {} ({} bytes)", log_path.display(), len);
+        }
         if let Ok(txt) = std::fs::read_to_string(&log_path) {
             let lines: Vec<&str> = txt.lines().collect();
             let start = lines.len().saturating_sub(5);

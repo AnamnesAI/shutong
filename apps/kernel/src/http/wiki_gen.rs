@@ -148,7 +148,8 @@ pub(crate) async fn wiki_gen_api(Json(body): Json<serde_json::Value>) -> Json<se
          每个论断尽量标注来源（[记忆]/[结晶]/[语料:文件名]）；不要逐条复述素材，要综合提炼；\
          素材没有支撑的内容不要编造。\n\n素材：\n{}",
         head_chars(&listing, 30000));
-    let out = match llm_chat("你是知识 Wiki 编辑，输出纯文章正文（可含多级标题）。", &prompt, 16000).await {
+    let sys = crate::prompts::prompt_for_space(crate::prompts::WIKI_GEN_SYS, None, None);
+    let out = match llm_chat(&sys, &prompt, 16000).await {
         Ok(o) if !o.is_empty() => o,
         _ => {
             // LLM 失败不再落盘兜底（旧逻辑曾把触顶兜底条目列表写盘覆盖真文——旧逻辑曾覆写已有文档）；
@@ -483,12 +484,15 @@ pub(crate) async fn wiki_overview_api(
         Ok(Ok(val)) => Json(val).into_response(),
         Ok(Err(e)) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": e})),
+            Json(crate::api_err::err_json("WIKI_OVERVIEW_FAILED", e)),
         )
             .into_response(),
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": format!("wiki overview worker failed: {e}")})),
+            Json(crate::api_err::err_json(
+                "TASK_FAILED",
+                format!("wiki overview worker failed: {e}"),
+            )),
         )
             .into_response(),
     }
