@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::Args;
 use crate::client::{get, post};
+use crate::i18n::{is_zh, t};
 use crate::pretty;
 
 // ═══ ：CLI 补齐（audit/wiki topics/skill sync/eval）+ 四宿主 setup ═══
@@ -13,13 +14,17 @@ pub(crate) fn audit_cmd(a: &Args) {
     let limit = a.opt("limit").unwrap_or("30").to_string();
     let v = get("/api/audit_log", &[("limit", limit)]);
     let arr = v.as_array().cloned().unwrap_or_default();
-    if arr.is_empty() { println!("（审计日志为空）"); return; }
+    if arr.is_empty() { println!("{}", t("(audit log is empty)", "（审计日志为空）")); return; }
     for r in &arr {
         println!("{}  {}  {}  {}",
             r["ts"].as_str().unwrap_or(""), r["user"].as_str().unwrap_or(""),
             r["action"].as_str().unwrap_or(""), r["target_id"].as_str().unwrap_or(""));
     }
-    println!("共 {} 条", arr.len());
+    if is_zh() {
+        println!("共 {} 条", arr.len());
+    } else {
+        println!("Total: {} entries", arr.len());
+    }
 }
 
 pub(crate) fn wiki_topics_cmd(a: &Args) {
@@ -30,11 +35,20 @@ pub(crate) fn wiki_topics_cmd(a: &Args) {
     }
     let v = get("/api/v2/wiki/topics", &[]);
     let topics = v["topics"].as_array().cloned().unwrap_or_default();
-    for t in topics.iter().take(50) {
-        let n = t["members"].as_array().map(|m| m.len()).unwrap_or(0);
-        println!("{}  {}（{} 实体）", t["id"].as_str().unwrap_or(""), t["label"].as_str().unwrap_or(""), n);
+    for topic in topics.iter().take(50) {
+        let n = topic["members"].as_array().map(|m| m.len()).unwrap_or(0);
+        if is_zh() {
+            println!("{}  {}（{} 实体）", topic["id"].as_str().unwrap_or(""), topic["label"].as_str().unwrap_or(""), n);
+        } else {
+            println!("{}  {} ({} entities)", topic["id"].as_str().unwrap_or(""), topic["label"].as_str().unwrap_or(""), n);
+        }
     }
-    println!("共 {} 主题（--rebuild 重建投影）", v["count"].as_u64().unwrap_or(topics.len() as u64));
+    let count = v["count"].as_u64().unwrap_or(topics.len() as u64);
+    if is_zh() {
+        println!("共 {} 主题（--rebuild 重建投影）", count);
+    } else {
+        println!("Total: {} topics (--rebuild to rebuild projection)", count);
+    }
 }
 
 /// 技能区块标记（旧工具同源同标记，幂等互认）
@@ -80,9 +94,12 @@ pub(crate) fn skill_sync_cmd(a: &Args) {
     let enabled: Vec<&Value> = skills.as_array().map(|arr|
         arr.iter().filter(|s| skill_is_enabled(s)).collect()).unwrap_or_default();
     let body = enabled.iter().map(|s|
-        format!("### 团队技能：{}\n{}\n", s["name"].as_str().unwrap_or(""), s["body"].as_str().unwrap_or("")))
+        format!("{} {}\n{}\n", t("### Team Skill:", "### 团队技能："), s["name"].as_str().unwrap_or(""), s["body"].as_str().unwrap_or("")))
         .collect::<Vec<_>>().join("\n");
-    let section = format!("\n{SKILLS_SYNC_BEGIN}\n\n## 书童团队技能（自动同步，勿手改本区块）\n\n{body}\n{SKILLS_SYNC_END}\n");
+    let section = format!(
+        "\n{SKILLS_SYNC_BEGIN}\n\n{}\n\n{body}\n{SKILLS_SYNC_END}\n",
+        t("## Shutong Team Skills (auto-synced, do not edit manually)", "## 书童团队技能（自动同步，勿手改本区块）")
+    );
     let home = std::env::var("HOME").unwrap_or_default();
     let hosts: Vec<std::path::PathBuf> = match a.opt("agents") {
         Some(p) => vec![std::path::PathBuf::from(p)],
@@ -103,15 +120,30 @@ pub(crate) fn skill_sync_cmd(a: &Args) {
         };
         match std::fs::write(&h, new) {
             Ok(()) => {
-                println!("✅ {} 个技能 → {}", enabled.len(), h.display());
+                if is_zh() {
+                    println!("✅ {} 个技能 → {}", enabled.len(), h.display());
+                } else {
+                    println!("✅ {} skills -> {}", enabled.len(), h.display());
+                }
                 written += 1;
             }
             // 单宿主失败原因不再被 is_ok 吞——多宿主一败一成时
             // 须能看到失败侧原因（权限/磁盘/路径等），否则只剩「未写入任何宿主」误诊
-            Err(e) => println!("❌ 写入失败 {}：{e}", h.display()),
+            Err(e) => {
+                if is_zh() {
+                    println!("❌ 写入失败 {}：{e}", h.display());
+                } else {
+                    println!("❌ Failed to write {}: {e}", h.display());
+                }
+            }
         }
     }
-    if written == 0 { println!("⚠️ 未写入任何宿主（目录不存在？--agents 指定路径）"); }
+    if written == 0 {
+        println!("{}", t(
+            "⚠️ No host files written (directory missing? Use --agents to specify path)",
+            "⚠️ 未写入任何宿主（目录不存在？--agents 指定路径）",
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -79,6 +79,31 @@ const ACTION_TITLE_KEYS: Record<string, MessageKey> = {
 
 const kindLabel = (k: string) => (KIND_KEYS[k] ? t(KIND_KEYS[k]) : k)
 const flagLabel = (fk: string) => (FLAG_KEYS[fk] ? t(FLAG_KEYS[fk]) : fk)
+
+const FLAG_REASON_KEYS: Record<string, MessageKey> = {
+  contradiction: 'review.reason.contradiction',
+  expired: 'review.reason.expired',
+  unverified: 'review.reason.unverified',
+  entity_canon: 'review.reason.entity_canon',
+  impact: 'review.reason.impact',
+}
+
+function flagReason(r: Row): string {
+  const code = text(r.reason_code)
+  const fallback = text(r.reason) || text(r.detail)
+  const params = (r.reason_params && typeof r.reason_params === 'object') ? (r.reason_params as Record<string, unknown>) : {}
+  if (code === 'near_duplicate') {
+    if (params.sim != null && params.sim !== '') {
+      const simVal = typeof params.sim === 'number' ? params.sim.toFixed(2) : String(params.sim)
+      return t('review.reason.near_duplicate', { sim: simVal })
+    }
+    return t('review.reason.near_duplicate_simple')
+  }
+  if (code && FLAG_REASON_KEYS[code]) {
+    return t(FLAG_REASON_KEYS[code])
+  }
+  return fallback
+}
 const actionTitle = (a: string) => (ACTION_TITLE_KEYS[a] ? t(ACTION_TITLE_KEYS[a]) : a)
 
 const KIND_BADGE: Record<string, 'default' | 'secondary' | 'outline' | 'destructive' | 'warning' | undefined> = {
@@ -679,7 +704,7 @@ export function ReviewPage({ initialKind = 'all' }: { initialKind?: string }) {
                             <span className="shrink-0 font-mono text-[10.5px] text-subtle">{text(r.created_at).slice(0, 10)}</span>
                           </div>
                           <div className="mt-1 line-clamp-1 text-[13px] font-medium text-ink">
-                            {flagLabel(fk)}: {text(r.reason)}
+                            {flagLabel(fk)}: {flagReason(r)}
                           </div>
                           {text(r.recommended) && (
                             <div className="mt-1 font-mono text-[10.5px] text-primary">
@@ -692,6 +717,7 @@ export function ReviewPage({ initialKind = 'all' }: { initialKind?: string }) {
                     const it = entry.row
                     const rawTitle = text(it.title)
                     const bare = it.flag_kind ? rawTitle.replace(new RegExp(`^${text(it.flag_kind)}:\\s*`), '') : rawTitle
+                    const localizedDetail = text(it.reason_code) && text(it.reason_code) !== 'generic' ? flagReason(it) : text(it.detail)
                     const showTitle = bare && bare === text(it.detail) ? flagLabel(text(it.flag_kind)) || bare : bare || rawTitle
                     return (
                       <FlushRow key={entry.key} selected={selected} onSelect={() => { setSelectedKey(entry.key); setPreview(null); setMsg('') }}>
@@ -703,7 +729,7 @@ export function ReviewPage({ initialKind = 'all' }: { initialKind?: string }) {
                           <span className="shrink-0 font-mono text-[10.5px] text-subtle">{text(it.created_at).slice(0, 10)}</span>
                         </div>
                         <div className="mt-1 line-clamp-1 text-[13px] font-medium text-ink">{showTitle}</div>
-                        <p className="mt-0.5 line-clamp-1 text-[11.5px] text-ink2">{text(it.detail).slice(0, 120)}</p>
+                        <p className="mt-0.5 line-clamp-1 text-[11.5px] text-ink2">{localizedDetail.slice(0, 120)}</p>
                       </FlushRow>
                     )
                   })}
@@ -830,7 +856,7 @@ export function ReviewPage({ initialKind = 'all' }: { initialKind?: string }) {
                       {text(r.created_at) && text(r.created_at).slice(0, 10)}
                     </span>
                   </div>
-                  <h2 className="mt-1.5 mb-0 text-[15px] font-semibold text-ink">{flagLabel(fk)}: {text(r.reason)}</h2>
+                  <h2 className="mt-1.5 mb-0 text-[15px] font-semibold text-ink">{flagLabel(fk)}: {flagReason(r)}</h2>
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
                   <div className="mx-auto max-w-3xl space-y-3">

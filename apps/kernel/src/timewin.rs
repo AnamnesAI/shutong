@@ -680,7 +680,185 @@ pub(crate) fn parse_chinese_time_window_span(
             residual,
         });
     }
-    None
+    parse_english_time_window_span(&norm, today)
+}
+
+fn h7_en_month(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn h7_en_standalone_ymd(norm: &str, start: usize, end: usize) -> bool {
+    let prev_ok = start == 0
+        || !matches!(
+            norm[..start].chars().next_back(),
+            Some(c) if c.is_alphanumeric() || c == '_' || c == '-'
+        );
+    let next_ok = end == norm.len()
+        || !matches!(
+            norm[end..].chars().next(),
+            Some(c) if c.is_alphanumeric() || c == '_' || c == '-'
+        );
+    prev_ok && next_ok
+}
+
+fn parse_english_time_window_span(
+    norm: &str,
+    today: chrono::NaiveDate,
+) -> Option<TimeWindowSpan> {
+    static RE_ISO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_MON_DAY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_DAY_MON: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_PAST_DAYS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_REL_FIXED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let mut cands: Vec<H7Cand> = Vec::new();
+
+    let re_iso = RE_ISO.get_or_init(|| {
+        regex::Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap()
+    });
+    for m in re_iso.captures_iter(norm) {
+        let w = m.get(0).unwrap();
+        if !h7_en_standalone_ymd(norm, w.start(), w.end()) {
+            continue;
+        }
+        let (Ok(y), Ok(mo), Ok(d)) = (
+            m.get(1).unwrap().as_str().parse::<i32>(),
+            m.get(2).unwrap().as_str().parse::<u32>(),
+            m.get(3).unwrap().as_str().parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if let Some(dt) = chrono::NaiveDate::from_ymd_opt(y, mo, d) {
+            cands.push((w.start(), w.end(), dt, dt, true));
+        }
+    }
+
+    let re_mon_day = RE_MON_DAY.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
+        )
+        .unwrap()
+    });
+    for m in re_mon_day.captures_iter(norm) {
+        let w = m.get(0).unwrap();
+        let Some(mo) = m.get(1).and_then(|g| h7_en_month(g.as_str())) else {
+            continue;
+        };
+        let Ok(d) = m.get(2).unwrap().as_str().parse::<u32>() else {
+            continue;
+        };
+        if !(1..=31).contains(&d) {
+            continue;
+        }
+        let dt = if let Some(yg) = m.get(3) {
+            let Ok(y) = yg.as_str().parse::<i32>() else {
+                continue;
+            };
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+        } else {
+            h7_recent_monthday(today, mo, d)
+        };
+        if let Some(dt) = dt {
+            cands.push((w.start(), w.end(), dt, dt, true));
+        }
+    }
+
+    let re_day_mon = RE_DAY_MON.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)(?:\s*,?\s*(\d{4}))?\b",
+        )
+        .unwrap()
+    });
+    for m in re_day_mon.captures_iter(norm) {
+        let w = m.get(0).unwrap();
+        let Ok(d) = m.get(1).unwrap().as_str().parse::<u32>() else {
+            continue;
+        };
+        if !(1..=31).contains(&d) {
+            continue;
+        }
+        let Some(mo) = m.get(2).and_then(|g| h7_en_month(g.as_str())) else {
+            continue;
+        };
+        let dt = if let Some(yg) = m.get(3) {
+            let Ok(y) = yg.as_str().parse::<i32>() else {
+                continue;
+            };
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+        } else {
+            h7_recent_monthday(today, mo, d)
+        };
+        if let Some(dt) = dt {
+            cands.push((w.start(), w.end(), dt, dt, true));
+        }
+    }
+
+    let re_past_days = RE_PAST_DAYS.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(?:past|last)\s+(\d+)\s+days?\b").unwrap()
+    });
+    for m in re_past_days.captures_iter(norm) {
+        let w = m.get(0).unwrap();
+        let Ok(n) = m.get(1).unwrap().as_str().parse::<i64>() else {
+            continue;
+        };
+        if !(1..=36500).contains(&n) {
+            continue;
+        }
+        if let Some(s) = today.checked_sub_signed(chrono::Duration::days(n)) {
+            cands.push((w.start(), w.end(), s, today, false));
+        }
+    }
+
+    let re_rel_fixed = RE_REL_FIXED.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(yesterday|today|last\s+week|this\s+week|last\s+month)\b")
+            .unwrap()
+    });
+    for m in re_rel_fixed.find_iter(norm) {
+        let low = m
+            .as_str()
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (ws, we) = match low.as_str() {
+            "yesterday" => {
+                let d = today - chrono::Duration::days(1);
+                (d, d)
+            }
+            "today" => (today, today),
+            "last week" => h7_week_span(today, -1),
+            "this week" => h7_week_span(today, 0),
+            "last month" => h7_month_span_off(today, -1),
+            _ => continue,
+        };
+        cands.push((m.start(), m.end(), ws, we, false));
+    }
+
+    cands.sort_by_key(|c| c.0);
+    let (start, end, ws, we, absolute) = cands.into_iter().next()?;
+    let residual = format!("{} {}", norm[..start].trim_end(), norm[end..].trim_start())
+        .trim()
+        .to_string();
+    Some(TimeWindowSpan {
+        start: fmt_date(ws),
+        end: fmt_date(we),
+        absolute,
+        residual,
+    })
 }
 
 // ── H7 测试：六大类正反矩阵 / 繁简 / 中文数字 / 防误切白名单 / 重叠谓词 / 参数锚 ──
@@ -1109,6 +1287,95 @@ pub(crate) mod h7_temporal_tests {
         assert!(got.absolute, "裸月日 should be absolute anchor");
         assert!(!got.residual.contains("9月9日"), "residual query should strip matched span: {}", got.residual);
         assert!(got.residual.contains("hotel_supply_rate_config"));
+    }
+
+    #[test]
+    fn english_temporal_absolute_and_relative_windows() {
+        let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let t0 = d("2026-10-05"); // Monday
+
+        // YYYY-MM-DD standalone
+        let iso = parse_chinese_time_window_span("Check 2026-09-15 incident", t0).unwrap();
+        assert_eq!((iso.start.as_str(), iso.end.as_str(), iso.absolute), ("2026-09-15", "2026-09-15", true));
+        assert_eq!(iso.residual, "Check incident");
+        assert_eq!(parse_chinese_time_window("log-2026-09-15-v2", t0), None);
+
+        // Month-day & day-month variants (all 12 months, case-insensitive)
+        let cases = [
+            ("Oct 30", "2025-10-30"),
+            ("october 30", "2025-10-30"),
+            ("Oct 30, 2026", "2026-10-30"),
+            ("30 Oct", "2025-10-30"),
+            ("30 October 2026", "2026-10-30"),
+            ("JAN 5", "2026-01-05"),
+            ("15 february 2026", "2026-02-15"),
+            ("Mar 3", "2026-03-03"),
+            ("April 4", "2026-04-04"),
+            ("May 1", "2026-05-01"),
+            ("June 6", "2026-06-06"),
+            ("7 Jul", "2026-07-07"),
+            ("Aug 8", "2026-08-08"),
+            ("September 9", "2026-09-09"),
+            ("Nov 11, 2025", "2025-11-11"),
+            ("25 December 2025", "2025-12-25"),
+        ];
+        for (q, want) in cases {
+            let got = parse_chinese_time_window(q, t0).unwrap_or_else(|| panic!("failed on {q}"));
+            assert_eq!(got, (want.to_string(), want.to_string(), true), "query: {q}");
+        }
+
+        // Year wraparound: Oct 30 when today is 2027-01-02 -> 2026-10-30
+        assert_eq!(
+            parse_chinese_time_window("What happened on Oct 30 about mq-project?", d("2027-01-02")),
+            Some(("2026-10-30".to_string(), "2026-10-30".to_string(), true))
+        );
+
+        // Leap years
+        assert_eq!(
+            parse_chinese_time_window("Feb 29, 2024", t0),
+            Some(("2024-02-29".to_string(), "2024-02-29".to_string(), true))
+        );
+        assert_eq!(parse_chinese_time_window("Feb 29, 2025", t0), None);
+
+        // False-positive guards
+        for q in ["may fail", "march forward", "May 32", "Oct 300"] {
+            assert_eq!(parse_chinese_time_window(q, t0), None, "false positive on {q}");
+        }
+
+        // Relative windows
+        assert_eq!(
+            parse_chinese_time_window("YESTERDAY", t0),
+            Some(("2026-10-04".to_string(), "2026-10-04".to_string(), false))
+        );
+        assert_eq!(
+            parse_chinese_time_window("Today", t0),
+            Some(("2026-10-05".to_string(), "2026-10-05".to_string(), false))
+        );
+        assert_eq!(
+            parse_chinese_time_window("last week", t0),
+            Some(("2026-09-28".to_string(), "2026-10-04".to_string(), false))
+        );
+        assert_eq!(
+            parse_chinese_time_window("THIS WEEK", t0),
+            Some(("2026-10-05".to_string(), "2026-10-11".to_string(), false))
+        );
+        assert_eq!(
+            parse_chinese_time_window("last month", t0),
+            Some(("2026-09-01".to_string(), "2026-09-30".to_string(), false))
+        );
+        assert_eq!(
+            parse_chinese_time_window("past 7 days", t0),
+            Some(("2026-09-28".to_string(), "2026-10-05".to_string(), false))
+        );
+        assert_eq!(
+            parse_chinese_time_window("Last 14 Days", t0),
+            Some(("2026-09-21".to_string(), "2026-10-05".to_string(), false))
+        );
+
+        // Residual stripping
+        let res = parse_chinese_time_window_span("What happened on Oct 30 about mq-project?", t0).unwrap();
+        assert!(!res.residual.contains("Oct 30"), "residual: {}", res.residual);
+        assert!(res.residual.contains("mq-project"), "residual: {}", res.residual);
     }
 }
 

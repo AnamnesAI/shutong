@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::Args;
 use crate::client::{connect_get, urlencode};
+use crate::i18n::{is_zh, t};
 use crate::{die, snip};
 use crate::mcp_tools;
 
@@ -14,30 +15,58 @@ use crate::mcp_tools;
 pub(crate) fn connect_cmd(a: &Args) {
     let target = a.pos(0).trim();
     if target.is_empty() {
-        die("用法: st-cli connect <配对链接|服务器URL> [--key 身份key] [--space 空间]")
+        die(t(
+            "Usage: st-cli connect <pair-url|server-url> [--key identity-key] [--space space]",
+            "用法: st-cli connect <配对链接|服务器URL> [--key 身份key] [--space 空间]",
+        ))
     };
     let (base, key) = match parse_pair_url(target) {
         Some((b, token)) => {
             // 一次性配对兑换（免鉴权端点，UI 与 CLI 同一通道）
             let url = format!("{b}/api/v2/remote_pair/redeem?token={}", urlencode(&token));
-            let r = connect_get(&format!("兑换请求失败（{b}）"), &url, None);
+            let err_prefix = if is_zh() {
+                format!("兑换请求失败（{b}）")
+            } else {
+                format!("Pairing redeem request failed ({b})")
+            };
+            let r = connect_get(&err_prefix, &url, None);
             let v: Value = r.json().unwrap_or(Value::Null);
             if v["ok"].as_bool() != Some(true) {
-                die(&format!("配对链接无效或已过期: {}", v["error"].as_str().unwrap_or("未知错误")));
+                let err_msg = v["error"].as_str().unwrap_or(t("unknown error", "未知错误"));
+                die(&if is_zh() {
+                    format!("配对链接无效或已过期: {err_msg}")
+                } else {
+                    format!("Invalid or expired pairing link: {err_msg}")
+                });
             }
             (b, v["key"].as_str().unwrap_or("").to_string())
         }
         None => {
             let b = target.trim_end_matches('/').to_string();
-            if !b.starts_with("http") { die("目标须为配对链接或 http(s):// 服务器地址") }
+            if !b.starts_with("http") {
+                die(t(
+                    "Target must be a pairing link or http(s):// server URL",
+                    "目标须为配对链接或 http(s):// 服务器地址",
+                ))
+            }
             let k = a.opt("key").unwrap_or_default().to_string();
-            if k.is_empty() { die("直连服务器须提供 --key 身份密钥（或改用配对链接）") }
+            if k.is_empty() {
+                die(t(
+                    "Direct server connection requires --key <identity-key> (or use a pairing link)",
+                    "直连服务器须提供 --key 身份密钥（或改用配对链接）",
+                ))
+            }
             (b, k)
         }
     };
     // 探测：身份有效性与档案（user/role/spaces）
     let req_url = format!("{base}/remote-api/v1/whoami");
-    let r = connect_get(&format!("远端不可达（{base}）"), &req_url, Some(&key));
+    let unreachable_prefix = if is_zh() {
+        format!("远端不可达（{base}）")
+    } else {
+        format!("Remote unreachable ({base})")
+    };
+    let r = connect_get(&unreachable_prefix, &req_url, Some(&key));
     let status = r.status().as_u16();
     let final_url = r.url().to_string();
     let who: Value = r.json().unwrap_or(Value::Null);
@@ -45,11 +74,19 @@ pub(crate) fn connect_cmd(a: &Args) {
     // 登录页，reqwest 跟随后拿 200 HTML → JSON 解析 Null → 旧实现误报「身份密钥
     // 无效（200）：校验失败」误导排障。识别重定向/非 JSON 形态，改报接入指引。
     if let Some(form) = sso_intercepted(&req_url, &final_url, &who) {
-        die(&format!(
-            "目标 /remote-api 经反代 SSO 拦截（{form}）——CLI 接入请用 setup.sh（bash setup.sh host.example.com，按提示输入机器令牌）；connect 直连形态仅适用于无 SSO 的裸域名/内网直连"));
+        die(&if is_zh() {
+            format!("目标 /remote-api 经反代 SSO 拦截（{form}）——CLI 接入请用 setup.sh（bash setup.sh host.example.com，按提示输入机器令牌）；connect 直连形态仅适用于无 SSO 的裸域名/内网直连")
+        } else {
+            format!("Target /remote-api was intercepted by reverse-proxy SSO ({form}) — use setup.sh for CLI onboarding (bash setup.sh host.example.com and enter the machine token); `connect` only supports direct bare domains/intranet without SSO")
+        });
     }
     if status != 200 || who["ok"].as_bool() != Some(true) {
-        die(&format!("身份密钥无效（{status}）：{}", who["error"].as_str().unwrap_or("校验失败")));
+        let err_msg = who["error"].as_str().unwrap_or(t("verification failed", "校验失败"));
+        die(&if is_zh() {
+            format!("身份密钥无效（{status}）：{err_msg}")
+        } else {
+            format!("Invalid identity key ({status}): {err_msg}")
+        });
     }
     let user = who["user"].as_str().unwrap_or("?").to_string();
     let role = who["role"].as_str().unwrap_or("?").to_string();
@@ -75,10 +112,19 @@ pub(crate) fn connect_cmd(a: &Args) {
                 let ps: Vec<String> = pc["spaces"].as_array().map(|xs| xs.iter()
                     .filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
                 if detect_escalation(pr, &ps, &role, &spaces) && !a.flag("repin") {
-                    die(&format!(
-                        "⛔ 服务端声明抬升（钉住 {pr}/{} → 声明 {role}/{}）。已拒绝更新配置。\n\
-                         若确为主人重新授权（服务端用户管理主动变更），用 --repin 显式重钉。",
-                        ps.join(","), spaces.join(",")));
+                    die(&if is_zh() {
+                        format!(
+                            "⛔ 服务端声明抬升（钉住 {pr}/{} → 声明 {role}/{}）。已拒绝更新配置。\n\
+                             若确为主人重新授权（服务端用户管理主动变更），用 --repin 显式重钉。",
+                            ps.join(","), spaces.join(",")
+                        )
+                    } else {
+                        format!(
+                            "⛔ Server claim escalation detected (pinned {pr}/{} -> claimed {role}/{}). Refusing to update config.\n\
+                             If the host owner intentionally re-authorized this identity, re-run with --repin.",
+                            ps.join(","), spaces.join(",")
+                        )
+                    });
                 }
             }
         }
@@ -94,19 +140,38 @@ pub(crate) fn connect_cmd(a: &Args) {
             Ok(mut f) => f.write_all(serde_json::to_string_pretty(&cfg).unwrap_or_default().as_bytes()).is_ok(),
             Err(_) => match std::fs::OpenOptions::new().write(true).truncate(true).open(&path) {
                 Ok(mut f) => f.write_all(serde_json::to_string_pretty(&cfg).unwrap_or_default().as_bytes()).is_ok(),
-                Err(e) => die(&format!("写 {} 失败: {e}", path.display())),
+                Err(e) => die(&if is_zh() {
+                    format!("写 {} 失败: {e}", path.display())
+                } else {
+                    format!("Failed to write {}: {e}", path.display())
+                }),
             },
         }
     };
     #[cfg(not(unix))]
     let written = std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap_or_default()).is_ok();
-    if !written { die(&format!("写 {} 失败", path.display())) }
+    if !written {
+        die(&if is_zh() {
+            format!("写 {} 失败", path.display())
+        } else {
+            format!("Failed to write {}", path.display())
+        })
+    }
     let masked = mask_token(&cfg["key"].as_str().unwrap_or(""));
-    println!("✅ 已连接 {base}");
-    println!("   身份: {user}（{role}）  空间: {}  密钥: {masked}", if space.is_empty() { "-" } else { &space });
-    println!("   配置: {}（0600）", path.display());
-    println!("   记忆仅记录于主机端；本机模型自带，经 MCP 工具面读写。");
-    println!("   下一步: st-cli setup --tool zcode（或其他宿主）自动写入远端 MCP 配置");
+    let space_disp = if space.is_empty() { "-" } else { &space };
+    if is_zh() {
+        println!("✅ 已连接 {base}");
+        println!("   身份: {user}（{role}）  空间: {space_disp}  密钥: {masked}");
+        println!("   配置: {}（0600）", path.display());
+        println!("   记忆仅记录于主机端；本机模型自带，经 MCP 工具面读写。");
+        println!("   下一步: st-cli setup --tool zcode（或其他宿主）自动写入远端 MCP 配置");
+    } else {
+        println!("✅ Connected to {base}");
+        println!("   Identity: {user} ({role})  Space: {space_disp}  Key: {masked}");
+        println!("   Config: {} (0600)", path.display());
+        println!("   Memories are stored on the host; local models read/write via MCP tools.");
+        println!("   Next: st-cli setup --tool zcode (or another host) to configure remote MCP");
+    }
 }
 
 /// /remote-api whoami 的 SSO 拦截判定（纯函数）。
@@ -121,13 +186,25 @@ fn sso_intercepted(request_url: &str, final_url: &str, who: &Value) -> Option<St
     let redirected = !final_url.is_empty() && final_url != request_url;
     if who.is_null() {
         return Some(if redirected {
-            format!("302 跳转→{}", snip(final_url, 100))
+            if is_zh() {
+                format!("302 跳转→{}", snip(final_url, 100))
+            } else {
+                format!("302 redirect -> {}", snip(final_url, 100))
+            }
         } else {
-            "非 JSON 应答（HTML 登录页/代理页）".into()
+            t(
+                "non-JSON response (HTML login/proxy page)",
+                "非 JSON 应答（HTML 登录页/代理页）",
+            )
+            .into()
         });
     }
     if redirected && who["ok"].as_bool() != Some(true) {
-        return Some(format!("302 跳转→{}", snip(final_url, 100)));
+        return Some(if is_zh() {
+            format!("302 跳转→{}", snip(final_url, 100))
+        } else {
+            format!("302 redirect -> {}", snip(final_url, 100))
+        });
     }
     None
 }

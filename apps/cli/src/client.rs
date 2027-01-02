@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::die;
+use crate::i18n::{is_zh, t};
 use crate::mcp_tools;
 use crate::snip;
 
@@ -100,7 +101,7 @@ pub(crate) fn client() -> &'static reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
-            .unwrap_or_else(|e| die(&format!("HTTP 客户端初始化失败: {e}")))
+            .unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to initialize HTTP client", "HTTP 客户端初始化失败"))))
     })
 }
 
@@ -148,13 +149,16 @@ fn get_impl(path: &str, params: &[(&str, String)], strict: bool) -> (u16, Value)
                     continue; // 令牌轮换窗口自愈：重读镜像重发
                 }
                 if status == 401 {
-                    die("鉴权失败（401）：机器令牌可能刚轮换——请打开书童 App 设置→root 账号与凭据→重置机器令牌，或设 ST_SHUTONG_TOKEN。");
+                    die(t(
+                        "Authentication failed (401): machine token may have rotated — open Shutong App Settings -> Root account & credentials -> Reset machine token, or set ST_SHUTONG_TOKEN.",
+                        "鉴权失败（401）：机器令牌可能刚轮换——请打开书童 App 设置→root 账号与凭据→重置机器令牌，或设 ST_SHUTONG_TOKEN。",
+                    ));
                 }
                 // 对齐 post 的 ≥400 die——原实现把错误体（含内核 5xx JSON、
                 // 反代 SSO 302 落地页）当「空结果」渲染，列表类命令静默打印「（无结果）」。
                 if strict && status >= 400 {
                     let v: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
-                    die(&format!("内核错误 {status}: {v}"));
+                    die(&format!("{} {status}: {v}", t("Kernel error", "内核错误")));
                 }
                 // strict 模式 2xx 非 JSON 即 die（带状态码+前 200 字符）
                 // 旧实现吞成 {"error":"响应非 JSON"}，列表命令把 HTML 错误页渲染成
@@ -162,8 +166,15 @@ fn get_impl(path: &str, params: &[(&str, String)], strict: bool) -> (u16, Value)
                 let parsed = match serde_json::from_str::<Value>(&text) {
                     Ok(v) => v,
                     Err(_) if strict => die(&format!(
-                        "内核响应非 JSON（HTTP {status}）: {}", snip(&text, 200))),
-                    Err(_) => json!({"error": "响应非 JSON", "raw": snip(&text, 200)}),
+                        "{}: {}",
+                        if is_zh() {
+                            format!("内核响应非 JSON（HTTP {status}）")
+                        } else {
+                            format!("Kernel returned non-JSON response (HTTP {status})")
+                        },
+                        snip(&text, 200)
+                    )),
+                    Err(_) => json!({"error": t("Non-JSON response", "响应非 JSON"), "raw": snip(&text, 200)}),
                 };
                 return (status, parsed);
             }
@@ -176,7 +187,11 @@ fn get_impl(path: &str, params: &[(&str, String)], strict: bool) -> (u16, Value)
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     continue;
                 }
-                die(&format!("内核不可达（{url}）: {e}"));
+                if is_zh() {
+                    die(&format!("内核不可达（{url}）: {e}"));
+                } else {
+                    die(&format!("Kernel unreachable ({url}): {e}"));
+                }
             }
         }
     }
@@ -217,17 +232,28 @@ fn post_retry(path: &str, body: Value, retry: bool, extra: &[(&str, String)]) ->
                     return post_retry(path, body, false, extra);
                 }
                 if status == 401 {
-                    die("鉴权失败（401）：机器令牌可能刚轮换——已重读重试仍失败。请打开书童 App 设置→root 账号与凭据→重置机器令牌（镜像会自动同步），或设 ST_SHUTONG_TOKEN 环境变量。");
+                    die(t(
+                        "Authentication failed (401): machine token may have rotated — retry after re-reading also failed. Open Shutong App Settings -> Root account & credentials -> Reset machine token (mirror syncs automatically), or set ST_SHUTONG_TOKEN.",
+                        "鉴权失败（401）：机器令牌可能刚轮换——已重读重试仍失败。请打开书童 App 设置→root 账号与凭据→重置机器令牌（镜像会自动同步），或设 ST_SHUTONG_TOKEN 环境变量。",
+                    ));
                 }
                 if status >= 400 {
                     let v = parsed.unwrap_or(json!({"raw": text}));
-                    die(&format!("内核错误 {status}: {v}"));
+                    die(&format!("{} {status}: {v}", t("Kernel error", "内核错误")));
                 }
                 // post 全 strict——2xx 非 JSON 即 die（带状态码+前 200
                 // 字符），旧实现吞成 {"raw": ...} 继续渲染
                 match parsed {
                     Ok(v) => return v,
-                    Err(_) => die(&format!("内核响应非 JSON（HTTP {status}）: {}", snip(&text, 200))),
+                    Err(_) => die(&format!(
+                        "{}: {}",
+                        if is_zh() {
+                            format!("内核响应非 JSON（HTTP {status}）")
+                        } else {
+                            format!("Kernel returned non-JSON response (HTTP {status})")
+                        },
+                        snip(&text, 200)
+                    )),
                 }
             }
             Err(e) => {
@@ -236,7 +262,11 @@ fn post_retry(path: &str, body: Value, retry: bool, extra: &[(&str, String)]) ->
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     continue;
                 }
-                die(&format!("内核不可达（{url}）: {e}"));
+                if is_zh() {
+                    die(&format!("内核不可达（{url}）: {e}"));
+                } else {
+                    die(&format!("Kernel unreachable ({url}): {e}"));
+                }
             }
         }
     }
@@ -294,13 +324,21 @@ pub(crate) fn post_soft(path: &str, body: Value) -> Result<Value, String> {
                     continue;
                 }
                 if status == 401 {
-                    return Err("鉴权失败（401）".into());
+                    return Err(t("Authentication failed (401)", "鉴权失败（401）").into());
                 }
                 if status >= 400 {
                     return Err(format!("HTTP {status}: {}", snip(&text, 200)));
                 }
                 return serde_json::from_str::<Value>(&text)
-                    .map_err(|_| format!("响应非 JSON（HTTP {status}）: {}", snip(&text, 200)));
+                    .map_err(|_| format!(
+                        "{}: {}",
+                        if is_zh() {
+                            format!("响应非 JSON（HTTP {status}）")
+                        } else {
+                            format!("Non-JSON response (HTTP {status})")
+                        },
+                        snip(&text, 200)
+                    ));
             }
             Err(e) => {
                 if !net_retried {
@@ -308,7 +346,7 @@ pub(crate) fn post_soft(path: &str, body: Value) -> Result<Value, String> {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     continue;
                 }
-                return Err(format!("内核不可达: {}", e.without_url()));
+                return Err(format!("{}: {}", t("Kernel unreachable", "内核不可达"), e.without_url()));
             }
         }
     }
@@ -324,13 +362,13 @@ pub(crate) fn mcp_call_soft(tool: &str, args: Value) -> Result<Value, String> {
     });
     let resp = post_soft("/mcp", body)?;
     if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
-        return Err(format!("MCP 错误: {err}"));
+        return Err(format!("{}: {err}", t("MCP error", "MCP 错误")));
     }
     let text = resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_default();
     if text.is_empty() {
-        return Err("mcp 无结果".into());
+        return Err(t("MCP returned no result", "mcp 无结果").into());
     }
-    serde_json::from_str::<Value>(text).map_err(|e| format!("MCP 响应非 JSON: {e}"))
+    serde_json::from_str::<Value>(text).map_err(|e| format!("{}: {e}", t("MCP returned non-JSON response", "MCP 响应非 JSON")))
 }

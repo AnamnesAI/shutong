@@ -1,4 +1,5 @@
-import { getLocale, t } from './i18n'
+import { formatApiError, getLocale, t } from './i18n'
+export { formatApiError } from './i18n'
 
 // API 客户端——同源 /api/*，统一错误形态（未知端点 404 / 参数错 body.ok=false）
 //
@@ -108,14 +109,14 @@ async function send<T>(path: string, init: RequestInit, opts: ReqOpts = {}, retr
   if (r.status === 404) {
     // 404 两义：路由不存在（未知端点） vs handler 报对象不存在——后端 404 均带 JSON error 时优先用之
     let detail = ''
-    try { const b = await r.json(); if (b && b.error) detail = String(b.error) } catch { /* 空 404 体 */ }
+    try { const b = await r.json(); if (b) detail = formatApiError(b) } catch { /* 空 404 体 */ }
     throw new Error(detail ? t('api.httpStatusError', { detail, status: 404 }) : t('api.unknownEndpoint', { path }))
   }
   if (r.status === 403) {
     // 身份 key 只读面（/ui 完整面）点写/管理按钮 → 后端 JSON error 明示原因，
     // 比「HTTP 403」可理解（身份密钥为只读权限：写操作与管理面请用 owner 账号…）
     let detail = ''
-    try { const b = await r.json(); if (b && b.error) detail = String(b.error) } catch { /* 空体 */ }
+    try { const b = await r.json(); if (b) detail = formatApiError(b) } catch { /* 空体 */ }
     throw new Error(detail || `HTTP 403`)
   }
   if (!r.ok) {
@@ -123,11 +124,11 @@ async function send<T>(path: string, init: RequestInit, opts: ReqOpts = {}, retr
     // 预览」「该记忆已有待处理的失效建议」这类可操作原因不再被抹平成通用「HTTP 409」；
     // 尾带状态码便于调用方判型（原 404 特判的调用方依赖 `HTTP 404` 子串，此处同样保留）
     let detail = ''
-    try { const b = await r.json(); if (b && b.error) detail = String(b.error) } catch { /* 空体 */ }
+    try { const b = await r.json(); if (b) detail = formatApiError(b) } catch { /* 空体 */ }
     throw new Error(detail ? t('api.httpStatusError', { detail, status: r.status }) : `HTTP ${r.status}`)
   }
   const data = opts.tolerateEmptyBody ? await r.json().catch(() => ({})) : await r.json()
-  if (!opts.keepOkFalse && (data?.ok === false || data?.error)) throw new Error(data.error || t('common.operationFailed'))
+  if (!opts.keepOkFalse && (data?.ok === false || data?.error)) throw new Error(formatApiError(data) || t('common.operationFailed'))
   return data as T
 }
 

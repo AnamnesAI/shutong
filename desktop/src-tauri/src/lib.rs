@@ -30,12 +30,67 @@ struct UpdateInfo {
 }
 
 #[allow(dead_code)]
+fn config_json_ui_locale() -> Option<String> {
+  let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+  if let Some(st_home) = std::env::var_os("ST_HOME").filter(|v| !v.is_empty()) {
+    candidates.push(std::path::PathBuf::from(st_home).join("config.json"));
+  } else {
+    #[cfg(desktop)]
+    if let Some(dir) = persistent_data_dir() {
+      candidates.push(dir.join("config.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+      candidates.push(std::path::PathBuf::from(home).join(".shutong").join("config.json"));
+    }
+  }
+  for path in candidates {
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+      if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(loc) = v
+          .get("ui_locale")
+          .and_then(|x| x.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          return Some(loc.to_string());
+        }
+      }
+    }
+  }
+  None
+}
+
+#[allow(dead_code)]
 fn is_zh_locale() -> bool {
+  if let Some(loc) = config_json_ui_locale() {
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("zh") {
+      return true;
+    }
+    if lower.starts_with("en") {
+      return false;
+    }
+    // "auto" or unrecognized -> fall back to OS/system locale
+  }
   for var in ["SHUTONG_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
     if let Ok(val) = std::env::var(var) {
       let trimmed = val.trim().to_ascii_lowercase();
       if !trimmed.is_empty() && trimmed != "c" && trimmed != "posix" {
         return trimmed.starts_with("zh");
+      }
+    }
+  }
+  #[cfg(target_os = "macos")]
+  {
+    if let Ok(out) = std::process::Command::new("defaults")
+      .args(["read", "-g", "AppleLocale"])
+      .output()
+    {
+      if out.status.success() {
+        let locale = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+        if !locale.is_empty() {
+          return locale.starts_with("zh");
+        }
       }
     }
   }
@@ -220,7 +275,7 @@ fn persistent_data_dir() -> Option<PathBuf> {
     return;
   }
   if let Err(e) = std::fs::create_dir_all(&dst) {
-    eprintln!("[data] 无法创建持久化目录 {}: {e}", dst.display());
+    eprintln!("[data] Failed to create persistent directory {}: {e}", dst.display());
     return;
   }
   if let Some(repo) = find_legacy_repo(exe) {
@@ -235,7 +290,7 @@ fn persistent_data_dir() -> Option<PathBuf> {
     ] {
       if let Err(e) = copy_missing(&legacy_data.join(rel), &dst.join(rel)) {
         if legacy_data.join(rel).exists() {
-          eprintln!("[data] 迁移旧 {rel} 失败: {e}");
+          eprintln!("[data] Failed to migrate legacy {rel}: {e}");
         }
       }
     }
@@ -248,7 +303,7 @@ fn persistent_data_dir() -> Option<PathBuf> {
       }
     }
     if let Err(e) = copy_missing(&repo.join("desktop/kernel.db"), &dst.join("kernel.db")) {
-      eprintln!("[data] 迁移旧 kernel.db 失败: {e}");
+      eprintln!("[data] Failed to migrate legacy kernel.db: {e}");
     }
   }
   std::env::set_var("ST_HOME", &dst);
@@ -618,29 +673,38 @@ fn probe_remote_role(base: &str, key: Option<&str>) -> Option<(String, String)> 
 #[cfg(desktop)]
 fn client_offline_page(base: &str) -> String {
     let esc = base.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let title = tr("Cannot Connect to Remote Host", "无法连接远端主机");
+    let desc = tr(
+        "Client mode is enabled (~/.shutong/client.json). Check network and remote server, or choose \"Disconnect Remote\" in the tray menu to return to local mode.",
+        "客户端模式已启用（~/.shutong/client.json）。请检查网络与远端服务；托盘菜单「断开远端」可回到本地模式。",
+    );
+    let btn = tr("Retry", "重试");
     let html = format!(
         r#"<!doctype html><meta charset="utf-8"><body style="font:-apple-system 14px;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f8">
 <div style="text-align:center;max-width:420px">
-<h3 id="t" style="margin:0 0 8px">Cannot Connect to Remote Host</h3>
+<h3 id="t" style="margin:0 0 8px">{title}</h3>
 <p style="color:#666;margin:0 0 16px;word-break:break-all">{esc}</p>
-<p id="d" style="color:#666;font-size:12px;margin:0 0 16px">Client mode is enabled (~/.shutong/client.json). Check network and remote server, or choose "Disconnect Remote" in the tray menu to return to local mode.</p>
-<button id="b" onclick="location.reload()" style="padding:8px 22px;border:1px solid #ccc;border-radius:8px;background:#fff">Retry</button>
-</div>
-<script>(function(){{var l='';try{{l=localStorage.getItem('shutong_locale')||''}}catch(e){{}}if(!l)l=navigator.language||'';if(String(l).toLowerCase().indexOf('zh')===0){{document.getElementById('t').textContent='无法连接远端主机';document.getElementById('d').textContent='客户端模式已启用（~/.shutong/client.json）。请检查网络与远端服务；托盘菜单「断开远端」可回到本地模式。';document.getElementById('b').textContent='重试';}}}})();</script></body>"#);
+<p id="d" style="color:#666;font-size:12px;margin:0 0 16px">{desc}</p>
+<button id="b" onclick="location.reload()" style="padding:8px 22px;border:1px solid #ccc;border-radius:8px;background:#fff">{btn}</button>
+</div></body>"#);
     format!("data:text/html;charset=utf-8,{}", urlencode_min(&html))
 }
 
 #[cfg(desktop)]
 fn client_connecting_page(base: &str) -> String {
     let esc = base.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let title = tr("Connecting to Remote Host…", "正在连接远端主机…");
+    let desc = tr(
+        "Identity probe usually takes a few seconds. If unresponsive, check your network or use \"Disconnect Remote\" from the tray menu to return to local mode.",
+        "身份探测通常需要数秒；若长时间无响应请检查网络，或用托盘菜单「断开远端」回到本地模式。",
+    );
     let html = format!(
         r#"<!doctype html><meta charset="utf-8"><body style="display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f8;font:14px -apple-system">
 <div style="text-align:center;max-width:420px">
-<h3 id="t" style="margin:0 0 8px">Connecting to Remote Host…</h3>
+<h3 id="t" style="margin:0 0 8px">{title}</h3>
 <p style="color:#666;margin:0 0 12px;word-break:break-all">{esc}</p>
-<p id="d" style="color:#888;font-size:12px;margin:0 0 16px">Identity probe usually takes a few seconds. If unresponsive, check your network or use "Disconnect Remote" from the tray menu to return to local mode.</p>
-</div>
-<script>(function(){{var l='';try{{l=localStorage.getItem('shutong_locale')||''}}catch(e){{}}if(!l)l=navigator.language||'';if(String(l).toLowerCase().indexOf('zh')===0){{document.getElementById('t').textContent='正在连接远端主机…';document.getElementById('d').textContent='身份探测通常需要数秒；若长时间无响应请检查网络，或用托盘菜单「断开远端」回到本地模式。';}}}})();</script></body>"#);
+<p id="d" style="color:#888;font-size:12px;margin:0 0 16px">{desc}</p>
+</div></body>"#);
     format!("data:text/html;charset=utf-8,{}", urlencode_min(&html))
 }
 
@@ -685,15 +749,18 @@ async fn write_client_config(base: String, key: String, user: String, role: Stri
                 let escalated = rank(&role) > rank(prev_role)
                     || spaces.iter().any(|s| !prev_spaces.contains(s));
                 if escalated {
-                    return Err(if is_zh_locale() {
-                        format!(
-                            "服务端声明抬升（钉住 {prev_role}/{} → 声明 {role}/{}），已拒绝更新。若确为主人重新授权，请删除 client.json 后重连。",
-                            prev_spaces.join(","), spaces.join(","))
-                    } else {
-                        format!(
-                            "Server claim escalation (pinned {prev_role}/{} → claimed {role}/{}), update rejected. If re-authorized by owner, delete client.json and reconnect.",
-                            prev_spaces.join(","), spaces.join(","))
-                    });
+                    let prev_s = prev_spaces.join(",");
+                    let new_s = spaces.join(",");
+                    let msg = tr(
+                        "Server claim escalation (pinned {prev_role}/{prev_s} -> claimed {role}/{new_s}), update rejected. If re-authorized by owner, delete client.json and reconnect.",
+                        "服务端声明抬升（钉住 {prev_role}/{prev_s} → 声明 {role}/{new_s}），已拒绝更新。若确为主人重新授权，请删除 client.json 后重连。",
+                    );
+                    return Err(
+                        msg.replace("{prev_role}", prev_role)
+                            .replace("{prev_s}", &prev_s)
+                            .replace("{role}", &role)
+                            .replace("{new_s}", &new_s),
+                    );
                 }
             }
         }
@@ -710,7 +777,7 @@ async fn write_client_config(base: String, key: String, user: String, role: Stri
       let mut f = std::fs::OpenOptions::new()
         .write(true).create(true).truncate(true).mode(0o600)
         .open(&tmp)
-        .map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
+        .map_err(|e| format!("{}{}: {e}", tr("Failed to write ", "写入失败："), tmp.display()))?;
       f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
       // fsync 后再 rename：掉电窗口内最坏情况=旧 client.json 原样保留，不出现半写目标
       f.sync_all().map_err(|e| e.to_string())?;
@@ -792,7 +859,7 @@ pub fn run() {
     (true, true) => {
       if std::env::var_os("ST_KERNEL_DB").is_none() {
         eprintln!(
-          "[data] 检测到多套仓库内核数据库（desktop/kernel.db 与 data/kernel.db）；请显式设置 ST_KERNEL_DB，当前暂不自动覆盖或迁移。"
+          "[data] Multiple repo kernel databases detected (desktop/kernel.db and data/kernel.db); set ST_KERNEL_DB explicitly. Skipping automatic overwrite or migration."
         );
       }
       None
@@ -826,30 +893,30 @@ pub fn run() {
         Ok(Some(outcome)) => match outcome {
         BinSyncOutcome::UpToDate => {}
         BinSyncOutcome::Installed(names) => {
-          eprintln!("[data] 首次安装三件套: {} → {}", names.join(", "), bin_dir.display());
+          eprintln!("[data] Installed bundled binaries: {} -> {}", names.join(", "), bin_dir.display());
         }
         BinSyncOutcome::Repaired(names) if !names.is_empty() => {
-          eprintln!("[data] 启动自检补齐缺失 BIN: {} → {}", names.join(", "), bin_dir.display());
+          eprintln!("[data] Restored missing binaries at startup: {} -> {}", names.join(", "), bin_dir.display());
         }
         BinSyncOutcome::Repaired(_) => {}
         BinSyncOutcome::Upgraded { from, to } => {
-          eprintln!("[data] 三件套已原子升级: {from} → {to}（{}）", bin_dir.display());
+          eprintln!("[data] Upgraded bundled binaries atomically: {from} -> {to} ({})", bin_dir.display());
         }
         BinSyncOutcome::Adopted => {
-          eprintln!("[data] 已接管现役三件套清单（{}）", bin_dir.display());
+          eprintln!("[data] Adopted active binary manifest ({})", bin_dir.display());
         }
         BinSyncOutcome::SkippedDowngrade { installed, bundled } => {
-          eprintln!("[data] 拒绝静默降级 BIN: 现役 {installed} > 包内 {bundled}");
+          eprintln!("[data] Refused silent binary downgrade: active {installed} > bundled {bundled}");
         }
         BinSyncOutcome::SkippedUnverifiedExisting => {
-          eprintln!("[data] 保留现役未知构建三件套（避免静默覆盖）；如需换装请运行 scripts/deploy_kernel.sh");
+          eprintln!("[data] Kept unverified active binaries (skipping silent overwrite); run scripts/deploy_kernel.sh to replace");
         }
         BinSyncOutcome::PartialBundleFallback(names) if !names.is_empty() => {
-          eprintln!("[data] 包内三件套不全，仅补齐缺失: {} → {}", names.join(", "), bin_dir.display());
+          eprintln!("[data] Partial bundle fallback, restored missing binaries: {} -> {}", names.join(", "), bin_dir.display());
         }
         BinSyncOutcome::PartialBundleFallback(_) => {}
         },
-        Err(e) => eprintln!("[data] 启动同步 BIN 失败（{}）: {e}", bin_dir.display()),
+        Err(e) => eprintln!("[data] Startup binary sync failed ({}): {e}", bin_dir.display()),
       }
     }
   }
@@ -920,7 +987,7 @@ pub fn run() {
         if let Some(rv) = running_ver.as_deref() {
           if rv != env!("CARGO_PKG_VERSION") {
             eprintln!(
-              "[runtime] 运行中内核版本 ({rv}) 与桌面 App ({}) 不一致，建议重启内核或运行 scripts/deploy_kernel.sh。",
+              "[runtime] Running kernel version ({rv}) differs from desktop App ({}); consider restarting the kernel or running scripts/deploy_kernel.sh.",
               env!("CARGO_PKG_VERSION")
             );
           }
@@ -933,7 +1000,16 @@ pub fn run() {
   tauri::Builder::default()
     .on_page_load(move |window, _| {
       if !compatible_kernel {
-        let _ = window.eval(r#"addEventListener('DOMContentLoaded',()=>{if(document.getElementById('st-compat-banner'))return;const n=document.createElement('div');n.id='st-compat-banner';n.setAttribute('role','alert');n.style.cssText='position:sticky;top:0;z-index:9999;padding:10px 16px;background:#fff3cd;color:#684f00;border-bottom:1px solid #ead58b;font:13px -apple-system';let l='';try{l=localStorage.getItem('shutong_locale')||''}catch(e){}if(!l)l=navigator.language||'';const zh=String(l).toLowerCase().startsWith('zh');n.textContent=zh?'本地服务协议与当前 App 不一致。页面仍可使用，请点击右上角“检查更新”；更新后若仍提示，再重启 Shutong 本地服务。':'Local kernel protocol does not match this App version. You can continue using the page, or click "Check for Updates" in the top-right and restart the Shutong service.';document.body.prepend(n)},{once:true})"#);
+        let banner_text = tr(
+          "Local kernel protocol does not match this App version. You can continue using the page, or click \"Check for Updates\" in the top-right and restart the Shutong service.",
+          "本地服务协议与当前 App 不一致。页面仍可使用，请点击右上角“检查更新”；更新后若仍提示，再重启 Shutong 本地服务。",
+        );
+        let banner_js = serde_json::to_string(banner_text)
+          .unwrap_or_else(|_| "\"Local kernel protocol mismatch.\"".to_string());
+        let script = format!(
+          "addEventListener('DOMContentLoaded',()=>{{if(document.getElementById('st-compat-banner'))return;const n=document.createElement('div');n.id='st-compat-banner';n.setAttribute('role','alert');n.style.cssText='position:sticky;top:0;z-index:9999;padding:10px 16px;background:#fff3cd;color:#684f00;border-bottom:1px solid #ead58b;font:13px -apple-system';n.textContent={banner_js};document.body.prepend(n)}},{{once:true}})"
+        );
+        let _ = window.eval(&script);
       }
     })
     .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1087,11 +1163,11 @@ pub fn run() {
           let target = match probe_remote_role(&base, key.as_deref()) {
             Some((role, user)) => {
               let qs = match &key { Some(k) if !k.is_empty() => format!("?key={}", urlencode_min(k)), _ => String::new() };
-              println!("[client] 远端身份 {user}（{role}）→ {base}/ui");
+              println!("[client] Remote identity {user} ({role}) -> {base}/ui");
               format!("{base}/ui{qs}")
             }
             None => {
-              println!("[client] 远端不可达或密钥无效：{base}");
+              println!("[client] Remote unreachable or invalid key: {base}");
               client_offline_page(&base)
             }
           };
@@ -1101,7 +1177,7 @@ pub fn run() {
             if let Some(w) = h2.get_webview_window("main") {
               match target.parse::<tauri::Url>() {
                 Ok(url) => { let _ = w.navigate(url); }
-                Err(e) => eprintln!("[client] 目标 URL 无效（{e}）：{target}"),
+                Err(e) => eprintln!("[client] Invalid target URL ({e}): {target}"),
               }
               let _ = w.show();
               let _ = w.set_focus();
@@ -2031,5 +2107,82 @@ mod updater_config_tests {
         );
         assert_eq!(resolve_updater_pubkey(None, None), None);
         assert_eq!(resolve_updater_pubkey(Some(""), Some("  ")), None);
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_ui_locale_overrides_env_and_auto_falls_back_to_lang() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&["ST_HOME", "SHUTONG_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "shutong-locale-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("ST_HOME", &tmp);
+        std::env::remove_var("SHUTONG_LANG");
+        std::env::remove_var("LC_ALL");
+        std::env::remove_var("LC_MESSAGES");
+
+        // 1. config.json ui_locale = "zh-CN" beats LANG=en_US.UTF-8
+        std::env::set_var("LANG", "en_US.UTF-8");
+        std::fs::write(tmp.join("config.json"), r#"{"ui_locale":"zh-CN"}"#).unwrap();
+        assert!(is_zh_locale());
+        assert_eq!(tr("Open", "打开"), "打开");
+
+        // 2. config.json ui_locale = "en" beats LANG=zh_CN.UTF-8
+        std::env::set_var("LANG", "zh_CN.UTF-8");
+        std::fs::write(tmp.join("config.json"), r#"{"ui_locale":"en"}"#).unwrap();
+        assert!(!is_zh_locale());
+        assert_eq!(tr("Open", "打开"), "Open");
+
+        // 3. config.json ui_locale = "auto" falls back to LANG
+        std::fs::write(tmp.join("config.json"), r#"{"ui_locale":"auto"}"#).unwrap();
+        std::env::set_var("LANG", "zh_CN.UTF-8");
+        assert!(is_zh_locale());
+        std::env::set_var("LANG", "en_US.UTF-8");
+        assert!(!is_zh_locale());
+
+        // 4. config.json absent falls back to LANG
+        let _ = std::fs::remove_file(tmp.join("config.json"));
+        std::env::set_var("LANG", "zh_CN.UTF-8");
+        assert!(is_zh_locale());
+        std::env::set_var("LANG", "en_US.UTF-8");
+        assert!(!is_zh_locale());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

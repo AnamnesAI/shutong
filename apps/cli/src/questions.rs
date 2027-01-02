@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::die;
+use crate::i18n::t;
 
 /// 基础语义召回评测题集（50 题 × {vector,bm25,hybrid} Recall@k）
 pub(crate) const EVAL_QUESTIONS: &[(&str, &str, &[&str])] = &[
@@ -125,13 +126,13 @@ pub(crate) fn eval_source() -> String {
     const SAMPLE_EVALSET_JSONL: &str = include_str!("../../../docs/evals/sample-evalset.jsonl");
     let external = std::env::var("ST_EVAL_FILE").ok()
         .filter(|p| !p.trim().is_empty())
-        .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("读取 ST_EVAL_FILE 失败: {e}"))));
+        .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to read ST_EVAL_FILE", "读取 ST_EVAL_FILE 失败")))));
     external.unwrap_or_else(|| SAMPLE_EVALSET_JSONL.to_owned())
 }
 
 pub(crate) fn parse_eval_questions(src: &str) -> Vec<EvalQ> {
     src.lines().filter(|l| !l.trim().is_empty()).map(|l| {
-        let v: Value = serde_json::from_str(l).unwrap_or_else(|e| die(&format!("题集 JSONL 解析失败: {e}")));
+        let v: Value = serde_json::from_str(l).unwrap_or_else(|e| die(&format!("{}: {e}", t("Failed to parse question set JSONL", "题集 JSONL 解析失败"))));
         let (decoy, present, invalid) = match v.get("decoy") {
             None => (vec![], false, false),
             Some(Value::Null) => (vec![], true, false),

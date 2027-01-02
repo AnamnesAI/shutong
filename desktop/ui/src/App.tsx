@@ -436,13 +436,19 @@ function useTheme() {
 // 近期洞察 kind→Badge 语义色（风险=destructive 跨域=secondary 空白=outline 其余=default，动态走 default）
 const INSIGHT_BADGE: Record<string, 'destructive' | 'secondary' | 'outline' | 'default'> = {
   '\u98ce\u9669': 'destructive', '\u8de8\u57df': 'secondary', '\u7a7a\u767d': 'outline',
-  risk: 'destructive', 'cross-domain': 'secondary', gap: 'outline',
+  risk: 'destructive', 'cross-domain': 'secondary', cross_domain: 'secondary', gap: 'outline',
 }
 const INSIGHT_KEY: Record<string, MessageKey> = {
   '\u98ce\u9669': 'dash.insight.risk',
   '\u8de8\u57df': 'dash.insight.cross',
   '\u7a7a\u767d': 'dash.insight.gap',
   '\u52a8\u6001': 'dash.insight.trend',
+  risk: 'dash.insight.risk',
+  cross_domain: 'dash.insight.cross',
+  'cross-domain': 'dash.insight.cross',
+  gap: 'dash.insight.gap',
+  activity: 'dash.insight.trend',
+  trend: 'dash.insight.trend',
 }
 
 function ActionStrips() {

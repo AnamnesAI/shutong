@@ -40,8 +40,11 @@ pub(crate) fn due_followups_native() -> Result<serde_json::Value, String> {
         };
         let evolved = latest.get(id).map(|l| l != id).unwrap_or(false);
         // max_tokens 给足——截断的 JSON 无闭合括号必解析失败（教训：300 token 装不下中文小结）
-        let prompt = format!(
-            "记忆「{title}」到了跟进时间。结合关联记忆写一份跟进小结草稿（150字以内）：当初记录的现状、现在是否可能有变化、建议动作。输出JSON：{{\"draft\":\"草稿正文\"}}");
+        let prompt = crate::prompts::prompt_for_space(
+            &crate::prompts::followup_draft_sys(title),
+            Some(&mconn),
+            None,
+        );
         let user = format!("原记忆：{}\n关联记忆：\n{rel_txt}{}", head_chars(content, 300),
             if evolved { "\n注意：该记忆已有更新版本，跟进时应以最新版为准。".to_string() } else { String::new() });
         let Some(jv) = llm_chat_json(&prompt, &user, 800) else {
@@ -568,6 +571,60 @@ pub(crate) fn health_push_flag(conn: &Connection, kind: &str, mem_ids: &str, rea
         VALUES(?,?,?,?, 'open', ?, ?)",
         rusqlite::params![format!("f_{}", &uuid_v4()[..10]), kind, mem_ids, reason,
             now_utc(), (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339()]).is_ok()
+}
+
+/// Extract a similarity score in `[0.0, 1.0]` from a duplicate flag's `reason` string.
+fn extract_sim_from_reason(reason: &str) -> Option<f64> {
+    let mut start: Option<usize> = None;
+    for (idx, ch) in reason.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            let token = &reason[s..idx];
+            if token.contains('.') && !token.starts_with('.') && !token.ends_with('.') {
+                if let Ok(v) = token.parse::<f64>() {
+                    if (0.0..=1.0).contains(&v) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        let token = &reason[s..];
+        if token.contains('.') && !token.starts_with('.') && !token.ends_with('.') {
+            if let Ok(v) = token.parse::<f64>() {
+                if (0.0..=1.0).contains(&v) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Derive a stable `reason_code` and structured `reason_params` for a flag (`I2.1`).
+///
+/// Works for both new English and legacy Chinese `reason` strings so existing
+/// `flags` rows in `memory.db` can be rendered in the user's UI locale.
+pub(crate) fn derive_flag_reason_code(kind: &str, reason: &str) -> (&'static str, serde_json::Value) {
+    match kind {
+        "duplicate" => {
+            let params = match extract_sim_from_reason(reason) {
+                Some(sim) => serde_json::json!({ "sim": sim }),
+                None => serde_json::json!({}),
+            };
+            ("near_duplicate", params)
+        }
+        "contradiction" => ("contradiction", serde_json::json!({})),
+        "expired" => ("expired", serde_json::json!({})),
+        "unverified" => ("unverified", serde_json::json!({})),
+        "entity_canon" => ("entity_canon", serde_json::json!({})),
+        "impact" => ("impact", serde_json::json!({})),
+        _ => ("generic", serde_json::json!({})),
+    }
 }
 
 /// （多源印证独立来源归一）：剥离单一管线/载体前缀，使同一底层文件/会话经不同路径
@@ -1176,7 +1233,10 @@ pub(crate) fn compact_memories_native() -> Result<serde_json::Value, String> {
     if !enabled { return Ok(serde_json::json!({"skipped":"memory_compaction disabled"})); }
     compact_memories_core(
         // 生产 LLM 合并（提示词原样，保持原有行为）
-        |source| llm_chat("你是记忆压缩器。把多条相似的低重要性旧记忆合并为一条综合记忆，保留关键信息但更简洁。只输出合并正文。", source, 300),
+        |source| {
+            let sys = crate::prompts::prompt_for_space(crate::prompts::MEMORY_COMPACT_SYS, None, None);
+            llm_chat(&sys, source, 300)
+        },
         // 生产嵌入：gguf 存在性闸 + 共享嵌入器批量（注入式拆分先例 reprocess_file_with：
         // 生产走共享 Embedder，测试注假向量免真模型依赖）
         |texts| {
@@ -1904,17 +1964,13 @@ pub(crate) fn kg_file_sig(path: &std::path::Path) -> Option<String> {
     file_content_sig(path)
 }
 
-pub(crate) const KG_EXTRACT_SYS: &str = "你是知识图谱抽取器。从给定文本抽取实体与实体间关系。\
-    实体类型用大写英文词（PROJECT/SYSTEM/MODULE/CONCEPT/PROCESS/RULE/PERSON/EVENT）。\
-    实体名必须是名词短语（系统/项目/模块/规则/概念名，保留中文原文）；\
-    禁止把数字、编号、动词短语或句子片段当实体。\
-    关系类型用小写蛇形词（requires/contains/uses/depends_on/integrates_with/manages）。只抽文本明确支持的，不编造。";
+pub(crate) const KG_EXTRACT_SYS: &str = crate::prompts::KG_EXTRACT_SYS;
 
 fn kg_system_prompt(extra: &str) -> String {
     let mut prompt = KG_EXTRACT_SYS.to_owned();
     for name in extra.split(',').map(str::trim) {
         if (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
-            prompt.push_str(&format!(" 可选实体类型：{name}。"));
+            prompt.push_str(&format!(" Optional entity type: {name}."));
         }
     }
     prompt
@@ -1930,22 +1986,22 @@ pub(crate) fn kg_system_prompt_with_ontology(extra: &str, onto: &serde_json::Val
         .filter_map(|v| v.as_str())
         .collect();
     if !etypes.is_empty() {
-        prompt.push_str(&format!(" 优先使用本体实体类型：[{}]。", etypes.join("/")));
+        prompt.push_str(&format!(" Prefer ontology entity types: [{}].", etypes.join("/")));
     }
     let rels: Vec<&str> = onto["relations"]
         .as_object()
         .map(|m| m.keys().map(String::as_str).collect())
         .unwrap_or_default();
     if !rels.is_empty() {
-        prompt.push_str(&format!(" 优先使用本体关系词：[{}]。", rels.join("/")));
+        prompt.push_str(&format!(" Prefer ontology relations: [{}].", rels.join("/")));
     }
-    prompt
+    crate::prompts::prompt_for_space(&prompt, None, None)
 }
 
 #[test]
 fn graph_prompt_extensions_are_optional() {
     assert_eq!(kg_system_prompt(" ,invalid,type!"), KG_EXTRACT_SYS);
-    assert!(kg_system_prompt(" NOTE,DATA_SET ").ends_with(" 可选实体类型：NOTE。 可选实体类型：DATA_SET。"));
+    assert!(kg_system_prompt(" NOTE,DATA_SET ").ends_with(" Optional entity type: NOTE. Optional entity type: DATA_SET."));
     let onto = serde_json::json!({
         "entity_types": ["SERVICE", "RULE"],
         "relations": {"DEPENDS_ON": {}, "GUARDS": {}}
@@ -1986,7 +2042,11 @@ fn kg_chat_extract_with<F, G>(seg: &str, first: F, rescue: G) -> Result<serde_js
 where F: Fn(&str, &str, i64) -> Result<String, LlmSendError>,
       G: Fn(&str, &str, i64) -> Option<serde_json::Value> {
     let onto = crate::kg::load_ontology();
-    let sys = kg_system_prompt_with_ontology(&std::env::var("ST_KG_EXTRA_TYPES").unwrap_or_default(), &onto);
+    let sys = crate::prompts::prompt_for_space(
+        &kg_system_prompt_with_ontology(&std::env::var("ST_KG_EXTRA_TYPES").unwrap_or_default(), &onto),
+        None,
+        None,
+    );
     let instruction = format!("{sys}\n只输出 JSON，不要输出任何其他文字、注释或代码块标记。");
     let out = first(&instruction, &kg_extract_user(seg), KG_EXTRACT_MAX_TOKENS)?;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) {
@@ -2571,8 +2631,8 @@ pub(crate) fn community_summaries_native() -> Result<serde_json::Value, String> 
             listing = format!("主题簇核心实体: {} ({}个实体)\n相关记忆 {matched} 条:\n{}",
                 hubs.iter().take(5).cloned().collect::<Vec<_>>().join(", "), comm["size"], listing.trim_end_matches('\n'));
         }
-        let summary = llm_chat("你是知识主题摘要器。用 3-4 句话概括这个知识主题的核心内容、\
-            团队在此领域的关键决策和经验教训。", &listing, 1000);
+        let topic_sys = crate::prompts::prompt_for_space(crate::prompts::TOPIC_SUMMARY_SYS, None, None);
+        let summary = llm_chat(&topic_sys, &listing, 1000);
         if let Some(s) = summary {
             if !s.trim().is_empty() {
                 conn.execute("INSERT OR REPLACE INTO community_summaries(community_key,summary,hub_entities,created_at)
@@ -4004,10 +4064,12 @@ fn crystal_run_timed(mem: &Connection, rows: &[CrystalRow], vecs: &[Vec<f32>], c
                 &r.3.get(..10).map(|s| s.to_string()).unwrap_or_default(),
                 &r.1.chars().take(60).collect::<String>(), &r.2.chars().take(200).collect::<String>())
         }).collect::<Vec<_>>().join("\n");
-        let art = crystal_llm(&format!("你是知识结晶器。把一组同主题的工作记忆综合成一篇简明的参考文章（{CRYSTAL_CONTENT_CHARS}字内），\
-            每句结论后用 [mem_id] 标注来源。要求提炼跨条目的共性规律/演进脉络，不要逐条复述。\
-            输出JSON：{{\"title\":..., \"content\":..., \"value_score\": 0-10整数（10=能改变认知的洞察）}}。\
-            保守打分：平庸综合≤5分。"), &listing);
+        let crystal_sys = crate::prompts::prompt_for_space(
+            &crate::prompts::crystal_synth_sys(CRYSTAL_CONTENT_CHARS),
+            Some(mem),
+            None,
+        );
+        let art = crystal_llm(&crystal_sys, &listing);
         let Some(art) = art else {
             // 调用失败（多为额度闸拒绝）：记未完成，次夜重试。改前只是跳过，整轮照记完成
             unfinished += 1;
@@ -7029,5 +7091,48 @@ mod exp_t8_crystal_bucket_tests {
             |r| r.get(0),
         ).unwrap();
         assert!(new_inv.is_empty(), "new edge must stay active");
+    }
+
+    #[test]
+    fn i2_1_derive_flag_reason_code_handles_legacy_and_new_reasons() {
+        let (code, params) = derive_flag_reason_code(
+            "duplicate",
+            "疑似重复（相似度 0.91）——请人工确认后合并/替代",
+        );
+        assert_eq!(code, "near_duplicate");
+        assert_eq!(params["sim"], serde_json::json!(0.91));
+
+        let (code, params) = derive_flag_reason_code("duplicate", "near duplicate (sim=0.94)");
+        assert_eq!(code, "near_duplicate");
+        assert_eq!(params["sim"], serde_json::json!(0.94));
+
+        let (code, params) = derive_flag_reason_code("duplicate", "疑似重复");
+        assert_eq!(code, "near_duplicate");
+        assert_eq!(params, serde_json::json!({}));
+
+        assert_eq!(
+            derive_flag_reason_code("contradiction", "两条记忆存在冲突"),
+            ("contradiction", serde_json::json!({}))
+        );
+        assert_eq!(
+            derive_flag_reason_code("expired", "已过期"),
+            ("expired", serde_json::json!({}))
+        );
+        assert_eq!(
+            derive_flag_reason_code("unverified", "unverified claim"),
+            ("unverified", serde_json::json!({}))
+        );
+        assert_eq!(
+            derive_flag_reason_code("entity_canon", "entity_canon: 「A」→「B」"),
+            ("entity_canon", serde_json::json!({}))
+        );
+        assert_eq!(
+            derive_flag_reason_code("impact", "impacted by source update"),
+            ("impact", serde_json::json!({}))
+        );
+        assert_eq!(
+            derive_flag_reason_code("stale", "旧结论"),
+            ("generic", serde_json::json!({}))
+        );
     }
 }

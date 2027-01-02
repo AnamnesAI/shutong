@@ -37,10 +37,51 @@ function formatMessage(template: string, params?: Record<string, string | number
   )
 }
 
+export function hasMessageKey(key: string): key is MessageKey {
+  return Object.prototype.hasOwnProperty.call(en, key)
+}
+
 export function t(key: MessageKey, params?: Record<string, string | number>): string {
   const table = DICT[currentLocale] ?? en
   const raw = table[key] ?? en[key] ?? key
   return formatMessage(raw, params)
+}
+
+export function formatApiError(resOrErr: unknown): string {
+  if (typeof resOrErr === 'string') return resOrErr
+  if (resOrErr instanceof Error) {
+    const withCode = resOrErr as Error & { error_code?: unknown; error_params?: unknown }
+    if (typeof withCode.error_code === 'string') {
+      const code = withCode.error_code.trim()
+      const key = `err.${code}`
+      if (code && hasMessageKey(key)) {
+        const params =
+          withCode.error_params && typeof withCode.error_params === 'object'
+            ? (withCode.error_params as Record<string, string | number>)
+            : undefined
+        return t(key, params)
+      }
+    }
+    return resOrErr.message
+  }
+  if (resOrErr && typeof resOrErr === 'object') {
+    const obj = resOrErr as Record<string, unknown>
+    const code = typeof obj.error_code === 'string' ? obj.error_code.trim() : ''
+    if (code) {
+      const key = `err.${code}`
+      if (hasMessageKey(key)) {
+        const params =
+          obj.error_params && typeof obj.error_params === 'object'
+            ? (obj.error_params as Record<string, string | number>)
+            : undefined
+        return t(key, params)
+      }
+    }
+    if (typeof obj.error === 'string' && obj.error) return obj.error
+    if (obj.error != null) return String(obj.error)
+    if (typeof obj.message === 'string' && obj.message) return obj.message
+  }
+  return ''
 }
 
 function syncDomLocale(locale: Locale) {
@@ -75,6 +116,20 @@ export function setLocale(next: Locale) {
       dispatchEvent(new CustomEvent(LOCALE_CHANGE_EVENT, { detail: next }))
     }
   } catch { /* ignore event dispatch errors */ }
+  try {
+    if (typeof fetch === 'function') {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      try {
+        const key = typeof localStorage !== 'undefined' ? localStorage.getItem('shutong_key') : null
+        if (key) headers['x-shutong-key'] = key
+      } catch { /* ignore storage errors */ }
+      void fetch('/api/config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ui_locale: next }),
+      }).catch(() => { /* ignore errors if unauthenticated or remote */ })
+    }
+  } catch { /* ignore fetch errors */ }
 }
 
 export function toggleLocale() {

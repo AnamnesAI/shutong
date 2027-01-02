@@ -3041,6 +3041,78 @@ pub(crate) fn write_config(v: &serde_json::Value) {
         serde_json::to_string_pretty(v).unwrap_or_default()).ok();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentLanguage {
+    Auto,
+    En,
+    ZhCn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiLocale {
+    Auto,
+    En,
+    ZhCn,
+}
+
+pub(crate) fn parse_content_language(raw: &str) -> Option<ContentLanguage> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(ContentLanguage::Auto),
+        "en" => Some(ContentLanguage::En),
+        "zh" | "zh-cn" | "zh_cn" => Some(ContentLanguage::ZhCn),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_ui_locale(raw: &str) -> Option<UiLocale> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(UiLocale::Auto),
+        "en" => Some(UiLocale::En),
+        "zh" | "zh-cn" | "zh_cn" => Some(UiLocale::ZhCn),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_content_language(
+    space_lang: Option<&str>,
+    cfg_lang: Option<&str>,
+) -> ContentLanguage {
+    space_lang
+        .and_then(parse_content_language)
+        .or_else(|| cfg_lang.and_then(parse_content_language))
+        .unwrap_or(ContentLanguage::Auto)
+}
+
+pub(crate) fn resolve_ui_locale(explicit: Option<&str>, cfg_locale: Option<&str>) -> UiLocale {
+    explicit
+        .and_then(parse_ui_locale)
+        .or_else(|| cfg_locale.and_then(parse_ui_locale))
+        .unwrap_or(UiLocale::Auto)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_ui_locale() -> UiLocale {
+    resolve_ui_locale(None, read_config()["ui_locale"].as_str())
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_content_language() -> ContentLanguage {
+    resolve_content_language(None, read_config()["content_language"].as_str())
+}
+
+#[allow(dead_code)]
+pub(crate) fn space_language_of(conn: &Connection, space_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT language FROM spaces WHERE id=?1",
+        [space_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
 /// 13 个后台智能开关（旧版实现 直译）
 pub(crate) const INTEL: &[(&str, bool, &str, &str)] = &[
     ("background_intelligence", true, "后台智能", "总开关，关闭后所有后台任务停止"),
@@ -3161,12 +3233,13 @@ pub(crate) fn insights_scan_core(m: &Connection, k: &Connection, allow_llm: bool
             [&today], |r| r.get(0)).unwrap_or(0);
         if dup_recent == 0 {
             let mut ev = vec![];
-            if chal > 0 { ev.push(format!("近7天 {chal} 对矛盾声明")); }
-            if dup > 0 { ev.push(format!("近7天 {dup} 条重复标记待人工确认")); }
+            if chal > 0 { ev.push(format!("{chal} contradiction pair(s) in the last 7d")); }
+            if dup > 0 { ev.push(format!("{dup} duplicate flag(s) pending review")); }
             local_line = serde_json::json!({
-                "kind": "动态", "source": "local",
-                "insight": ev.join("；"),
+                "kind": "activity", "source": "local",
+                "insight": ev.join("; "),
                 "evidence": format!("challenges+{chal}/duplicate+{dup}"),
+                "metrics": {"challenges": chal, "duplicates": dup},
             });
             m.execute("INSERT INTO insights(content,created_at) VALUES(?1,?2)",
                 rusqlite::params![local_line.to_string(), now])
@@ -3203,17 +3276,18 @@ pub(crate) fn insights_scan_core(m: &Connection, k: &Connection, allow_llm: bool
             }
         }
         if !ctx.trim().is_empty() {
+            let sys = crate::prompts::prompt_for_space(crate::prompts::INSIGHTS_SCAN_SYS, None, None);
             if let Some(art) = llm_chat_json(
-                "你是知识洞察发现器。分析工作知识图谱结构，发现非显而易见的模式（跨域连接/集中风险/知识空白）。\
-                 输出JSON数组，每条：{\"kind\":\"跨域|风险|空白\",\"title\":\"标题\",\
-                 \"insight\":\"一段话\",\"evidence\":\"引用的具体实体名\"}，最多3条，无发现输出[]。",
+                &sys,
                 &head_chars(&format!("图谱结构：\n{}", ctx), 3000), 1600)
             {
                 if let Some(arr) = art.as_array() {
                     for item in arr.iter().take(3) {
                         let Some(ins) = item["insight"].as_str() else { continue };
-                        let kind = item["kind"].as_str().unwrap_or("跨域");
-                        let title: String = item["title"].as_str().unwrap_or("洞察")
+                        let kind = normalize_insight_kind(
+                            item["kind"].as_str().unwrap_or("cross_domain"),
+                        );
+                        let title: String = item["title"].as_str().unwrap_or("Insight")
                             .chars().take(60).collect();
                         let row = serde_json::json!({
                             "kind": kind, "title": title, "insight": ins,
@@ -3241,9 +3315,56 @@ pub(crate) fn insights_scan_core(m: &Connection, k: &Connection, allow_llm: bool
 /// 参考信号，不再与需人确认的 duplicate/stale 混排）；新增利用率段（召回覆盖率/
 /// 引用率/重搜率/注入成本，整段一行——U1 简报预览按行边界截断时不会出现半段）；
 /// 洞察正文截 200 字符抵消新增两段的长度（简报总长不增）。
+/// Normalize canonical English insight kinds and legacy Chinese kind labels.
+pub(crate) fn normalize_insight_kind(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed {
+        "动态" => "activity",
+        "跨域" => "cross_domain",
+        "风险" => "risk",
+        "空白" => "gap",
+        "洞察" => "insight",
+        _ => match trimmed.to_ascii_lowercase().as_str() {
+            "activity" => "activity",
+            "cross_domain" => "cross_domain",
+            "risk" => "risk",
+            "gap" => "gap",
+            "insight" => "insight",
+            _ => trimmed,
+        },
+    }
+}
+
+/// Render a localized insight kind badge for the target UI locale.
+pub(crate) fn localized_insight_kind(raw: &str, locale: UiLocale) -> &str {
+    let norm = normalize_insight_kind(raw);
+    match resolve_effective_locale(locale) {
+        UiLocale::En => norm,
+        UiLocale::ZhCn => match norm {
+            "activity" => "动态",
+            "cross_domain" => "跨域",
+            "risk" => "风险",
+            "gap" => "空白",
+            "insight" => "洞察",
+            other => other,
+        },
+        UiLocale::Auto => norm,
+    }
+}
+
+fn resolve_effective_locale(locale: UiLocale) -> UiLocale {
+    match locale {
+        UiLocale::Auto => match read_ui_locale() {
+            UiLocale::ZhCn => UiLocale::ZhCn,
+            UiLocale::En | UiLocale::Auto => UiLocale::En,
+        },
+        other => other,
+    }
+}
+
 /// Select up to `limit` distinct insight objects from raw JSON rows ordered newest-first.
 /// Skips malformed JSON or entries lacking a non-empty `insight` string, keeps at most
-/// one `"source": "local"` row (the newest encountered), and deduplicates `(kind, insight)`.
+/// one `"source": "local"` row (the newest encountered), and deduplicates `(normalized_kind, insight)`.
 pub(crate) fn select_distinct_insights(rows: Vec<String>, limit: usize) -> Vec<serde_json::Value> {
     if limit == 0 {
         return Vec::new();
@@ -3264,7 +3385,11 @@ pub(crate) fn select_distinct_insights(rows: Vec<String>, limit: usize) -> Vec<s
             }
             seen_local = true;
         }
-        let kind = v["kind"].as_str().unwrap_or("洞察").to_string();
+        let kind = v["kind"]
+            .as_str()
+            .map(normalize_insight_kind)
+            .unwrap_or("insight")
+            .to_string();
         if !seen_pairs.insert((kind, insight.to_string())) {
             continue;
         }
@@ -3276,104 +3401,803 @@ pub(crate) fn select_distinct_insights(rows: Vec<String>, limit: usize) -> Vec<s
     out
 }
 
-pub(crate) fn briefing_render(m: &Connection, k: &Connection) -> String {
-    let since7_rfc = (chrono::Local::now() - chrono::Duration::days(7))
-        .format("%Y-%m-%dT%H:%M:%S").to_string();
-    let since7_day = (chrono::Local::now() - chrono::Duration::days(7))
-        .format("%Y-%m-%d").to_string();
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingKindCount {
+    pub kind: String,
+    pub count: i64,
+}
 
-    let mem_new: i64 = m.query_row(
-        "SELECT COUNT(*) FROM memories WHERE created_at>=?1", [&since7_rfc], |r| r.get(0))
-        .unwrap_or(0);
-    let corpus_total: i64 = k.query_row(
-        "SELECT COUNT(DISTINCT file) FROM chunks", [], |r| r.get(0)).unwrap_or(0);
-    let corpus_new: i64 = k.query_row(
-        "SELECT COUNT(DISTINCT file) FROM chunks WHERE date>=?1", [&since7_day], |r| r.get(0))
-        .unwrap_or(0);
-    let crystals: i64 = m.query_row(
-        "SELECT COUNT(*) FROM crystals", [], |r| r.get(0)).unwrap_or(0);
-    // 近24h 零产出异常计数（未解决口径；表缺失=旧库未升级按 0 计，不挡简报）
-    let since24 = (chrono::Utc::now() - chrono::Duration::hours(24))
-        .format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-    let anomaly_24h: i64 = k.query_row(
-        "SELECT COUNT(*) FROM ingest_anomalies WHERE resolved_at='' AND time>=?1",
-        [&since24], |r| r.get(0)).unwrap_or(0);
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingFlagItem {
+    pub kind: String,
+    pub reason: String,
+}
 
-    // 近7天新增语料按类型分组（chunks.type；样本截断防超长文件名撑爆行）
-    let mut corpus_lines = String::new();
-    if let Ok(mut st) = k.prepare(
-        "SELECT type, COUNT(DISTINCT file) AS n, MIN(file) AS sample FROM chunks \
-         WHERE date>=?1 GROUP BY type ORDER BY n DESC LIMIT 10") {
-        if let Ok(it) = st.query_map([&since7_day], |r| {
-            Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(2)?))
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingAutoSample {
+    pub action: String,
+    pub target_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingGovernanceSnapshot {
+    pub manual_total: i64,
+    pub manual_by_kind: Vec<BriefingKindCount>,
+    pub top_flags: Vec<BriefingFlagItem>,
+    pub unverified_open: i64,
+    pub unverified_expired: i64,
+    pub review_auto_7d_count: usize,
+    pub review_auto_by_action: Vec<BriefingKindCount>,
+    pub review_auto_samples: Vec<BriefingAutoSample>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingTopicCount {
+    pub topic: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingUtilizationSnapshot {
+    pub recalled_30d: i64,
+    pub active_total: i64,
+    pub recall_coverage_pct: Option<i64>,
+    pub cited_30d: i64,
+    pub cite_collected: bool,
+    pub citation_rate_pct: Option<i64>,
+    pub re_search_rate_pct: Option<i64>,
+    pub rule_chars: usize,
+    pub mcp_chars: usize,
+    pub injection_total_chars: usize,
+    pub freshness_pct: Option<i64>,
+    pub claim_coverage_pct: Option<i64>,
+    pub gap_topics: Vec<BriefingTopicCount>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingInsightItem {
+    pub kind: String,
+    pub insight: String,
+    pub evidence: String,
+    pub source: Option<String>,
+    pub metrics: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingCorpusItem {
+    pub corpus_type: String,
+    pub count: i64,
+    pub sample: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingMemoryItem {
+    pub mem_type: String,
+    pub importance: f64,
+    pub title: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BriefingSnapshot {
+    pub generated_at: String,
+    pub mem_new_7d: i64,
+    pub corpus_total: i64,
+    pub corpus_new_7d: i64,
+    pub crystals_total: i64,
+    pub anomaly_24h: i64,
+    pub governance: BriefingGovernanceSnapshot,
+    pub utilization: BriefingUtilizationSnapshot,
+    pub insights: Vec<BriefingInsightItem>,
+    pub recent_corpus: Vec<BriefingCorpusItem>,
+    pub top_memories: Vec<BriefingMemoryItem>,
+}
+
+impl BriefingSnapshot {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let manual_by_kind: Vec<serde_json::Value> = self
+            .governance
+            .manual_by_kind
+            .iter()
+            .map(|x| serde_json::json!({ "kind": x.kind, "count": x.count }))
+            .collect();
+        let top_flags: Vec<serde_json::Value> = self
+            .governance
+            .top_flags
+            .iter()
+            .map(|f| serde_json::json!({ "kind": f.kind, "reason": f.reason }))
+            .collect();
+        let review_auto_by_action: Vec<serde_json::Value> = self
+            .governance
+            .review_auto_by_action
+            .iter()
+            .map(|x| serde_json::json!({ "kind": x.kind, "count": x.count }))
+            .collect();
+        let review_auto_samples: Vec<serde_json::Value> = self
+            .governance
+            .review_auto_samples
+            .iter()
+            .map(|s| serde_json::json!({ "action": s.action, "target_id": s.target_id }))
+            .collect();
+        let gap_topics: Vec<serde_json::Value> = self
+            .utilization
+            .gap_topics
+            .iter()
+            .map(|t| serde_json::json!({ "topic": t.topic, "count": t.count }))
+            .collect();
+        let insights: Vec<serde_json::Value> = self
+            .insights
+            .iter()
+            .map(|i| {
+                let mut obj = serde_json::json!({
+                    "kind": i.kind,
+                    "insight": i.insight,
+                    "evidence": i.evidence,
+                });
+                if let Some(ref src) = i.source {
+                    obj["source"] = serde_json::json!(src);
+                }
+                if let Some(ref m) = i.metrics {
+                    obj["metrics"] = m.clone();
+                }
+                obj
+            })
+            .collect();
+        let recent_corpus: Vec<serde_json::Value> = self
+            .recent_corpus
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "type": c.corpus_type,
+                    "count": c.count,
+                    "sample": c.sample,
+                })
+            })
+            .collect();
+        let top_memories: Vec<serde_json::Value> = self
+            .top_memories
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "type": m.mem_type,
+                    "importance": m.importance,
+                    "title": m.title,
+                    "date": m.date,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "generated_at": self.generated_at,
+            "mem_new_7d": self.mem_new_7d,
+            "corpus_total": self.corpus_total,
+            "corpus_new_7d": self.corpus_new_7d,
+            "crystals_total": self.crystals_total,
+            "anomaly_24h": self.anomaly_24h,
+            "governance": {
+                "manual_total": self.governance.manual_total,
+                "manual_by_kind": manual_by_kind,
+                "top_flags": top_flags,
+                "unverified_open": self.governance.unverified_open,
+                "unverified_expired": self.governance.unverified_expired,
+                "review_auto_7d_count": self.governance.review_auto_7d_count,
+                "review_auto_by_action": review_auto_by_action,
+                "review_auto_samples": review_auto_samples,
+            },
+            "utilization": {
+                "recalled_30d": self.utilization.recalled_30d,
+                "active_total": self.utilization.active_total,
+                "recall_coverage_pct": self.utilization.recall_coverage_pct,
+                "cited_30d": self.utilization.cited_30d,
+                "cite_collected": self.utilization.cite_collected,
+                "citation_rate_pct": self.utilization.citation_rate_pct,
+                "re_search_rate_pct": self.utilization.re_search_rate_pct,
+                "rule_chars": self.utilization.rule_chars,
+                "mcp_chars": self.utilization.mcp_chars,
+                "injection_total_chars": self.utilization.injection_total_chars,
+                "freshness_pct": self.utilization.freshness_pct,
+                "claim_coverage_pct": self.utilization.claim_coverage_pct,
+                "gap_topics": gap_topics,
+            },
+            "insights": insights,
+            "recent_corpus": recent_corpus,
+            "top_memories": top_memories,
+        })
+    }
+}
+
+fn pct_opt(a: i64, b: i64) -> Option<i64> {
+    if b == 0 {
+        None
+    } else {
+        Some(((a as f64 / b as f64) * 100.0).round() as i64)
+    }
+}
+
+fn fmt_pct_opt(v: Option<i64>) -> String {
+    v.map(|p| format!("{p}%")).unwrap_or_else(|| "—".to_string())
+}
+
+fn snapshot_governance(m: &Connection) -> BriefingGovernanceSnapshot {
+    let mut manual_by_kind: Vec<BriefingKindCount> = Vec::new();
+    if let Ok(mut st) = m.prepare(
+        "SELECT kind, COUNT(*) AS n FROM flags WHERE status='open' AND kind!='unverified' \
+         GROUP BY kind ORDER BY n DESC, kind ASC",
+    ) {
+        if let Ok(it) = st.query_map([], |r| {
+            Ok(BriefingKindCount {
+                kind: r.get::<_, String>(0)?,
+                count: r.get::<_, i64>(1)?,
+            })
         }) {
             for row in it.flatten() {
-                let sample: String = row.2.chars().take(60).collect();
-                corpus_lines.push_str(&format!("- **{}** ×{}：{}\n", row.0, row.1, sample));
+                manual_by_kind.push(row);
+            }
+        }
+    }
+    let manual_total: i64 = manual_by_kind.iter().map(|x| x.count).sum();
+    let mut top_flags: Vec<BriefingFlagItem> = Vec::new();
+    if !manual_by_kind.is_empty() {
+        if let Ok(mut st) = m.prepare(
+            "SELECT kind, reason FROM flags WHERE status='open' AND kind!='unverified' \
+             ORDER BY created_at DESC LIMIT 6",
+        ) {
+            if let Ok(it) = st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (kind, reason) in it.flatten() {
+                    let r: String = reason.chars().take(70).collect();
+                    top_flags.push(BriefingFlagItem { kind, reason: r });
+                }
+            }
+        }
+    }
+    let uv_open: i64 = m
+        .query_row(
+            "SELECT COUNT(*) FROM flags WHERE kind='unverified' AND status='open'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let uv_expired: i64 = m
+        .query_row(
+            "SELECT COUNT(*) FROM flags WHERE kind='unverified' AND status='expired'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let since7 = (chrono::Utc::now() - chrono::Duration::days(7))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let mut arows: Vec<(String, String, String)> = Vec::new();
+    if let Ok(mut st) = m.prepare(
+        "SELECT ts, IFNULL(action,''), IFNULL(target_id,'') FROM audit_log \
+         WHERE user='review_auto' AND ts>=?1 ORDER BY ts DESC",
+    ) {
+        if let Ok(it) = st.query_map([&since7], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            arows.extend(it.flatten());
+        }
+    }
+    let strip = |a: &str| a.strip_prefix("auto.").unwrap_or(a).to_string();
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for (_, action, _) in &arows {
+        let action = strip(action);
+        match counts.iter_mut().find(|(a, _)| a == &action) {
+            Some(e) => e.1 += 1,
+            None => counts.push((action, 1)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let review_auto_by_action = counts
+        .into_iter()
+        .map(|(kind, count)| BriefingKindCount {
+            kind,
+            count: count as i64,
+        })
+        .collect();
+    let review_auto_samples = arows
+        .iter()
+        .take(2)
+        .map(|(_, action, target)| BriefingAutoSample {
+            action: strip(action),
+            target_id: target.chars().take(24).collect(),
+        })
+        .collect();
+
+    BriefingGovernanceSnapshot {
+        manual_total,
+        manual_by_kind,
+        top_flags,
+        unverified_open: uv_open,
+        unverified_expired: uv_expired,
+        review_auto_7d_count: arows.len(),
+        review_auto_by_action,
+        review_auto_samples,
+    }
+}
+
+fn snapshot_utilization(m: &Connection, k: &Connection) -> BriefingUtilizationSnapshot {
+    crate::rules_api::guidance_ensure(m);
+    let budget = crate::rules_api::rules_budget();
+    let rows = crate::rules_api::rules_host_rows(m, budget);
+    let (kept, dropped) = crate::rules_api::rules_budget_select(&rows, budget);
+    let rule_chars = crate::rules_api::rules_block_markdown_budgeted(&kept, &dropped, budget)
+        .chars()
+        .count();
+    let mcp_chars: usize = crate::mcp_tools::TOOLS
+        .iter()
+        .map(|t| t.2.chars().count())
+        .sum();
+
+    let since30 = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+    let active_total: i64 = m
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE status='active'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let recalled: i64 = k
+        .query_row(
+            "SELECT COUNT(DISTINCT memory_id) FROM access_log WHERE ts>=?1 AND memory_id<>''",
+            [&since30],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let cite_any: i64 = k
+        .query_row(
+            "SELECT COUNT(*) FROM access_log WHERE source='cite'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let cited: i64 = k
+        .query_row(
+            "SELECT COUNT(DISTINCT memory_id) FROM access_log WHERE ts>=?1 AND source='cite' AND memory_id<>''",
+            [&since30],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut qrows: Vec<(String, String, String)> = Vec::new();
+    if let Ok(mut st) = k.prepare("SELECT ts, user, query FROM query_log WHERE ts>=?1") {
+        if let Ok(it) = st.query_map([&since30], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            qrows.extend(it.flatten());
+        }
+    }
+
+    let since90 = (chrono::Utc::now() - chrono::Duration::days(90))
+        .format("%Y-%m-%d")
+        .to_string();
+    let health_rows = u4_health_rows(m);
+    let (fresh_n, mem_n, cov_n, cov_den) = u4_health_rates(&health_rows, &since90);
+
+    let mut topics: Vec<(String, usize)> = Vec::new();
+    if let Some((_, hits)) = u4_re_search_hits(&qrows) {
+        for (_, topic) in hits {
+            match topics.iter_mut().find(|(t, _)| *t == topic) {
+                Some(e) => e.1 += 1,
+                None => topics.push((topic, 1)),
+            }
+        }
+    }
+    topics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let gap_topics = topics
+        .into_iter()
+        .take(3)
+        .map(|(topic, count)| BriefingTopicCount {
+            topic: topic.chars().take(24).collect(),
+            count,
+        })
+        .collect();
+
+    let re_search_rate_pct = re_search_rate(&qrows).and_then(|(a, b)| pct_opt(a as i64, b as i64));
+
+    BriefingUtilizationSnapshot {
+        recalled_30d: recalled,
+        active_total,
+        recall_coverage_pct: pct_opt(recalled, active_total),
+        cited_30d: cited,
+        cite_collected: cite_any > 0,
+        citation_rate_pct: if cite_any == 0 {
+            None
+        } else {
+            pct_opt(cited, recalled)
+        },
+        re_search_rate_pct,
+        rule_chars,
+        mcp_chars,
+        injection_total_chars: rule_chars + mcp_chars,
+        freshness_pct: pct_opt(fresh_n as i64, mem_n as i64),
+        claim_coverage_pct: pct_opt(cov_n as i64, cov_den as i64),
+        gap_topics,
+    }
+}
+
+pub(crate) fn briefing_snapshot(m: &Connection, k: &Connection) -> BriefingSnapshot {
+    let since7_rfc = (chrono::Local::now() - chrono::Duration::days(7))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let since7_day = (chrono::Local::now() - chrono::Duration::days(7))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let mem_new: i64 = m
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE created_at>=?1",
+            [&since7_rfc],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let corpus_total: i64 = k
+        .query_row("SELECT COUNT(DISTINCT file) FROM chunks", [], |r| r.get(0))
+        .unwrap_or(0);
+    let corpus_new: i64 = k
+        .query_row(
+            "SELECT COUNT(DISTINCT file) FROM chunks WHERE date>=?1",
+            [&since7_day],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let crystals: i64 = m
+        .query_row("SELECT COUNT(*) FROM crystals", [], |r| r.get(0))
+        .unwrap_or(0);
+    let since24 = (chrono::Utc::now() - chrono::Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+    let anomaly_24h: i64 = k
+        .query_row(
+            "SELECT COUNT(*) FROM ingest_anomalies WHERE resolved_at='' AND time>=?1",
+            [&since24],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut recent_corpus = Vec::new();
+    if let Ok(mut st) = k.prepare(
+        "SELECT type, COUNT(DISTINCT file) AS n, MIN(file) AS sample FROM chunks \
+         WHERE date>=?1 GROUP BY type ORDER BY n DESC LIMIT 10",
+    ) {
+        if let Ok(it) = st.query_map([&since7_day], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (corpus_type, count, sample_raw) in it.flatten() {
+                let sample: String = sample_raw.chars().take(60).collect();
+                recent_corpus.push(BriefingCorpusItem {
+                    corpus_type,
+                    count,
+                    sample,
+                });
             }
         }
     }
 
-    // Insights (insights.content is JSON {kind,insight,evidence}); truncate body to 200 chars
-    // (append '…' when exceeded) to offset the governance/utilization sections.
-    let mut insight_lines = String::new();
-    let mut insight_n = 0i64;
+    let mut insights = Vec::new();
     if let Ok(mut st) = m.prepare(
-        "SELECT content, created_at FROM insights WHERE created_at>=?1 ORDER BY created_at DESC LIMIT 25") {
+        "SELECT content, created_at FROM insights WHERE created_at>=?1 ORDER BY created_at DESC LIMIT 25",
+    ) {
         if let Ok(it) = st.query_map([&since7_rfc], |r| {
-            Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
             let raws: Vec<String> = it.flatten().map(|(raw, _ts)| raw).collect();
             for v in select_distinct_insights(raws, 5) {
-                let kind = v["kind"].as_str().unwrap_or("洞察");
+                let kind = normalize_insight_kind(v["kind"].as_str().unwrap_or("insight"))
+                    .to_string();
                 let body_raw = v["insight"].as_str().unwrap_or("");
-                let mut body: String = body_raw.chars().take(200).collect();
-                if body_raw.chars().count() > 200 { body.push('…'); }
-                let ev: String = v["evidence"].as_str().unwrap_or("").chars().take(50).collect();
-                insight_lines.push_str(&format!("- [{kind}] {body}（{ev}）\n"));
-                insight_n += 1;
+                let mut insight: String = body_raw.chars().take(200).collect();
+                if body_raw.chars().count() > 200 {
+                    insight.push('…');
+                }
+                let evidence: String = v["evidence"].as_str().unwrap_or("").chars().take(50).collect();
+                let source = v["source"].as_str().map(str::to_string);
+                let metrics = if v["metrics"].is_object() {
+                    Some(v["metrics"].clone())
+                } else {
+                    None
+                };
+                insights.push(BriefingInsightItem {
+                    kind,
+                    insight,
+                    evidence,
+                    source,
+                    metrics,
+                });
             }
         }
     }
 
-    // 高重要性记忆
-    let mut top_lines = String::new();
+    let mut top_memories = Vec::new();
     if let Ok(mut st) = m.prepare(
         "SELECT type, importance, title, substr(created_at,1,10) AS d FROM memories \
-         WHERE importance>=0.8 ORDER BY created_at DESC LIMIT 8") {
+         WHERE importance>=0.8 ORDER BY created_at DESC LIMIT 8",
+    ) {
         if let Ok(it) = st.query_map([], |r| {
-            Ok((r.get::<_,String>(0)?, r.get::<_,f64>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         }) {
-            for row in it.flatten() {
-                let title: String = row.2.chars().take(50).collect();
-                top_lines.push_str(&format!("- [{}|{}] {} ({})\n", row.0, row.1, title, row.3));
+            for (mem_type, importance, title_raw, date) in it.flatten() {
+                let title: String = title_raw.chars().take(50).collect();
+                top_memories.push(BriefingMemoryItem {
+                    mem_type,
+                    importance,
+                    title,
+                    date,
+                });
             }
         }
     }
 
-    let mut md = format!(
-        "# Shutong · 工作记忆简报（近7天）\n_生成时间 {}_\n\n\
-         ## 🤖 系统动态（近7天）：入库 {corpus_new} 份语料（累计 {corpus_total}） · 新增 {mem_new} 条记忆 · 产出 {crystals} 颗结晶\n\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M"));
-    // 治理段（待人工/参考两栏）+ 利用率段（四率一行），总是出现（全 0 态也在），
-    // 段落顺序硬约定见函数头注释
-    md.push_str(&u4_governance_section(m));
-    md.push_str(&u4_utilization_section(m, k));
-    if anomaly_24h > 0 {
-        // N=0 不显示（防噪声）——只报未解决数，reprocess 重灌成功即从简报消失
-        md.push_str(&format!(
-            "## ⚠️ 近 24h 零产出文档（{anomaly_24h}）\n- 「存进去了但查不到」的静默失败；POST /api/admin/reprocess 传 source 重灌\n\n"));
+    BriefingSnapshot {
+        generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        mem_new_7d: mem_new,
+        corpus_total,
+        corpus_new_7d: corpus_new,
+        crystals_total: crystals,
+        anomaly_24h,
+        governance: snapshot_governance(m),
+        utilization: snapshot_utilization(m, k),
+        insights,
+        recent_corpus,
+        top_memories,
     }
-    if insight_n > 0 {
-        md.push_str(&format!("## ⚡ 洞察（{insight_n}）\n{insight_lines}\n"));
+}
+
+fn render_governance_from_snapshot(gov: &BriefingGovernanceSnapshot, locale: UiLocale) -> String {
+    let is_en = matches!(resolve_effective_locale(locale), UiLocale::En);
+    let mut body = String::new();
+    if gov.manual_by_kind.is_empty() {
+        body.push_str(if is_en {
+            "- No items requiring your review\n"
+        } else {
+            "- 无需你处理的事项\n"
+        });
+    } else {
+        let sep = if is_en { " | " } else { " ｜ " };
+        let ks = gov
+            .manual_by_kind
+            .iter()
+            .map(|x| format!("{} {}", x.kind, x.count))
+            .collect::<Vec<_>>()
+            .join(sep);
+        if is_en {
+            body.push_str(&format!("- Pending review ({ks}) -- needs your confirmation:\n"));
+        } else {
+            body.push_str(&format!("- 待人工（{ks}）——需要你确认：\n"));
+        }
+        if gov.top_flags.is_empty() {
+            body.push_str(if is_en { "- None\n" } else { "- 无\n" });
+        } else {
+            for f in &gov.top_flags {
+                if is_en {
+                    body.push_str(&format!("- 🔻{}: {}\n", f.kind, f.reason));
+                } else {
+                    body.push_str(&format!("- 🔻{}：{}\n", f.kind, f.reason));
+                }
+            }
+        }
     }
-    if !corpus_lines.is_empty() {
-        md.push_str(&format!("## 近7天新增语料（{corpus_new}）\n{corpus_lines}\n"));
+
+    let auto = if gov.review_auto_7d_count == 0 {
+        String::new()
+    } else if is_en {
+        let by_action = gov
+            .review_auto_by_action
+            .iter()
+            .map(|x| format!("{} {}", x.kind, x.count))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let samples = gov
+            .review_auto_samples
+            .iter()
+            .map(|s| format!("{} \"{}\"", s.action, s.target_id))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "- Auto-resolved: {} in the last 7d ({by_action}) -- spot-check: {samples}\n",
+            gov.review_auto_7d_count
+        )
+    } else {
+        let by_action = gov
+            .review_auto_by_action
+            .iter()
+            .map(|x| format!("{} {}", x.kind, x.count))
+            .collect::<Vec<_>>()
+            .join(" ｜ ");
+        let samples = gov
+            .review_auto_samples
+            .iter()
+            .map(|s| format!("{}「{}」", s.action, s.target_id))
+            .collect::<Vec<_>>()
+            .join("；");
+        format!(
+            "- 自动处置：近 7 天 {} 条（{by_action}）——请抽查：{samples}\n",
+            gov.review_auto_7d_count
+        )
+    };
+
+    let ref_total = gov.unverified_open + gov.unverified_expired;
+    if is_en {
+        format!(
+            "## 🛠 Governance: Pending review {} | Reference (auto-verifying) {ref_total}\n{body}{auto}\
+             - Reference: unverified open {} · expired {} -- auto-expires on schedule, no manual action needed\n\n",
+            gov.manual_total, gov.unverified_open, gov.unverified_expired
+        )
+    } else {
+        format!(
+            "## 🛠 治理：待人工 {} ｜ 参考（自动核销中）{ref_total}\n{body}{auto}\
+             - 参考：unverified 待核 {} · 已到期 {}——到期自动过期，无需逐条处理\n\n",
+            gov.manual_total, gov.unverified_open, gov.unverified_expired
+        )
     }
-    if !top_lines.is_empty() {
-        md.push_str(&format!("## 高重要性记忆\n{top_lines}"));
+}
+
+fn render_utilization_from_snapshot(u: &BriefingUtilizationSnapshot, locale: UiLocale) -> String {
+    let is_en = matches!(resolve_effective_locale(locale), UiLocale::En);
+    let coverage = fmt_pct_opt(u.recall_coverage_pct);
+    let citation = if !u.cite_collected {
+        if is_en { "pending".to_string() } else { "待采集".to_string() }
+    } else {
+        fmt_pct_opt(u.citation_rate_pct)
+    };
+    let re_search = fmt_pct_opt(u.re_search_rate_pct);
+    let freshness = fmt_pct_opt(u.freshness_pct);
+    let claim_cov = fmt_pct_opt(u.claim_coverage_pct);
+
+    let gap_line = if u.gap_topics.is_empty() {
+        if is_en {
+            "Re-searched topics: none\n".to_string()
+        } else {
+            "被换词重搜的主题：暂无\n".to_string()
+        }
+    } else if is_en {
+        let shown: Vec<String> = u
+            .gap_topics
+            .iter()
+            .map(|t| format!("{} ({}x)", t.topic, t.count))
+            .collect();
+        format!("Re-searched topics: {}\n", shown.join(" · "))
+    } else {
+        let shown: Vec<String> = u
+            .gap_topics
+            .iter()
+            .map(|t| format!("{}（{} 次）", t.topic, t.count))
+            .collect();
+        format!("被换词重搜的主题：{}\n", shown.join(" · "))
+    };
+
+    if is_en {
+        format!(
+            "## 📈 Utilization (Last 30d): Recall coverage {coverage} · Citation rate {citation} · Re-search rate {re_search} · \
+             Injection cost rules {} + MCP tools {} = {} chars | Health freshness {freshness} · coverage {claim_cov}\n{gap_line}\n",
+            u.rule_chars, u.mcp_chars, u.injection_total_chars
+        )
+    } else {
+        format!(
+            "## 📈 利用率（近 30 天）：召回覆盖率 {coverage} · 引用率 {citation} · 重搜率 {re_search} · \
+             注入成本 规则区块 {} + MCP 工具定义 {} = {} 字符｜ 健康度 新鲜度 {freshness} · 覆盖度 {claim_cov}\n{gap_line}\n",
+            u.rule_chars, u.mcp_chars, u.injection_total_chars
+        )
     }
+}
+
+pub(crate) fn briefing_render_from_snapshot(snap: &BriefingSnapshot, locale: UiLocale) -> String {
+    let eff = resolve_effective_locale(locale);
+    let is_en = matches!(eff, UiLocale::En);
+
+    let mut md = if is_en {
+        format!(
+            "# Shutong · Working Memory Briefing (Last 7d)\n_Generated at {}_\n\n\
+             ## 🤖 System Activity (Last 7d): {} corpus ingested ({} total) · {} new memories · {} crystals\n\n",
+            snap.generated_at, snap.corpus_new_7d, snap.corpus_total, snap.mem_new_7d, snap.crystals_total
+        )
+    } else {
+        format!(
+            "# Shutong · 工作记忆简报（近7天）\n_生成时间 {}_\n\n\
+             ## 🤖 系统动态（近7天）：入库 {} 份语料（累计 {}） · 新增 {} 条记忆 · 产出 {} 颗结晶\n\n",
+            snap.generated_at, snap.corpus_new_7d, snap.corpus_total, snap.mem_new_7d, snap.crystals_total
+        )
+    };
+
+    md.push_str(&render_governance_from_snapshot(&snap.governance, eff));
+    md.push_str(&render_utilization_from_snapshot(&snap.utilization, eff));
+
+    if snap.anomaly_24h > 0 {
+        if is_en {
+            md.push_str(&format!(
+                "## ⚠️ Zero-output documents in last 24h ({})\n- Silent ingest failures (\"stored but unsearchable\"); POST /api/admin/reprocess with source to reprocess\n\n",
+                snap.anomaly_24h
+            ));
+        } else {
+            md.push_str(&format!(
+                "## ⚠️ 近 24h 零产出文档（{}）\n- 「存进去了但查不到」的静默失败；POST /api/admin/reprocess 传 source 重灌\n\n",
+                snap.anomaly_24h
+            ));
+        }
+    }
+
+    if !snap.insights.is_empty() {
+        let mut insight_lines = String::new();
+        for item in &snap.insights {
+            let badge = localized_insight_kind(&item.kind, eff);
+            if is_en {
+                if item.evidence.is_empty() {
+                    insight_lines.push_str(&format!("- [{badge}] {}\n", item.insight));
+                } else {
+                    insight_lines.push_str(&format!("- [{badge}] {} ({})\n", item.insight, item.evidence));
+                }
+            } else {
+                insight_lines.push_str(&format!("- [{badge}] {}（{}）\n", item.insight, item.evidence));
+            }
+        }
+        if is_en {
+            md.push_str(&format!("## ⚡ Insights ({})\n{insight_lines}\n", snap.insights.len()));
+        } else {
+            md.push_str(&format!("## ⚡ 洞察（{}）\n{insight_lines}\n", snap.insights.len()));
+        }
+    }
+
+    if !snap.recent_corpus.is_empty() {
+        let mut corpus_lines = String::new();
+        for c in &snap.recent_corpus {
+            if is_en {
+                corpus_lines.push_str(&format!("- **{}** ×{}: {}\n", c.corpus_type, c.count, c.sample));
+            } else {
+                corpus_lines.push_str(&format!("- **{}** ×{}：{}\n", c.corpus_type, c.count, c.sample));
+            }
+        }
+        if is_en {
+            md.push_str(&format!("## New Corpus (Last 7d) ({})\n{corpus_lines}\n", snap.corpus_new_7d));
+        } else {
+            md.push_str(&format!("## 近7天新增语料（{}）\n{corpus_lines}\n", snap.corpus_new_7d));
+        }
+    }
+
+    if !snap.top_memories.is_empty() {
+        let mut top_lines = String::new();
+        for mem in &snap.top_memories {
+            top_lines.push_str(&format!(
+                "- [{}|{}] {} ({})\n",
+                mem.mem_type, mem.importance, mem.title, mem.date
+            ));
+        }
+        if is_en {
+            md.push_str(&format!("## High-Importance Memories\n{top_lines}"));
+        } else {
+            md.push_str(&format!("## 高重要性记忆\n{top_lines}"));
+        }
+    }
+
     md
+}
+
+pub(crate) fn briefing_render_for_locale(m: &Connection, k: &Connection, locale: UiLocale) -> String {
+    let snap = briefing_snapshot(m, k);
+    briefing_render_from_snapshot(&snap, locale)
+}
+
+pub(crate) fn briefing_render(m: &Connection, k: &Connection) -> String {
+    briefing_render_for_locale(m, k, UiLocale::ZhCn)
 }
 
 // ═══ ：简报治理段两栏化 + 利用率四率 ═══
@@ -3465,6 +4289,7 @@ fn u4_re_search_hits(rows: &[(String, String, String)]) -> Option<(usize, Vec<(u
 /// 缺口主题（纯函数）——每个换词重搜命中取较早那条查询（归一化去空白）为主题，
 /// 按出现次数降序、并列按主题文本升序，最多 3 个。无查询返回「暂无」；无命中也返回
 /// 「暂无」。整行以换行结尾（缺口主题行自成一行，紧随利用率行）。
+#[cfg_attr(not(test), allow(dead_code))]
 fn u4_gap_topics_line(rows: &[(String, String, String)]) -> String {
     let mut topics: Vec<(String, usize)> = Vec::new();
     if let Some((_, hits)) = u4_re_search_hits(rows) {
@@ -3486,6 +4311,7 @@ fn u4_gap_topics_line(rows: &[(String, String, String)]) -> String {
 /// 治理段（总是出现，含全 0 态）——「待人工」= open 且 kind!='unverified'（需要
 /// 人确认的 duplicate/stale 等）；「参考」= unverified 的 open+expired（系统每日自动
 /// 核销、到期自动过期，人不必逐条处理，与待人工分栏防淹没）。表缺失/查询失败按 0 计。
+#[cfg_attr(not(test), allow(dead_code))]
 fn u4_governance_section(m: &Connection) -> String {
     // 待人工：逐 kind 计数（n 降序、并列按 kind 升序——输出确定性）
     let mut kinds: Vec<(String, i64)> = Vec::new();
@@ -3551,6 +4377,7 @@ fn u4_governance_section(m: &Connection) -> String {
 /// {action}「{target 截 24 字}」；{第二条同式}` + 换行；按 action 计数（n 降序、并列按
 /// action 升序）；行数为 0 返回 None（整行不出现）。audit_log 的 action 带
 /// `auto.` 前缀（如 `auto.archive_crystal`），渲染与计数时去掉该前缀。
+#[cfg_attr(not(test), allow(dead_code))]
 fn u4_review_auto_line(rows: &[(String, String, String)]) -> Option<String> {
     if rows.is_empty() { return None; }
     let strip = |a: &str| a.strip_prefix("auto.").unwrap_or(a).to_string();
@@ -3580,6 +4407,7 @@ fn u4_review_auto_line(rows: &[(String, String, String)]) -> Option<String> {
 /// 的相近改写，排除 agent 并行的无关多查）
 /// / 注入成本（预算取舍后的规则区块字符数 + MCP 工具定义字符数）。单行是为了 U1 的
 /// briefing_preview_clip 按行边界截断时整段要么保留要么让位，不出现半段。
+#[cfg_attr(not(test), allow(dead_code))]
 fn u4_utilization_section(m: &Connection, k: &Connection) -> String {
     // 注入成本：先保证 guidance_rules 表在（旧库缺表不炸），再按预算取舍后量字符
     crate::rules_api::guidance_ensure(m);
@@ -3698,6 +4526,13 @@ mod select_distinct_insights_tests {
         assert_eq!(selected[1]["insight"].as_str(), Some("dup insight"));
         assert_eq!(selected[2]["insight"].as_str(), Some("default kind insight"));
         assert!(select_distinct_insights(vec![], 0).is_empty());
+
+        let equiv_rows = vec![
+            serde_json::json!({"kind": "activity", "insight": "same insight"}).to_string(),
+            serde_json::json!({"kind": "动态", "insight": "same insight"}).to_string(),
+        ];
+        let deduped = select_distinct_insights(equiv_rows, 5);
+        assert_eq!(deduped.len(), 1, "activity and 动态 with same text should deduplicate");
     }
 }
 
@@ -7737,5 +8572,42 @@ mod briefing_metrics_tests {
         assert!(!remote_external_entry_exempt(&Method::POST, "/api/auth/init"));
         assert!(!remote_external_entry_exempt(&Method::GET, "/api/stats"));
         assert!(!remote_external_entry_exempt(&Method::POST, "/api/auth/status"));
+    }
+
+    #[test]
+    fn resolve_content_language_and_ui_locale_helpers() {
+        assert_eq!(parse_content_language(""), None);
+        assert_eq!(parse_content_language("fr"), None);
+        assert_eq!(parse_content_language("auto"), Some(ContentLanguage::Auto));
+        assert_eq!(parse_content_language("EN"), Some(ContentLanguage::En));
+        assert_eq!(parse_content_language("zh"), Some(ContentLanguage::ZhCn));
+        assert_eq!(parse_content_language("zh-CN"), Some(ContentLanguage::ZhCn));
+        assert_eq!(parse_content_language("zh_cn"), Some(ContentLanguage::ZhCn));
+
+        assert_eq!(parse_ui_locale(""), None);
+        assert_eq!(parse_ui_locale("ja"), None);
+        assert_eq!(parse_ui_locale("AUTO"), Some(UiLocale::Auto));
+        assert_eq!(parse_ui_locale("en"), Some(UiLocale::En));
+        assert_eq!(parse_ui_locale("zh-cn"), Some(UiLocale::ZhCn));
+        assert_eq!(parse_ui_locale("zh_CN"), Some(UiLocale::ZhCn));
+
+        assert_eq!(resolve_content_language(Some("en"), Some("zh-CN")), ContentLanguage::En);
+        assert_eq!(resolve_content_language(Some(""), Some("zh-CN")), ContentLanguage::ZhCn);
+        assert_eq!(resolve_content_language(None, Some("en")), ContentLanguage::En);
+        assert_eq!(resolve_content_language(None, None), ContentLanguage::Auto);
+        assert_eq!(resolve_content_language(Some("bad"), Some("bad")), ContentLanguage::Auto);
+
+        assert_eq!(resolve_ui_locale(Some("zh"), Some("en")), UiLocale::ZhCn);
+        assert_eq!(resolve_ui_locale(Some(""), Some("en")), UiLocale::En);
+        assert_eq!(resolve_ui_locale(None, None), UiLocale::Auto);
+
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(space_language_of(&conn, "default"), None);
+        conn.execute_batch("CREATE TABLE spaces(id TEXT PRIMARY KEY, name TEXT); INSERT INTO spaces VALUES('default', 'Default');").unwrap();
+        assert_eq!(space_language_of(&conn, "default"), None);
+        conn.execute_batch("ALTER TABLE spaces ADD COLUMN language TEXT NOT NULL DEFAULT '';").unwrap();
+        assert_eq!(space_language_of(&conn, "default"), None);
+        conn.execute("UPDATE spaces SET language='zh-CN' WHERE id='default'", []).unwrap();
+        assert_eq!(space_language_of(&conn, "default"), Some("zh-CN".to_string()));
     }
 }

@@ -150,7 +150,7 @@ pub(crate) fn quiet_exit(reason: &str) -> ! {
     // ASCII 稳定标记（quiet_exit_started/drained/timeout）供脚本/日志检索机器化
     // （黑盒验收 grep 锚点，与中文正文编码无关）。
     crate::log::log_event("info", "shutdown",
-        &format!("退出静默开始（{reason}）：等待在飞 Metal/任务工作归零（≤{}ms）quiet_exit_started budget_ms={}",
+        &format!("quiet shutdown started ({reason}): waiting for inflight Metal/task work to drain (<={}ms) quiet_exit_started budget_ms={}",
             budget.as_millis(), budget.as_millis()));
     eprintln!("[shutdown] 静默退出（{reason}）：等待在飞工作归零（≤{}ms）…", budget.as_millis());
     let start = std::time::Instant::now();
@@ -160,12 +160,12 @@ pub(crate) fn quiet_exit(reason: &str) -> ! {
         budget);
     if drained {
         crate::log::log_event("info", "shutdown",
-            &format!("静默退出（{reason}）：在飞工作已归零（等待 {}ms），正常 exit(0) quiet_exit_drained waited_ms={} quiet_exit=normal",
+            &format!("quiet shutdown ({reason}): inflight work drained (waited {}ms), exiting normally with exit(0) quiet_exit_drained waited_ms={} quiet_exit=normal",
                 waited.as_millis(), waited.as_millis()));
         eprintln!("[shutdown] 在飞工作已归零（等待 {}ms），正常退出", waited.as_millis());
     } else {
         crate::log::log_event("warn", "shutdown",
-            &format!("静默退出（{reason}）：限时 {}ms 内在飞工作未归零（剩 {}），降级 _exit(0) 兜底（绕过 C++ 静态析构防 SIGSEGV）quiet_exit_timeout remaining={} quiet_exit=timeout_fallback",
+            &format!("quiet shutdown ({reason}): inflight work not drained within {}ms ({} remaining), falling back to _exit(0) (bypassing C++ static destructors to avoid SIGSEGV) quiet_exit_timeout remaining={} quiet_exit=timeout_fallback",
                 budget.as_millis(), inflight(), inflight()));
         eprintln!("[shutdown] 在飞工作超时未归零（剩 {}），_exit(0) 兜底", inflight());
     }

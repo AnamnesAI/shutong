@@ -690,7 +690,7 @@ st-cli 命令与 MCP 工具（`/mcp` 端点 `tools/list`，共 53 个）大多�
 | flags | list_flags + resolve_flag | GET /api/flags、POST /api/flag_resolve | 查看/处置两工具 |
 | evolve chain | evolve_chain | GET /api/memory_graph | 两侧同为客户端连通分量推导（图谱快照上限 50 节点） |
 | evolve adjudicate | adjudicate | POST /api/adjudicate | 预演计划清单另有 adjudicate_plans（GET /api/adjudicate_plans） |
-| evolve apply | adjudicate_apply | POST /api/adjudicate_apply | 审裁计划执行段（SCOPED） |
+| evolve apply | adjudicate_apply | POST /api/adjudicate_apply（CLI）/ POST /api/v2/review/act（MCP） | CLI 执行 `adjudicate` 的 `plan_xxx`；MCP `adjudicate_apply` 为两段式审阅事件（`evt-`）动作（`SCOPED`） |
 | search | search_work_memory | POST /api/search | MCP 面多 kind/space/params/event 窗口等参数；CLI 的 --rerank 即 deep_rerank |
 | graph | graph_search | POST /api/graph_search | |
 | kg stats | kg_stats | GET /api/stats | 身份作用域内剥六项跨空间聚合计数，纯全局运维数字保留 |

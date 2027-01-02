@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::Args;
 use crate::client::{base, cli_token, client, is_local_base};
+use crate::i18n::{is_zh, t};
 use crate::mcp_tools;
 use crate::token::first_local_token;
 use crate::{die, pretty};
@@ -17,7 +18,7 @@ use crate::{die, pretty};
 /// AGENTS.md 托管区块——与旧接线工具同标记同源，幂等互认
 const SKILLS_BLOCK_START: &str = "<!-- SHUTONG:INTEGRATION:START -->";
 const SKILLS_BLOCK_END: &str = "<!-- SHUTONG:INTEGRATION:END -->";
-const SKILLS_MD: &str = r#"<!-- SHUTONG:INTEGRATION:START -->
+const SKILLS_MD_ZH: &str = r#"<!-- SHUTONG:INTEGRATION:START -->
 ## 书童团队记忆（自动注入，勿手改本区块）
 
 ### 工具路由表（什么时候用什么工具）
@@ -50,6 +51,86 @@ const SKILLS_MD: &str = r#"<!-- SHUTONG:INTEGRATION:START -->
 - 检索质量 96%（50 题 Recall@5）
 - 多跳/关系类问题用图谱检索（`shutong graph`）
 <!-- SHUTONG:INTEGRATION:END -->"#;
+
+const SKILLS_MD_EN: &str = r#"<!-- SHUTONG:INTEGRATION:START -->
+## Shutong Team Memory (auto-injected, do not edit manually)
+
+### Tool Routing (when to call what)
+| User asks about | Tool to call | Do not |
+|-----------------|--------------|--------|
+| Search history / incidents / rules | `st-cli search "<query>"` | Ask the user to clarify first |
+| Topic / overview / structure | `st-cli graph "<entity>"` | Search the literal word "topic" |
+| Knowledge insights / crystals | MCP `list_crystals` | Search the literal word "insights" |
+| Details of a specific memory | MCP `recall_memory` | |
+| How knowledge evolved | `st-cli recall` + check evolution chain | |
+| Store new knowledge | `st-cli remember "<conclusion>" --type <type>` | |
+| Upload session | MCP `upload_session` | |
+| Routine search (initial pass) | MCP `search_work_memory` with `trim:true` | Conclude "unrelated" from a 200-char snippet—retry keywords or disable `trim` |
+| Hand-written KB doc (create/update) | MCP `add_document` with `kb:true` / `write_document` | Create parallel duplicates for the same topic (`kb` mode overwrites by name) |
+| Link supplement to parent doc | MCP `doc_link_supplement` | Edit finalized parent docs directly (register a supplement or curate manually) |
+
+### Memory Types (7 types, choose precisely)
+- **fact**: Stable objective statement without a stronger behavioral/temporal role
+- **decision**: Committed choice, trade-off, or rejected alternative
+- **lesson**: Reusable lesson, pitfall, or failure mode (not a step-by-step procedure)
+- **procedure**: Reusable how-to, runbook, command sequence, or workflow
+- **preference**: User preference, style, or constraint
+- **plan**: Intended future action, roadmap, or open next step
+- **context**: Background info, project state, or scope boundary
+
+### Retrieval Tips
+- Supports: ticket IDs / git SHAs / class names / business domains / natural language
+- KB docs (`type=lib`) and corpus are searched in the same pool (`kind=all`)
+- Results include provenance (filename + date + full text), ready to cite
+- Retrieval quality: 96% (50-question Recall@5)
+- Use graph search (`shutong graph`) for multi-hop or relational questions
+<!-- SHUTONG:INTEGRATION:END -->"#;
+
+fn is_zh_lang_tag(raw: &str) -> bool {
+    let l = raw.trim().to_ascii_lowercase();
+    l == "zh" || l.starts_with("zh-") || l.starts_with("zh_") || l.starts_with("zh.")
+}
+
+fn config_ui_locale() -> Option<String> {
+    let path = shutong_home::resolve_data_paths_current().config_file;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("ui_locale")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn skills_block_for_lang(lang: Option<&str>) -> &'static str {
+    let resolved = lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("ST_LANG")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(config_ui_locale)
+        .or_else(|| {
+            std::env::var("LC_ALL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("LANG")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    match resolved {
+        Some(ref tag) if is_zh_lang_tag(tag) => SKILLS_MD_ZH,
+        _ => SKILLS_MD_EN,
+    }
+}
 
 /// 托管区块注入（幂等）：已有标记 → 整块替换（pre 去尾空行 / post 去头空行）；没有 → 文件尾追加。
 /// START 命中而 END 缺失（历史写盘中断/手工残缺）时，原实现把 post 置空——
@@ -151,7 +232,11 @@ fn write_secret_0600(path: &std::path::Path, contents: &str) -> Result<(), std::
 /// （与语法错误同一引导路径；备份已在本函数调用前完成）。
 fn expect_object(v: &Value, path_desc: &str) {
     if !v.is_object() && !v.is_null() {
-        die(&format!("宿主配置 {path_desc} 不是 JSON 对象（形态异常）——人工修复后重试（备份 .bak-shutong）"));
+        die(&if is_zh() {
+            format!("宿主配置 {path_desc} 不是 JSON 对象（形态异常）——人工修复后重试（备份 .bak-shutong）")
+        } else {
+            format!("Host config {path_desc} is not a JSON object (unexpected shape) — fix manually and retry (backup at .bak-shutong)")
+        });
     }
 }
 
@@ -160,7 +245,12 @@ fn expect_object(v: &Value, path_desc: &str) {
 /// 返回值=真迁移（移除过与新版「不同形态」的组；重跑时删自己的同形态副本不算）。
 fn upsert_event_group(container: &mut Value, event: &str, group: Value, markers: &[&str]) -> bool {
     // hooks.json 顶层是数组等非对象形态时，按字符串索引会 panic——并入人工修复分支
-    expect_object(container, &format!("钩子容器（{event} 所在层）"));
+    let container_desc = if is_zh() {
+        format!("钩子容器（{event} 所在层）")
+    } else {
+        format!("hook container (for {event})")
+    };
+    expect_object(container, &container_desc);
     let group_sig = serde_json::to_string(&group).unwrap_or_default();
     let mut removed: Vec<String> = vec![];
     match container[event].as_array_mut() {
@@ -187,7 +277,11 @@ fn upsert_event_group(container: &mut Value, event: &str, group: Value, markers:
             // 且显式 null 视同缺失（JSON null≈未配置是常见形态）。
             let had_key = container.get(event).map_or(false, |v| !v.is_null());
             if had_key {
-                die(&format!("宿主配置钩子事件 {event} 键不是数组（形态异常）——人工修复后重试（备份 .bak-shutong）"));
+                die(&if is_zh() {
+                    format!("宿主配置钩子事件 {event} 键不是数组（形态异常）——人工修复后重试（备份 .bak-shutong）")
+                } else {
+                    format!("Host config hook event {event} is not an array (unexpected shape) — fix manually and retry (backup at .bak-shutong)")
+                });
             }
             container[event] = json!([]);
         }
@@ -213,7 +307,11 @@ fn hook_group_codex(exe: &str, event: &str, tool: &str, timeout_sec: u64, ctx_li
     let mut h = json!({"type": "command",
         "command": format!("\"{exe}\" hook --event {event} --tool {tool}"),
         "timeout": timeout_sec,
-        "statusMessage": if event == "Stop" { "书童：会话归档…" } else { "书童：注入团队记忆…" }});
+        "statusMessage": if event == "Stop" {
+            t("Shutong: archiving session...", "书童：会话归档…")
+        } else {
+            t("Shutong: injecting team memory...", "书童：注入团队记忆…")
+        }});
     if let Some(n) = ctx_limit { h["additionalContextLimit"] = json!(n); }
     json!({"matcher": ".*", "hooks": [h]})
 }
@@ -277,13 +375,23 @@ pub(crate) fn setup_cmd(a: &Args) {
         "opencode", "windsurf", "antigravity",
     ];
     if !HOSTS.contains(&tool) && tool != "all" && tool != "none" {
-        die(&format!("usage: st-cli setup --tool {}|none [--profile core|full] [--server URL] [--token T] [--agents PATH]", HOSTS.join("|")));
+        die(&format!("usage: st-cli setup --tool {}|none [--profile core|full] [--lang en|zh-CN] [--server URL] [--token T] [--agents PATH]", HOSTS.join("|")));
     }
+    if let Some(l) = a.opt("lang") {
+        let norm = l.trim().to_ascii_lowercase();
+        if norm != "en" && norm != "zh-cn" && norm != "zh" {
+            die("usage: st-cli setup --lang en|zh-CN");
+        }
+    }
+    let skills_block = skills_block_for_lang(a.opt("lang"));
     // MCP 工具档位——缺省 full；core 只暴露 8 个高频读写工具。
     // 非 core/full 的显式值在入口即拒（不静默归一，防拼错档位无声落 full）。
     if let Some(p) = a.opt("profile") {
         if p != "core" && p != "full" {
-            die("usage: st-cli setup --profile core|full（其余值不支持——非法档位宁可报错不静默归一）");
+            die(t(
+                "usage: st-cli setup --profile core|full (other values are not supported)",
+                "usage: st-cli setup --profile core|full（其余值不支持——非法档位宁可报错不静默归一）",
+            ));
         }
     }
     let profile = mcp_tools::profile_norm(a.opt("profile"));
@@ -332,36 +440,61 @@ pub(crate) fn setup_cmd(a: &Args) {
         #[cfg(not(unix))]
         let written = std::fs::write(&path, cfg.to_string()).is_ok();
         persisted = if written {
-            format!("✅ 远程形态已持久化 → {}（钩子干净环境可解析）", path.display())
+            if is_zh() {
+                format!("✅ 远程形态已持久化 → {}（钩子干净环境可解析）", path.display())
+            } else {
+                format!("✅ Remote config persisted -> {} (resolvable by hooks in clean env)", path.display())
+            }
         } else {
-            format!("⚠️ client.json 持久化失败（钩子需 env 兜底）")
+            t(
+                "⚠️ Failed to persist client.json (hooks require env fallback)",
+                "⚠️ client.json 持久化失败（钩子需 env 兜底）",
+            )
+            .into()
         };
     }
     if tool == "none" {
         if remote { println!("{persisted}"); }
-        else { println!("（本机形态无需持久化；--tool none 跳过宿主接线）"); }
+        else {
+            println!(
+                "{}",
+                t(
+                    "(Local mode requires no persistence; --tool none skips host wiring)",
+                    "（本机形态无需持久化；--tool none 跳过宿主接线）",
+                )
+            );
+        }
         return;
     }
     let tools: Vec<&str> = if tool == "all" { HOSTS.to_vec() } else { vec![tool] };
     // 步骤输出声明当前档位（core=8 工具 / full=51 工具）
-    println!("✅ MCP 档位：{}（{} 工具）", profile, if profile == "core" { "8" } else { "51" });
-    for t in tools {
-        let steps = match t {
-            "zcode" => setup_zcode(&server, &token, a.opt("agents"), profile),
-            "codex" => setup_codex(&server, &token, profile),
-            "claude_code" => setup_claude_code(&server, &token, profile),
-            "cursor" => setup_cursor(&server, &token, profile),
-            "gemini_cli" => setup_gemini(&server, &token, profile),
-            "opencode" => setup_opencode(&server, &token, profile),
-            "windsurf" => setup_windsurf(&server, &token, profile),
-            "antigravity" => setup_antigravity(&server, &token, profile),
-            _ => setup_openclaw(&server),
+    let n_tools = if profile == "core" { "8" } else { "51" };
+    if is_zh() {
+        println!("✅ MCP 档位：{}（{} 工具）", profile, n_tools);
+    } else {
+        println!("✅ MCP profile: {} ({} tools)", profile, n_tools);
+    }
+    for t_name in tools {
+        let steps = match t_name {
+            "zcode" => setup_zcode(&server, &token, a.opt("agents"), profile, skills_block),
+            "codex" => setup_codex(&server, &token, profile, skills_block),
+            "claude_code" => setup_claude_code(&server, &token, profile, skills_block),
+            "cursor" => setup_cursor(&server, &token, profile, skills_block),
+            "gemini_cli" => setup_gemini(&server, &token, profile, skills_block),
+            "opencode" => setup_opencode(&server, &token, profile, skills_block),
+            "windsurf" => setup_windsurf(&server, &token, profile, skills_block),
+            "antigravity" => setup_antigravity(&server, &token, profile, skills_block),
+            _ => setup_openclaw(&server, skills_block),
         };
-        println!("── {t} ──");
+        println!("── {t_name} ──");
         for s in steps { println!("{s}"); }
     }
     if !persisted.is_empty() { println!("{persisted}"); }
-    println!("── 完成（DoD 与恢复表见 {server}/skill.md；宿主须重启加载 MCP 与钩子）──");
+    if is_zh() {
+        println!("── 完成（DoD 与恢复表见 {server}/skill.md；宿主须重启加载 MCP 与钩子）──");
+    } else {
+        println!("── Done (see {server}/skill.md for DoD & recovery; restart host to load MCP & hooks) ──");
+    }
 }
 
 /// /mcp 验证请求头构造（纯函数）——内核 /mcp 的
@@ -373,12 +506,16 @@ fn mcp_verify_header(token: &str) -> (&'static str, String) {
     ("x-shutong-key", token.to_string())
 }
 
-fn setup_zcode(server: &str, token: &str, agents_override: Option<&str>, profile: &str) -> Vec<String> {
+fn setup_zcode(server: &str, token: &str, agents_override: Option<&str>, profile: &str, skills_block: &str) -> Vec<String> {
     let mut steps = vec![];
     let home = std::env::var("HOME").unwrap_or_default();
     let cfg_path = std::path::Path::new(&home).join(".zcode/cli/config.json");
     if !cfg_path.exists() {
-        return vec![format!("⚠️ {} 不存在（ZCode 未安装？）", cfg_path.display())];
+        return vec![if is_zh() {
+            format!("⚠️ {} 不存在（ZCode 未安装？）", cfg_path.display())
+        } else {
+            format!("⚠️ {} does not exist (ZCode not installed?)", cfg_path.display())
+        }];
     }
     backup_file(&cfg_path);
     let mut cfg: Value = std::fs::read_to_string(&cfg_path).ok()
@@ -395,8 +532,8 @@ fn setup_zcode(server: &str, token: &str, agents_override: Option<&str>, profile
     let mcp_token = token.to_string();
     if !mcp_token.is_empty() {
         // 索引赋值前形态守卫（"mcp": true 之类的合法 JSON 会 panic）
-        expect_object(&cfg["mcp"], "「mcp」键");
-        expect_object(&cfg["mcp"]["servers"], "「mcp.servers」键");
+        expect_object(&cfg["mcp"], t("key \"mcp\"", "「mcp」键"));
+        expect_object(&cfg["mcp"]["servers"], t("key \"mcp.servers\"", "「mcp.servers」键"));
         let local_server = if server.contains("127.0.0.1") { server.replace("127.0.0.1", "localhost") } else { server.to_string() };
         let mut headers = json!({"x-shutong-key": mcp_token});
         // core 档追加 x-st-mcp-profile 头（full/缺省不写并清残留）
@@ -410,25 +547,48 @@ fn setup_zcode(server: &str, token: &str, agents_override: Option<&str>, profile
     }
     // 钩子：enabled 必须显式 true（配置文件钩子默认关）；三事件接线（对齐既有三钩子）
     // hooks 键形态守卫（"hooks": true 被用户手改成布尔很现实）
-    expect_object(&cfg["hooks"], "「hooks」键");
+    expect_object(&cfg["hooks"], t("key \"hooks\"", "「hooks」键"));
     cfg["hooks"]["enabled"] = json!(true);
-    expect_object(&cfg["hooks"]["events"], "「hooks.events」键");
+    expect_object(&cfg["hooks"]["events"], t("key \"hooks.events\"", "「hooks.events」键"));
     match st_cli_exe_path() {
         Some(exe) => {
             let wired = wire_zcode_hook_events(&mut cfg["hooks"]["events"], &exe);
-            std::fs::write(&cfg_path, pretty(&cfg)).unwrap_or_else(|e| die(&format!("写配置失败: {e}")));
+            std::fs::write(&cfg_path, pretty(&cfg)).unwrap_or_else(|e| {
+                die(&if is_zh() {
+                    format!("写配置失败: {e}")
+                } else {
+                    format!("Failed to write config: {e}")
+                })
+            });
+            let mig_suffix = t(" (migrated)", "（旧形态已迁移）");
             let hooks_desc = wired.iter().map(|(ev, mig)|
-                format!("{ev}{}", if *mig { "（旧形态已迁移）" } else { "" })).collect::<Vec<_>>().join("/");
+                format!("{ev}{}", if *mig { mig_suffix } else { "" })).collect::<Vec<_>>().join("/");
             if mcp_written {
-                steps.push(format!("✅ MCP + 钩子[{hooks_desc}] → {}", cfg_path.display()));
-            } else {
+                if is_zh() {
+                    steps.push(format!("✅ MCP + 钩子[{hooks_desc}] → {}", cfg_path.display()));
+                } else {
+                    steps.push(format!("✅ MCP + hooks[{hooks_desc}] -> {}", cfg_path.display()));
+                }
+            } else if is_zh() {
                 steps.push(format!("⚠️ 令牌未取到，MCP 未写（--token 或 ST_HOME 提供）；钩子[{hooks_desc}] → {}",
+                    cfg_path.display()));
+            } else {
+                steps.push(format!("⚠️ No token found, MCP skipped (provide --token or ST_HOME); hooks[{hooks_desc}] -> {}",
                     cfg_path.display()));
             }
         }
         None => {
-            std::fs::write(&cfg_path, pretty(&cfg)).unwrap_or_else(|e| die(&format!("写配置失败: {e}")));
-            steps.push("⚠️ st-cli 路径不可得（App bin 无且 current_exe 失败），钩子未接".into());
+            std::fs::write(&cfg_path, pretty(&cfg)).unwrap_or_else(|e| {
+                die(&if is_zh() {
+                    format!("写配置失败: {e}")
+                } else {
+                    format!("Failed to write config: {e}")
+                })
+            });
+            steps.push(t(
+                "⚠️ st-cli executable path unavailable (missing in App bin and current_exe failed), hooks not wired",
+                "⚠️ st-cli 路径不可得（App bin 无且 current_exe 失败），钩子未接",
+            ).into());
         }
     }
     restrict_0600(&cfg_path); // 评审 B-I7：config.json 已含 x-shutong-key 令牌头
@@ -440,12 +600,25 @@ fn setup_zcode(server: &str, token: &str, agents_override: Option<&str>, profile
     let old = std::fs::read_to_string(&agents).unwrap_or_default();
     backup_file(&agents); // 评审 B-I8：md 写前备份补全（本文件红线「写前备份」，此前六处 md 漏做）
     std::fs::create_dir_all(agents.parent().unwrap_or(&agents)).ok();
-    std::fs::write(&agents, inject_managed_block(&old, SKILLS_MD))
-        .unwrap_or_else(|e| die(&format!("写 AGENTS.md 失败: {e}")));
-    steps.push(format!("✅ 指令区块 → {}", agents.display()));
+    std::fs::write(&agents, inject_managed_block(&old, skills_block))
+        .unwrap_or_else(|e| {
+            die(&if is_zh() {
+                format!("写 AGENTS.md 失败: {e}")
+            } else {
+                format!("Failed to write AGENTS.md: {e}")
+            })
+        });
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", agents.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", agents.display()));
+    }
     // 验证：/mcp tools/list
     if token.is_empty() {
-        steps.push("⚠️ 跳过 /mcp 验证：无令牌（st-cli token add 或 --token 提供）".into());
+        steps.push(t(
+            "⚠️ Skipped /mcp verification: no token (provide via `st-cli token add` or --token)",
+            "⚠️ 跳过 /mcp 验证：无令牌（st-cli token add 或 --token 提供）",
+        ).into());
     } else {
         // 验证头与写进宿主配置的协议一致
         // （x-shutong-key）——内核 /mcp 的 Bearer 头走 tokens.json 身份池，
@@ -458,22 +631,46 @@ fn setup_zcode(server: &str, token: &str, agents_override: Option<&str>, profile
             Ok(r) if r.status().is_success() => {
                 let v: Value = r.json().unwrap_or(json!({}));
                 let n = v["result"]["tools"].as_array().map(|a| a.len()).unwrap_or(0);
-                if n > 0 { steps.push(format!("✅ 验证：/mcp tools/list 可见 {n} 个工具")); }
-                else { steps.push(format!("⚠️ 验证：tools/list 应答异常 → {v}")); }
+                if n > 0 {
+                    if is_zh() {
+                        steps.push(format!("✅ 验证：/mcp tools/list 可见 {n} 个工具"));
+                    } else {
+                        steps.push(format!("✅ Verified: /mcp tools/list exposes {n} tools"));
+                    }
+                } else if is_zh() {
+                    steps.push(format!("⚠️ 验证：tools/list 应答异常 → {v}"));
+                } else {
+                    steps.push(format!("⚠️ Verification: unexpected tools/list response -> {v}"));
+                }
             }
-            Ok(r) => steps.push(format!("⚠️ 验证：/mcp HTTP {} —— 令牌无效或内核旧版", r.status())),
-            Err(e) => steps.push(format!("⚠️ 验证：内核不可达（{e}）——书童 App 在跑吗？")),
+            Ok(r) => {
+                if is_zh() {
+                    steps.push(format!("⚠️ 验证：/mcp HTTP {} —— 令牌无效或内核旧版", r.status()));
+                } else {
+                    steps.push(format!("⚠️ Verification: /mcp HTTP {} — invalid token or outdated kernel", r.status()));
+                }
+            }
+            Err(e) => {
+                if is_zh() {
+                    steps.push(format!("⚠️ 验证：内核不可达（{e}）——书童 App 在跑吗？"));
+                } else {
+                    steps.push(format!("⚠️ Verification: kernel unreachable ({e}) — is Shutong App running?"));
+                }
+            }
         }
     }
     steps
 }
 
-fn setup_codex(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_codex(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let mut steps = vec![];
     let home = std::env::var("HOME").unwrap_or_default();
     let codex_dir = std::path::Path::new(&home).join(".codex");
     if !codex_dir.exists() {
-        return vec!["⚠️ ~/.codex 不存在（Codex 未安装？）".into()];
+        return vec![t(
+            "⚠️ ~/.codex does not exist (Codex not installed?)",
+            "⚠️ ~/.codex 不存在（Codex 未安装？）",
+        ).into()];
     }
     // MCP：config.toml stdio 节（codex 各版本通吃）
     let toml_path = codex_dir.join("config.toml");
@@ -491,18 +688,28 @@ fn setup_codex(server: &str, token: &str, profile: &str) -> Vec<String> {
             let new = upsert_toml_section(&old, "[mcp_servers.shutong]", &body);
             // 0600 先建后写（含机器令牌，无默认权限半程窗口；幂等重写）
             write_secret_0600(&toml_path, &new)
-                .unwrap_or_else(|e| die(&format!("写 config.toml 失败: {e}")));
+                .unwrap_or_else(|e| die(&if is_zh() {
+                    format!("写 config.toml 失败: {e}")
+                } else {
+                    format!("Failed to write config.toml: {e}")
+                }));
             steps.push(format!("✅ MCP(stdio {bin}) → {}", toml_path.display()));
         }
-        None => steps.push("⚠️ st-mcp 二进制缺失（App bin 目录没有）——MCP 跳过，仅装钩子/指令；重装书童 App 可得".into()),
+        None => steps.push(t(
+            "⚠️ st-mcp binary missing (not in App bin directory) — MCP skipped, only hooks/instructions installed; reinstall Shutong App to get it",
+            "⚠️ st-mcp 二进制缺失（App bin 目录没有）——MCP 跳过，仅装钩子/指令；重装书童 App 可得",
+        ).into()),
     }
     // Stop 钩子：codex hooks.json 外层是 {hooks:{Event:[...]}}（无 enabled 门，官方默认启用）
     let hooks_path = codex_dir.join("hooks.json");
     let old_hooks = std::fs::read_to_string(&hooks_path).unwrap_or_default();
     let mut hv: Value = if old_hooks.trim().is_empty() { json!({"hooks": {}}) } else {
-        serde_json::from_str(&old_hooks).unwrap_or_else(|e| die(&format!(
-            "hooks.json 解析失败（人工修复后重试，备份在 .bak-shutong）: {e}"))) };
-    expect_object(&hv["hooks"], "hooks.json「hooks」键"); // 评审 B-I5
+        serde_json::from_str(&old_hooks).unwrap_or_else(|e| die(&if is_zh() {
+            format!("hooks.json 解析失败（人工修复后重试，备份在 .bak-shutong）: {e}")
+        } else {
+            format!("Failed to parse hooks.json (fix manually and retry, backup at .bak-shutong): {e}")
+        })) };
+    expect_object(&hv["hooks"], t("hooks.json key \"hooks\"", "hooks.json「hooks」键")); // 评审 B-I5
     if !old_hooks.trim().is_empty() { backup_file(&hooks_path); }
     // 三事件接线（官方 hooks 规范 13 事件，此前误判「codex 只有 Stop」）——
     // SessionStart 注入简报+规则栈 / UserPromptSubmit 触发词召回 / Stop 归档。
@@ -522,26 +729,57 @@ fn setup_codex(server: &str, token: &str, profile: &str) -> Vec<String> {
                     migrated_any = true;
                 }
             }
-            std::fs::write(&hooks_path, pretty(&hv)).unwrap_or_else(|e| die(&format!("写 hooks.json 失败: {e}")));
-            steps.push(format!("✅ 三钩子[SessionStart/UserPromptSubmit/Stop]{} → {}",
-                if migrated_any { "（旧形态已迁移）" } else { "" }, hooks_path.display()));
-            // 官方规范：非 managed 钩子须在 Codex 内经 /hooks 审核信任（按 hash 记录）才生效
-            steps.push("ⓘ 首次接线须在 Codex 内跑一次 /hooks 审核信任新钩子（否则不会触发）".into());
+            std::fs::write(&hooks_path, pretty(&hv)).unwrap_or_else(|e| die(&if is_zh() {
+                format!("写 hooks.json 失败: {e}")
+            } else {
+                format!("Failed to write hooks.json: {e}")
+            }));
+            if is_zh() {
+                steps.push(format!("✅ 三钩子[SessionStart/UserPromptSubmit/Stop]{} → {}",
+                    if migrated_any { "（旧形态已迁移）" } else { "" }, hooks_path.display()));
+                steps.push("ⓘ 首次接线须在 Codex 内跑一次 /hooks 审核信任新钩子（否则不会触发）".into());
+            } else {
+                steps.push(format!("✅ 3 hooks [SessionStart/UserPromptSubmit/Stop]{} -> {}",
+                    if migrated_any { " (migrated)" } else { "" }, hooks_path.display()));
+                steps.push("ⓘ On first setup, run /hooks in Codex once to trust the new hooks".into());
+            }
         }
-        None => steps.push("⚠️ st-cli 路径不可得，codex 钩子保持原样".into()),
+        None => steps.push(t(
+            "⚠️ st-cli path unavailable, codex hooks left unchanged",
+            "⚠️ st-cli 路径不可得，codex 钩子保持原样",
+        ).into()),
     }
     // AGENTS.md 全局指令
     let agents = codex_dir.join("AGENTS.md");
     let old = std::fs::read_to_string(&agents).unwrap_or_default();
     backup_file(&agents); // 评审 B-I8
-    std::fs::write(&agents, inject_managed_block(&old, SKILLS_MD))
-        .unwrap_or_else(|e| die(&format!("写 AGENTS.md 失败: {e}")));
-    steps.push(format!("✅ 指令区块 → {}", agents.display()));
+    std::fs::write(&agents, inject_managed_block(&old, skills_block))
+        .unwrap_or_else(|e| die(&if is_zh() {
+            format!("写 AGENTS.md 失败: {e}")
+        } else {
+            format!("Failed to write AGENTS.md: {e}")
+        }));
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", agents.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", agents.display()));
+    }
     // 验证：内核可达（stdio 由 codex 拉起时自证）
     match client().get(format!("{server}/api/stats")).send() {
-        Ok(r) if r.status().is_success() => steps.push("✅ 验证：内核可达（/api/stats）".into()),
-        Ok(r) => steps.push(format!("⚠️ 验证：/api/stats HTTP {}", r.status())),
-        Err(e) => steps.push(format!("⚠️ 验证：内核不可达（{e}）")),
+        Ok(r) if r.status().is_success() => steps.push(t(
+            "✅ Verified: kernel reachable (/api/stats)",
+            "✅ 验证：内核可达（/api/stats）",
+        ).into()),
+        Ok(r) => steps.push(if is_zh() {
+            format!("⚠️ 验证：/api/stats HTTP {}", r.status())
+        } else {
+            format!("⚠️ Verification: /api/stats HTTP {}", r.status())
+        }),
+        Err(e) => steps.push(if is_zh() {
+            format!("⚠️ 验证：内核不可达（{e}）")
+        } else {
+            format!("⚠️ Verification: kernel unreachable ({e})")
+        }),
     }
     steps
 }
@@ -558,25 +796,41 @@ fn st_mcp_path() -> Option<String> {
 
 // ── setup 四宿主（claude_code/cursor/gemini_cli/openclaw， 对齐 zcode/codex 三件套形态）──
 
-fn setup_claude_code(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_claude_code(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let claude = std::path::Path::new(&home).join(".claude");
-    if !claude.exists() { return vec!["⚠️ ~/.claude 不存在（Claude Code 未安装？）".into()]; }
+    if !claude.exists() {
+        return vec![t(
+            "⚠️ ~/.claude does not exist (Claude Code not installed?)",
+            "⚠️ ~/.claude 不存在（Claude Code 未安装？）",
+        ).into()];
+    }
     let mut steps = vec![];
     let md = claude.join("CLAUDE.md");
     let old = std::fs::read_to_string(&md).unwrap_or_default();
     backup_file(&md); // 评审 B-I8
-    std::fs::write(&md, inject_managed_block(&old, SKILLS_MD))
-        .unwrap_or_else(|e| die(&format!("写 CLAUDE.md 失败: {e}")));
-    steps.push(format!("✅ 指令区块 → {}", md.display()));
+    std::fs::write(&md, inject_managed_block(&old, skills_block))
+        .unwrap_or_else(|e| die(&if is_zh() {
+            format!("写 CLAUDE.md 失败: {e}")
+        } else {
+            format!("Failed to write CLAUDE.md: {e}")
+        }));
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", md.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", md.display()));
+    }
     if let Some(exe) = st_cli_exe_path() {
         let hooks_path = claude.join("hooks.json");
         let old_hooks = std::fs::read_to_string(&hooks_path).unwrap_or_default();
         if !old_hooks.trim().is_empty() { backup_file(&hooks_path); }
         let mut hv: Value = if old_hooks.trim().is_empty() { json!({"hooks": {}}) } else {
-            serde_json::from_str(&old_hooks).unwrap_or_else(|e| die(&format!(
-                "hooks.json 解析失败（人工修复后重试）: {e}"))) };
-        expect_object(&hv["hooks"], "hooks.json「hooks」键"); // 评审 B-I5
+            serde_json::from_str(&old_hooks).unwrap_or_else(|e| die(&if is_zh() {
+                format!("hooks.json 解析失败（人工修复后重试）: {e}")
+            } else {
+                format!("Failed to parse hooks.json (fix manually and retry): {e}")
+            })) };
+        expect_object(&hv["hooks"], t("hooks.json key \"hooks\"", "hooks.json「hooks」键")); // 评审 B-I5
         // marker 含旧接线工具时代遗留形态（.venv briefing / echo session_end）——一次迁移
         for (ev, matcher, sec, legacy) in [
                 ("SessionStart", "startup|clear|compact", 15u64, "shutong briefing"),
@@ -591,15 +845,23 @@ fn setup_claude_code(server: &str, token: &str, profile: &str) -> Vec<String> {
             let refs: Vec<&str> = markers.iter().map(String::as_str).collect();
             upsert_event_group(&mut hv["hooks"], ev, g, &refs);
         }
-        std::fs::write(&hooks_path, pretty(&hv)).unwrap_or_else(|e| die(&format!("写 hooks.json 失败: {e}")));
-        steps.push(format!("✅ 三钩子 → {}", hooks_path.display()));
+        std::fs::write(&hooks_path, pretty(&hv)).unwrap_or_else(|e| die(&if is_zh() {
+            format!("写 hooks.json 失败: {e}")
+        } else {
+            format!("Failed to write hooks.json: {e}")
+        }));
+        if is_zh() {
+            steps.push(format!("✅ 三钩子 → {}", hooks_path.display()));
+        } else {
+            steps.push(format!("✅ 3 hooks -> {}", hooks_path.display()));
+        }
     }
     if let Some(bin) = st_mcp_path() {
         let cj = std::path::Path::new(&home).join(".claude.json");
         if cj.exists() { backup_file(&cj); }
         let mut v: Value = std::fs::read_to_string(&cj).ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
-        expect_object(&v["mcpServers"], ".claude.json「mcpServers」键"); // 评审 B-I5
+        expect_object(&v["mcpServers"], t(".claude.json key \"mcpServers\"", ".claude.json「mcpServers」键")); // 评审 B-I5
         let mut env = json!({
                     "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
                     "ST_SHUTONG_TOKEN": token}); // 评审 A-I2：统一链 token
@@ -607,23 +869,32 @@ fn setup_claude_code(server: &str, token: &str, profile: &str) -> Vec<String> {
         v["mcpServers"]["shutong"] = json!({"command": bin, "args": [], "env": env});
         // 0600 先建后写（含机器令牌，无默认权限半程窗口；幂等重写）
         write_secret_0600(&cj, &pretty(&v))
-            .unwrap_or_else(|e| die(&format!("写 .claude.json 失败: {e}")));
+            .unwrap_or_else(|e| die(&if is_zh() {
+                format!("写 .claude.json 失败: {e}")
+            } else {
+                format!("Failed to write .claude.json: {e}")
+            }));
         steps.push(format!("✅ MCP(stdio) → {}", cj.display()));
     }
     steps
 }
 
-fn setup_cursor(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_cursor(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let cursor = std::path::Path::new(&home).join(".cursor");
-    if !cursor.exists() { return vec!["⚠️ ~/.cursor 不存在（Cursor 未安装？）".into()]; }
+    if !cursor.exists() {
+        return vec![t(
+            "⚠️ ~/.cursor does not exist (Cursor not installed?)",
+            "⚠️ ~/.cursor 不存在（Cursor 未安装？）",
+        ).into()];
+    }
     let mut steps = vec![];
     if let Some(bin) = st_mcp_path() {
         let mcp = cursor.join("mcp.json");
         if mcp.exists() { backup_file(&mcp); } // 评审 B-I8：同辈（.claude.json/settings.json）都有备份
         let mut v: Value = std::fs::read_to_string(&mcp).ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"mcpServers": {}}));
-        expect_object(&v["mcpServers"], "mcp.json「mcpServers」键"); // 评审 B-I5
+        expect_object(&v["mcpServers"], t("mcp.json key \"mcpServers\"", "mcp.json「mcpServers」键")); // 评审 B-I5
         let mut env = json!({
                     "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
                     "ST_SHUTONG_TOKEN": token}); // 评审 A-I2：统一链 token
@@ -631,28 +902,45 @@ fn setup_cursor(server: &str, token: &str, profile: &str) -> Vec<String> {
         v["mcpServers"]["shutong"] = json!({"command": bin, "args": [], "env": env});
         // 0600 先建后写（含机器令牌，无默认权限半程窗口；幂等重写）
         write_secret_0600(&mcp, &pretty(&v))
-            .unwrap_or_else(|e| die(&format!("写 mcp.json 失败: {e}")));
+            .unwrap_or_else(|e| die(&if is_zh() {
+                format!("写 mcp.json 失败: {e}")
+            } else {
+                format!("Failed to write mcp.json: {e}")
+            }));
         steps.push(format!("✅ MCP(stdio) → {}", mcp.display()));
     }
     let rules = std::path::Path::new(&home).join(".cursorrules");
     let old = std::fs::read_to_string(&rules).unwrap_or_default();
     backup_file(&rules); // 评审 B-I8
-    std::fs::write(&rules, inject_managed_block(&old, SKILLS_MD))
-        .unwrap_or_else(|e| die(&format!("写 .cursorrules 失败: {e}")));
-    steps.push(format!("✅ 指令区块 → {}", rules.display()));
+    std::fs::write(&rules, inject_managed_block(&old, skills_block))
+        .unwrap_or_else(|e| die(&if is_zh() {
+            format!("写 .cursorrules 失败: {e}")
+        } else {
+            format!("Failed to write .cursorrules: {e}")
+        }));
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", rules.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", rules.display()));
+    }
     steps
 }
 
-fn setup_gemini(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_gemini(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let gemini = std::path::Path::new(&home).join(".gemini");
-    if !gemini.exists() { return vec!["⚠️ ~/.gemini 不存在（Gemini CLI 未安装？）".into()]; }
+    if !gemini.exists() {
+        return vec![t(
+            "⚠️ ~/.gemini does not exist (Gemini CLI not installed?)",
+            "⚠️ ~/.gemini 不存在（Gemini CLI 未安装？）",
+        ).into()];
+    }
     let mut steps = vec![];
     if let Some(bin) = st_mcp_path() {
         let settings = gemini.join("settings.json");
         let mut v: Value = std::fs::read_to_string(&settings).ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
-        expect_object(&v["mcpServers"], "settings.json「mcpServers」键"); // 评审 B-I5
+        expect_object(&v["mcpServers"], t("settings.json key \"mcpServers\"", "settings.json「mcpServers」键")); // 评审 B-I5
         let mut env = json!({
                     "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
                     "ST_SHUTONG_TOKEN": token}); // 评审 A-I2：统一链 token
@@ -661,28 +949,53 @@ fn setup_gemini(server: &str, token: &str, profile: &str) -> Vec<String> {
         if settings.exists() { backup_file(&settings); }
         // 0600 先建后写（含机器令牌，无默认权限半程窗口；幂等重写）
         write_secret_0600(&settings, &pretty(&v))
-            .unwrap_or_else(|e| die(&format!("写 settings.json 失败: {e}")));
+            .unwrap_or_else(|e| die(&if is_zh() {
+                format!("写 settings.json 失败: {e}")
+            } else {
+                format!("Failed to write settings.json: {e}")
+            }));
         steps.push(format!("✅ MCP(stdio) → {}", settings.display()));
     }
     let md = gemini.join("GEMINI.md");
     let old = std::fs::read_to_string(&md).unwrap_or_default();
     backup_file(&md); // 评审 B-I8
-    std::fs::write(&md, inject_managed_block(&old, SKILLS_MD))
-        .unwrap_or_else(|e| die(&format!("写 GEMINI.md 失败: {e}")));
-    steps.push(format!("✅ 指令区块 → {}", md.display()));
+    std::fs::write(&md, inject_managed_block(&old, skills_block))
+        .unwrap_or_else(|e| die(&if is_zh() {
+            format!("写 GEMINI.md 失败: {e}")
+        } else {
+            format!("Failed to write GEMINI.md: {e}")
+        }));
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", md.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", md.display()));
+    }
     steps
 }
 
-fn setup_openclaw(_server: &str) -> Vec<String> {
+fn setup_openclaw(_server: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let ws = std::path::Path::new(&home).join(".openclaw/workspace");
-    if !ws.exists() { return vec!["⚠️ ~/.openclaw/workspace 不存在（OpenClaw 未安装？）".into()]; }
+    if !ws.exists() {
+        return vec![t(
+            "⚠️ ~/.openclaw/workspace does not exist (OpenClaw not installed?)",
+            "⚠️ ~/.openclaw/workspace 不存在（OpenClaw 未安装？）",
+        ).into()];
+    }
     let md = ws.join("AGENTS.md");
     let old = std::fs::read_to_string(&md).unwrap_or_default();
     backup_file(&md); // 评审 B-I8
-    std::fs::write(&md, inject_managed_block(&old, SKILLS_MD))
-        .unwrap_or_else(|e| die(&format!("写 AGENTS.md 失败: {e}")));
-    vec![format!("✅ 指令区块 → {}（MCP 走 OpenClaw 已有注册）", md.display())]
+    std::fs::write(&md, inject_managed_block(&old, skills_block))
+        .unwrap_or_else(|e| die(&if is_zh() {
+            format!("写 AGENTS.md 失败: {e}")
+        } else {
+            format!("Failed to write AGENTS.md: {e}")
+        }));
+    if is_zh() {
+        vec![format!("✅ 指令区块 → {}（MCP 走 OpenClaw 已有注册）", md.display())]
+    } else {
+        vec![format!("✅ Instructions block -> {} (MCP uses existing OpenClaw registration)", md.display())]
+    }
 }
 
 /// Shared idempotent helper for JSON `mcpServers` hosts + managed instruction file.
@@ -694,6 +1007,7 @@ fn setup_mcp_json_and_md(
     server: &str,
     token: &str,
     profile: &str,
+    skills_block: &str,
 ) -> Vec<String> {
     if !host_dir.exists() {
         return vec![missing_msg.to_string()];
@@ -706,7 +1020,12 @@ fn setup_mcp_json_and_md(
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .unwrap_or(json!({"mcpServers": {}}));
-        expect_object(&v["mcpServers"], &format!("{mcp_filename}「mcpServers」键"));
+        let key_desc = if is_zh() {
+            format!("{mcp_filename}「mcpServers」键")
+        } else {
+            format!("{mcp_filename} key \"mcpServers\"")
+        };
+        expect_object(&v["mcpServers"], &key_desc);
         let mut env = json!({
             "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
             "ST_SHUTONG_TOKEN": token
@@ -719,9 +1038,13 @@ fn setup_mcp_json_and_md(
     }
     let old = std::fs::read_to_string(md_path).unwrap_or_default();
     if md_path.exists() { backup_file(md_path); }
-    std::fs::write(md_path, inject_managed_block(&old, SKILLS_MD))
+    std::fs::write(md_path, inject_managed_block(&old, skills_block))
         .unwrap_or_else(|e| die(&format!("write {} failed: {e}", md_path.display())));
-    steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", md_path.display()));
+    }
     steps
 }
 
@@ -739,7 +1062,7 @@ fn wire_host_hooks_json(hooks_path: &std::path::Path, tool: &str) -> Result<Stri
         serde_json::from_str(&old_hooks)
             .map_err(|e| format!("{} parse failed: {e}", hooks_path.display()))?
     };
-    expect_object(&hv["hooks"], "hooks.json「hooks」键");
+    expect_object(&hv["hooks"], t("hooks.json key \"hooks\"", "hooks.json「hooks」键"));
     for (ev, matcher, sec) in [
         ("SessionStart", "startup|clear|compact", 15u64),
         ("UserPromptSubmit", ".*", 15u64),
@@ -758,14 +1081,21 @@ fn wire_host_hooks_json(hooks_path: &std::path::Path, tool: &str) -> Result<Stri
     }
     std::fs::write(hooks_path, pretty(&hv))
         .map_err(|e| format!("write {} failed: {e}", hooks_path.display()))?;
-    Ok(format!("✅ 三钩子 → {}", hooks_path.display()))
+    if is_zh() {
+        Ok(format!("✅ 三钩子 → {}", hooks_path.display()))
+    } else {
+        Ok(format!("✅ 3 hooks -> {}", hooks_path.display()))
+    }
 }
 
-fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_opencode(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".config").join("opencode");
     if !dir.exists() {
-        return vec!["⚠️ ~/.config/opencode 不存在（OpenCode 未安装？）".to_string()];
+        return vec![t(
+            "⚠️ ~/.config/opencode does not exist (OpenCode not installed?)",
+            "⚠️ ~/.config/opencode 不存在（OpenCode 未安装？）",
+        ).to_string()];
     }
     let mut steps = vec![];
     if let Some(bin) = st_mcp_path() {
@@ -775,7 +1105,7 @@ fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .unwrap_or(json!({"mcp": {}}));
-        expect_object(&v["mcp"], "opencode.json「mcp」键");
+        expect_object(&v["mcp"], t("opencode.json key \"mcp\"", "opencode.json「mcp」键"));
         let mut env = json!({
             "ST_MCP_BASE": server.replace("127.0.0.1", "localhost"),
             "ST_SHUTONG_TOKEN": token
@@ -793,9 +1123,13 @@ fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
     let md_path = dir.join("AGENTS.md");
     let old = std::fs::read_to_string(&md_path).unwrap_or_default();
     if md_path.exists() { backup_file(&md_path); }
-    std::fs::write(&md_path, inject_managed_block(&old, SKILLS_MD))
+    std::fs::write(&md_path, inject_managed_block(&old, skills_block))
         .unwrap_or_else(|e| die(&format!("write {} failed: {e}", md_path.display())));
-    steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    if is_zh() {
+        steps.push(format!("✅ 指令区块 → {}", md_path.display()));
+    } else {
+        steps.push(format!("✅ Instructions block -> {}", md_path.display()));
+    }
     match wire_host_hooks_json(&dir.join("hooks.json"), "opencode") {
         Ok(msg) => steps.push(msg),
         Err(e) => steps.push(format!("⚠️ {e}")),
@@ -803,18 +1137,22 @@ fn setup_opencode(server: &str, token: &str, profile: &str) -> Vec<String> {
     steps
 }
 
-fn setup_windsurf(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_windsurf(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".codeium").join("windsurf");
     let rules = std::path::Path::new(&home).join(".windsurfrules");
     let mut steps = setup_mcp_json_and_md(
         &dir,
-        "⚠️ ~/.codeium/windsurf 不存在（Windsurf 未安装？）",
+        t(
+            "⚠️ ~/.codeium/windsurf does not exist (Windsurf not installed?)",
+            "⚠️ ~/.codeium/windsurf 不存在（Windsurf 未安装？）",
+        ),
         "mcp_config.json",
         &rules,
         server,
         token,
         profile,
+        skills_block,
     );
     if dir.exists() {
         match wire_host_hooks_json(&dir.join("hooks.json"), "windsurf") {
@@ -825,17 +1163,21 @@ fn setup_windsurf(server: &str, token: &str, profile: &str) -> Vec<String> {
     steps
 }
 
-fn setup_antigravity(server: &str, token: &str, profile: &str) -> Vec<String> {
+fn setup_antigravity(server: &str, token: &str, profile: &str, skills_block: &str) -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::path::Path::new(&home).join(".gemini").join("antigravity");
     let mut steps = setup_mcp_json_and_md(
         &dir,
-        "⚠️ ~/.gemini/antigravity 不存在（Antigravity 未安装？）",
+        t(
+            "⚠️ ~/.gemini/antigravity does not exist (Antigravity not installed?)",
+            "⚠️ ~/.gemini/antigravity 不存在（Antigravity 未安装？）",
+        ),
         "mcp_config.json",
         &dir.join("AGENTS.md"),
         server,
         token,
         profile,
+        skills_block,
     );
     if dir.exists() {
         match wire_host_hooks_json(&dir.join("hooks.json"), "antigravity") {
@@ -1118,10 +1460,10 @@ mod u2_profile_tests {
             setup_windsurf,
             setup_antigravity,
         ] {
-            let r1 = f("http://127.0.0.1:8431", "tok123", "full");
-            let r2 = f("http://127.0.0.1:8431", "tok123", "full");
-            assert!(r1.iter().any(|s| s.contains("指令区块")), "{r1:?}");
-            assert!(r2.iter().any(|s| s.contains("指令区块")), "{r2:?}");
+            let r1 = f("http://127.0.0.1:8431", "tok123", "full", SKILLS_MD_EN);
+            let r2 = f("http://127.0.0.1:8431", "tok123", "full", SKILLS_MD_EN);
+            assert!(r1.iter().any(|s| s.contains("指令区块") || s.contains("Instructions block")), "{r1:?}");
+            assert!(r2.iter().any(|s| s.contains("指令区块") || s.contains("Instructions block")), "{r2:?}");
         }
 
         let oc_md = std::fs::read_to_string(tmp.join(".config").join("opencode").join("AGENTS.md")).unwrap();
@@ -1147,5 +1489,82 @@ mod u2_profile_tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn i18n_skills_block_en_zh_idempotent_tempfile() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("st_i18n_setup_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md_path = dir.join("AGENTS.md");
+        std::fs::write(&md_path, "# Project Guide\nKeep this header.\n").unwrap();
+
+        // Inject EN
+        let old = std::fs::read_to_string(&md_path).unwrap();
+        let en_doc = inject_managed_block(&old, SKILLS_MD_EN);
+        std::fs::write(&md_path, &en_doc).unwrap();
+        assert_eq!(en_doc.matches(SKILLS_BLOCK_START).count(), 1);
+        assert_eq!(en_doc.matches(SKILLS_BLOCK_END).count(), 1);
+        assert!(en_doc.contains("## Shutong Team Memory"));
+        assert!(en_doc.contains("# Project Guide\nKeep this header."));
+
+        // Switch EN -> ZH
+        let zh_doc = inject_managed_block(&std::fs::read_to_string(&md_path).unwrap(), SKILLS_MD_ZH);
+        std::fs::write(&md_path, &zh_doc).unwrap();
+        assert_eq!(zh_doc.matches(SKILLS_BLOCK_START).count(), 1);
+        assert_eq!(zh_doc.matches(SKILLS_BLOCK_END).count(), 1);
+        assert!(zh_doc.contains("## 书童团队记忆"));
+        assert!(!zh_doc.contains("## Shutong Team Memory"));
+        assert!(zh_doc.contains("# Project Guide\nKeep this header."));
+
+        // Switch ZH -> EN
+        let en_again = inject_managed_block(&std::fs::read_to_string(&md_path).unwrap(), SKILLS_MD_EN);
+        std::fs::write(&md_path, &en_again).unwrap();
+        assert_eq!(en_again.matches(SKILLS_BLOCK_START).count(), 1);
+        assert_eq!(en_again.matches(SKILLS_BLOCK_END).count(), 1);
+        assert!(en_again.contains("## Shutong Team Memory"));
+        assert!(!en_again.contains("## 书童团队记忆"));
+        assert!(en_again.contains("# Project Guide\nKeep this header."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i18n_skills_block_for_lang_precedence() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let st_home = std::env::temp_dir().join(format!("st_i18n_home_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&st_home).unwrap();
+        std::fs::write(st_home.join("config.json"), r#"{"ui_locale":"zh-CN"}"#).unwrap();
+
+        let _guard = crate::test_env::EnvGuard::lock(&["ST_HOME", "ST_LANG", "LC_ALL", "LANG"]);
+        std::env::set_var("ST_HOME", &st_home);
+        std::env::remove_var("ST_LANG");
+        std::env::set_var("LC_ALL", "en_US.UTF-8");
+        std::env::set_var("LANG", "en_US.UTF-8");
+
+        // config.json ui_locale=zh-CN beats LC_ALL/LANG=en_US.UTF-8
+        assert!(skills_block_for_lang(None).contains("## 书童团队记忆"));
+        // ST_LANG=en beats config.json ui_locale=zh-CN
+        std::env::set_var("ST_LANG", "en");
+        assert!(skills_block_for_lang(None).contains("## Shutong Team Memory"));
+        // --lang zh-CN beats ST_LANG=en
+        assert!(skills_block_for_lang(Some("zh-CN")).contains("## 书童团队记忆"));
+
+        // Default to EN when no config/env specifies Chinese
+        std::env::remove_var("ST_LANG");
+        std::fs::write(st_home.join("config.json"), r#"{}"#).unwrap();
+        assert!(skills_block_for_lang(None).contains("## Shutong Team Memory"));
+        // LANG=zh_CN.UTF-8 resolves to ZH when higher sources are unset
+        std::env::remove_var("LC_ALL");
+        std::env::set_var("LANG", "zh_CN.UTF-8");
+        assert!(skills_block_for_lang(None).contains("## 书童团队记忆"));
+
+        let _ = std::fs::remove_dir_all(&st_home);
     }
 }

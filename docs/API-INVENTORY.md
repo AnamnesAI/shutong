@@ -216,7 +216,7 @@
 | `POST` | `/api/v2/agent-tasks/{id}/plans` | `agent_plan_create_api` | UI |
 | `GET` | `/api/v2/agent-tasks/{id}/runs` | `agent_runs_api` | UI |
 | `GET` | `/api/v2/agent/runs/{run_id}/files` | `agent_run_files_api` | UI |
-| `GET` | `/api/briefing` | `briefing_api` | UI + MCP + CLI |
+| `GET` | `/api/briefing` | `briefing_route_api` | UI + MCP + CLI |
 | `GET` | `/api/skill_list` | `skill_list_api` | UI + MCP + CLI |
 | `GET` | `/api/queue` | `queue_api` | UI + MCP + CLI |
 | `POST` | `/api/queue/add` | `queue_add_api` | UI + MCP + CLI |

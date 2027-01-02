@@ -23,6 +23,8 @@ pub(crate) use shutong_client::mcp_tools;
 // ═══ 结构重构：单体拆分模块树（骨架）═══
 // 纪律：模块文件头 `use crate:*;` + 根部 glob 重导出 = 保持单文件时代「全可见」语义；
 // 搬移纯结构零行为变化；可见性收紧（去 glob）留 。serve 与路由表永久驻留本文件（组合根）。
+pub(crate) mod api_err;
+pub(crate) mod prompts;
 pub(crate) mod conn; mod obs; mod engine_log; mod log; mod auth; mod api_native; mod retrieval; mod ingest;
 pub(crate) mod kg; mod agent; mod sync; mod rules_api; mod queue; mod alias; mod util;
 pub(crate) mod session_index;
@@ -963,16 +965,25 @@ pub(crate) async fn spaces_list_api(headers: axum::http::HeaderMap, uri: axum::h
     let v = tokio::task::spawn_blocking(move || -> serde_json::Value {
         let conn = mem_db();
         spaces_ensure_sharing(&conn);
-        let mut st = match conn.prepare(
+        let has_lang = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('spaces') WHERE name='language'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap_or(0) > 0;
+        let lang_expr = if has_lang { "COALESCE(s.language,'')" } else { "''" };
+        let sql = format!(
             "SELECT s.id,s.name,s.created_at,COALESCE(s.sharing,'strict'),COALESCE(s.archived,0), \
+                    {lang_expr}, \
                     (SELECT COUNT(*) FROM memories m WHERE m.space_id=s.id AND m.status='active') \
-             FROM spaces s ORDER BY s.created_at") {
+             FROM spaces s ORDER BY s.created_at"
+        );
+        let mut st = match conn.prepare(&sql) {
             Ok(s) => s, Err(_) => return serde_json::json!([]),
         };
         let rows: Vec<serde_json::Value> = st.query_map([], |r| {
             Ok(serde_json::json!({"id": r.get::<_,String>(0)?, "name": r.get::<_,String>(1)?,
                 "created_at": r.get::<_,String>(2)?, "sharing": r.get::<_,String>(3)?,
-                "archived": r.get::<_,i64>(4)?, "memories_active": r.get::<_,i64>(5)?}))
+                "archived": r.get::<_,i64>(4)?, "language": r.get::<_,String>(5)?,
+                "memories_active": r.get::<_,i64>(6)?}))
         }).unwrap().flatten().filter(|v| {
             scope_spaces.as_ref().map(|allowed| {
                 let sid = v["id"].as_str().unwrap_or("");
@@ -983,6 +994,64 @@ pub(crate) async fn spaces_list_api(headers: axum::http::HeaderMap, uri: axum::h
     }).await
     .unwrap_or_else(|e| serde_json::json!({"error": format!("空间列表工作线程异常: {e}")}));
     axum::Json(v)
+}
+
+pub(crate) async fn briefing_route_api(
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> axum::Json<serde_json::Value> {
+    if identity_principal_of(&headers, &uri).is_some() {
+        return api_mem::briefing_api(headers, uri).await;
+    }
+    let lang_param = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("lang="))
+        .map(|raw| percent_decode_segment(raw).unwrap_or_else(|_| raw.to_string()));
+    let locale = match lang_param.as_deref().and_then(auth::parse_ui_locale) {
+        Some(l) if l != auth::UiLocale::Auto => l,
+        _ => auth::read_ui_locale(),
+    };
+    let (b, snapshot, metrics) = tokio::task::spawn_blocking(move || {
+        let mconn = mem_db();
+        let kdb = conn::kernel_db();
+        let (snap, tm) = if Path::new(&kdb).exists() {
+            match Connection::open_with_flags(
+                &kdb,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(kc) => (
+                    auth::briefing_snapshot(&mconn, &kc),
+                    memhealth::compute_task_metrics(&kc),
+                ),
+                Err(_) => {
+                    let empty_k = Connection::open_in_memory().expect("in-memory kernel");
+                    (auth::briefing_snapshot(&mconn, &empty_k), serde_json::json!({}))
+                }
+            }
+        } else {
+            let empty_k = Connection::open_in_memory().expect("in-memory kernel");
+            (auth::briefing_snapshot(&mconn, &empty_k), serde_json::json!({}))
+        };
+        let rendered = auth::briefing_render_from_snapshot(&snap, locale);
+        (rendered, snap.to_json(), tm)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            format!("# Briefing Error\n\nWorker error: {e}"),
+            serde_json::json!({}),
+            serde_json::json!({}),
+        )
+    });
+    axum::Json(serde_json::json!({
+        "briefing": b,
+        "markdown": b,
+        "snapshot": snapshot,
+        "task_metrics": metrics,
+    }))
 }
 
 /// spaces_stats 迁出（ 纯结构搬移先例，
@@ -1485,7 +1554,8 @@ pub(crate) async fn serve() {
              输出JSON数组：[{{\"name\": \"技能名\", \"triggers\": \"什么时候用\", \"preconditions\": \"前置条件\", \"steps\": [\"步骤1\"], \"verification\": \"验收标准\", \"confidence\": 0.8}}]。\n\
              没有值得提炼的就返回空数组——宁缺毋滥。");
         let listing_t: String = listing.chars().take(3500).collect();
-        let r = llm_chat("你是技能发现器，输出纯 JSON 数组。", &format!("近期工作记忆与知识结晶：\n{listing_t}\n\n{prompt}"), 1600).await;
+        let sys = crate::prompts::prompt_for_space(crate::prompts::SKILL_DISCOVER_SYS, None, None);
+        let r = llm_chat(&sys, &format!("近期工作记忆与知识结晶：\n{listing_t}\n\n{prompt}"), 1600).await;
         match r {
             Err(e) => Json(serde_json::json!({"error": e})),
             Ok(text) => {
@@ -1729,6 +1799,17 @@ pub(crate) async fn serve() {
         if !["strict", "shared", "observed"].contains(&sharing.as_str()) {
             return Json(serde_json::json!({"ok": false, "error": "sharing 须为 strict/shared/observed"}));
         }
+        let raw_lang = body["language"].as_str().unwrap_or("").trim();
+        let language = if raw_lang.is_empty() {
+            String::new()
+        } else {
+            match parse_content_language(raw_lang) {
+                Some(ContentLanguage::Auto) => "auto".to_string(),
+                Some(ContentLanguage::En) => "en".to_string(),
+                Some(ContentLanguage::ZhCn) => "zh-CN".to_string(),
+                None => return Json(serde_json::json!({"ok": false, "error": "invalid language"})),
+            }
+        };
         let sid = format!("sp_{}", &uuid_v4()[..8]);
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
         // 创建写段入 spawn_blocking。
@@ -1737,14 +1818,18 @@ pub(crate) async fn serve() {
         let v = tokio::task::spawn_blocking(move || -> serde_json::Value {
             let conn = mem_db();
             spaces_ensure_sharing(&conn);
-            let n = conn.execute("INSERT OR IGNORE INTO spaces(id,name,created_at,sharing) VALUES(?,?,?,?)",
-                rusqlite::params![sid, name, now, sharing]).unwrap();
+            spaces_ensure_language(&conn);
+            let n = conn.execute("INSERT OR IGNORE INTO spaces(id,name,created_at,sharing,language) VALUES(?,?,?,?,?)",
+                rusqlite::params![sid, name, now, sharing, language]).unwrap();
             if n == 0 { return serde_json::json!({"ok": false, "error": "空间名已存在"}); }
             // 修复：kernel.db 镜像同步登记（sync 事件校验曾只查 kernel.db——非 default 空间一律被拒）
-            Connection::open(&kernel_db()).unwrap().execute(
-                "INSERT OR IGNORE INTO spaces(id,name,created_at) VALUES(?,?,?)",
-                rusqlite::params![sid, name, now]).inspect_err(|e| log_event("warn", "db-write", &e.to_string())).ok();
-            serde_json::json!({"ok": true, "id": sid, "name": name})
+            if let Ok(k) = Connection::open(&kernel_db()) {
+                spaces_ensure_language(&k);
+                k.execute(
+                    "INSERT OR IGNORE INTO spaces(id,name,created_at,language) VALUES(?,?,?,?)",
+                    rusqlite::params![sid, name, now, language]).inspect_err(|e| log_event("warn", "db-write", &e.to_string())).ok();
+            }
+            serde_json::json!({"ok": true, "id": sid, "name": name, "language": language})
         }).await
         .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": format!("空间创建工作线程异常: {e}")}));
         Json(v)
@@ -1946,7 +2031,7 @@ pub(crate) async fn serve() {
         .route("/api/entity_merge_preview", post(entity_merge_preview_api))
         .route("/api/entity_merge_apply", post(entity_merge_apply_api))
         .route("/api/ontology_validate", post(ontology_validate_api))
-        .route("/api/briefing", get(briefing_api))
+        .route("/api/briefing", get(briefing_route_api))
         .route("/api/v2/spaces/sharing", post(spaces_sharing_api))
         .route("/api/v2/storage", get(storage_stats_api))
         .route("/api/v2/spaces/stats", get(spaces_stats_api))
