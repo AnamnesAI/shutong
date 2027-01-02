@@ -1027,7 +1027,7 @@ pub(crate) fn lane_label(name: &str) -> &'static str {
     match name {
         "vector" => "语义", "bm25" => "全文", "entity" => "实体", "label" => "标签",
         "community" => "社区", "hyde" => "假设", "recency" => "时近",
-        "temporal" => "时间窗", _ => "其他",
+        "temporal" => "时间窗", "provenance" => "溯源", _ => "其他",
     }
 }
 
