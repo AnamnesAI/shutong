@@ -1787,6 +1787,64 @@ pub(crate) mod briefing_render_tests {
         assert!(md.starts_with("# Shutong · 工作记忆简报（近7天）"));
         assert!(!md.contains("洞察"), "空库不应有洞察段: {md}");
     }
+
+    #[test]
+    fn briefing_render_collapses_repeated_local_dynamic_insights() {
+        let m = Connection::open_in_memory().unwrap();
+        m.execute_batch(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, title TEXT, content TEXT, type TEXT,
+               importance REAL, labels TEXT, status TEXT, created_at TEXT);
+             CREATE TABLE flags(id TEXT PRIMARY KEY, kind TEXT, mem_ids TEXT, reason TEXT,
+               status TEXT, created_at TEXT, expires_at TEXT);
+             CREATE TABLE insights(id INTEGER PRIMARY KEY, content TEXT, created_at TEXT);
+             CREATE TABLE crystals(id TEXT PRIMARY KEY);").unwrap();
+        let k = Connection::open_in_memory().unwrap();
+        k.execute_batch("CREATE TABLE chunks(id INTEGER PRIMARY KEY, file TEXT, type TEXT, date TEXT);").unwrap();
+
+        // Insert 4 daily "local" insights across 4 consecutive days (newest = day 1 ago).
+        for days_ago in [4i64, 3, 2, 1] {
+            let ts = (chrono::Local::now() - chrono::Duration::days(days_ago))
+                .format("%Y-%m-%dT10:00:00").to_string();
+            let row = serde_json::json!({
+                "kind": "动态",
+                "insight": format!("近7天新增 {days_ago} 条记忆"),
+                "evidence": format!("day-{days_ago}"),
+                "source": "local",
+            });
+            m.execute("INSERT INTO insights(content,created_at) VALUES(?1,?2)",
+                rusqlite::params![row.to_string(), ts]).unwrap();
+        }
+
+        // Insert 2 LLM insight_scan rows (cross-domain and risk).
+        let ts_llm1 = (chrono::Local::now() - chrono::Duration::hours(12))
+            .format("%Y-%m-%dT09:00:00").to_string();
+        let ts_llm2 = (chrono::Local::now() - chrono::Duration::hours(6))
+            .format("%Y-%m-%dT15:00:00").to_string();
+        m.execute("INSERT INTO insights(content,created_at) VALUES(?1,?2)",
+            rusqlite::params![serde_json::json!({
+                "kind": "跨域",
+                "insight": "调度策略与缓存失效存在耦合",
+                "evidence": "mem://a",
+                "source": "insight_scan",
+            }).to_string(), ts_llm1]).unwrap();
+        m.execute("INSERT INTO insights(content,created_at) VALUES(?1,?2)",
+            rusqlite::params![serde_json::json!({
+                "kind": "风险",
+                "insight": "重试队列缺少死信告警",
+                "evidence": "mem://b",
+                "source": "insight_scan",
+            }).to_string(), ts_llm2]).unwrap();
+
+        let md = briefing_render(&m, &k);
+        assert!(md.contains("## ⚡ 洞察（3）"), "expected 3 collapsed insights: {md}");
+        assert_eq!(md.matches("近7天新增 1 条记忆").count(), 1, "newest local dynamic insight should appear once: {md}");
+        for older in [2, 3, 4] {
+            assert!(!md.contains(&format!("近7天新增 {older} 条记忆")),
+                "older local dynamic insight (day-{older}) should be collapsed: {md}");
+        }
+        assert!(md.contains("[跨域] 调度策略与缓存失效存在耦合"), "missing cross-domain LLM insight: {md}");
+        assert!(md.contains("[风险] 重试队列缺少死信告警"), "missing risk LLM insight: {md}");
+    }
 }
 
 #[cfg(test)]

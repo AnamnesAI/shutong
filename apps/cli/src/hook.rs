@@ -28,7 +28,8 @@ fn recall_triggered_with_entities(prompt: &str, entities: &[String]) -> bool {
         "regression", "release", "connector", "sync", "hook", "thread", "memory", "context", "incident", "review"];
     const ZH: &[&str] = &["记得", "记忆", "以前", "之前", "历史", "上次", "上回", "早先", "先前",
         "老规矩", "规则", "事故", "复盘", "评审", "回顾", "教训", "踩过", "惯例", "约定",
-        "发版", "发布", "查一下", "查下", "架构"];
+        "发版", "发布", "查一下", "查下", "架构",
+        "隔离", "鉴权", "链路", "回滚", "迁移", "熔断", "幂等", "选型", "规范"];
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return false;
@@ -1315,5 +1316,20 @@ mod route_hook_tests {
         assert!(recall_triggered_with_entities("发布 macOS 安装包时为什么用 diskutil image create from？", &merged));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recall_triggered_architecture_terms_and_negatives() {
+        // Positive triggers from extended ZH architecture & system-engineering terms
+        assert!(recall_triggered("Tauri v2 桌面壳和 Android 端如何做 IPC 隔离？"));
+        assert!(recall_triggered("发布失败时如何回滚双库？"));
+        assert!(recall_triggered("这个接口的鉴权和幂等怎么设计的？"));
+
+        // Negative non-triggers must remain false
+        assert!(!recall_triggered("解释一下 HTTP 401 和 403 的区别"));
+        assert!(!recall_triggered("Explain TCP 3-way handshake briefly"));
+        assert!(!recall_triggered("用一句话总结什么是快速排序"));
+        assert!(!recall_triggered("写一个 Python 函数计算斐波那契数列"));
+        assert!(!recall_triggered("收到，开始吧"));
     }
 }

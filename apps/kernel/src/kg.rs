@@ -1472,48 +1472,67 @@ pub(crate) async fn ontology_validate_api(Json(body): Json<serde_json::Value>) -
 
 // ═══ ：自 lib.rs serve 域迁出（路由表留根）═══
 // 实体的事实边（kg_relations 镜像；失效边带 invalid_at 供 UI 置灰划线）
-pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,String>>)
-    -> Json<serde_json::Value> {
-    let entity = q.get("entity").map(|s| s.trim()).unwrap_or_default().to_string();
-    if entity.is_empty() { return Json(serde_json::json!({"error": "entity 必填"})); }
-    let conn = match Connection::open(kernel_db()) { Ok(c) => c, Err(e) =>
-        return Json(serde_json::json!({"error": e.to_string()})) };
-    let has: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name='invalid_at'",
-        [], |r| r.get(0)).inspect_err(qr_noise).unwrap_or(0);
-    if has == 0 { conn.execute_batch(
-        "ALTER TABLE kg_relations ADD COLUMN invalid_at TEXT NOT NULL DEFAULT '';").ok(); }
+pub(crate) fn query_kg_edges(conn: &Connection, entity: &str, as_of: Option<&str>) -> Vec<serde_json::Value> {
     let has_col = |col: &str| -> bool {
         conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('kg_relations') WHERE name=?1",
             [col], |r| r.get::<_, i64>(0),
         ).inspect_err(qr_noise).unwrap_or(0) > 0
     };
+    let has_invalid_at = has_col("invalid_at");
+    let invalid_at_expr = if has_invalid_at { "COALESCE(invalid_at,'')" } else { "''" };
+    let order_invalid_at = if has_invalid_at { "invalid_at!='', " } else { "" };
     let desc_expr = if has_col("desc") { "COALESCE(desc,'')" } else { "''" };
-    let vf_expr = if has_col("valid_from") { "COALESCE(valid_from,'')" } else { "''" };
-    let ib_expr = if has_col("invalidated_by") { "COALESCE(invalidated_by,'')" } else { "''" };
+    let valid_from_expr = if has_col("valid_from") { "COALESCE(valid_from,'')" } else { "''" };
+    let invalidated_by_expr = if has_col("invalidated_by") { "COALESCE(invalidated_by,'')" } else { "''" };
     let sql = format!(
-        "SELECT a,b,type,COALESCE(source,''),COALESCE(invalid_at,''),{desc_expr},{vf_expr},{ib_expr} \
-         FROM kg_relations WHERE a=? OR b=? ORDER BY invalid_at!='', weight DESC LIMIT 120"
+        "SELECT a,b,type,COALESCE(source,''),{invalid_at_expr},{desc_expr},{valid_from_expr},{invalidated_by_expr} \
+         FROM kg_relations WHERE a=? OR b=? ORDER BY {order_invalid_at}weight DESC LIMIT 120"
     );
     let mut out = vec![];
     if let Ok(mut st) = conn.prepare(&sql) {
-        out = st.query_map([&entity, &entity], |r| Ok(serde_json::json!({
+        out = st.query_map([entity, entity], |r| Ok(serde_json::json!({
             "a": r.get::<_,String>(0)?, "b": r.get::<_,String>(1)?,
             "type": r.get::<_,String>(2)?, "source": r.get::<_,String>(3)?,
             "invalid_at": r.get::<_,String>(4)?, "desc": r.get::<_,String>(5)?,
             "valid_from": r.get::<_,String>(6)?, "invalidated_by": r.get::<_,String>(7)?,
         }))).map(|it| it.filter_map(row_ok).collect()).unwrap_or_default();
     }
-    // 二批：as_of 过滤——只保留该时点仍有效的边（valid_from<=as_of 且 invalid_at 空或 >as_of）
-    if let Some(at) = q.get("as_of").map(|v| v.trim()).filter(|v| !v.is_empty()).and_then(asof_instant) {
+    // Filter edges active at the requested point in time: valid_from <= as_of and (invalid_at empty or > as_of).
+    if let Some(at) = as_of.map(str::trim).filter(|v| !v.is_empty()).and_then(asof_instant) {
         out.retain(|e| {
-            let vf = e.get("valid_from").and_then(|v| v.as_str()).unwrap_or("");
-            let ia = e.get("invalid_at").and_then(|v| v.as_str()).unwrap_or("");
-            (vf.is_empty() || crate::memhealth::already_born_at(vf, at)) && still_valid_at(ia, at)
+            let valid_from = e.get("valid_from").and_then(|v| v.as_str()).unwrap_or("");
+            let invalid_at = e.get("invalid_at").and_then(|v| v.as_str()).unwrap_or("");
+            (valid_from.is_empty() || crate::memhealth::already_born_at(valid_from, at))
+                && still_valid_at(invalid_at, at)
         });
     }
-    Json(serde_json::Value::Array(out))
+    out
+}
+
+pub(crate) async fn kg_edges_api(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,String>>)
+    -> Json<serde_json::Value> {
+    let entity = q.get("entity").map(|s| s.trim()).unwrap_or_default().to_string();
+    if entity.is_empty() { return Json(serde_json::json!({"error": "entity 必填"})); }
+    let as_of = q.get("as_of").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let res = tokio::task::spawn_blocking(move || {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(kernel_db(), flags) {
+            Ok(c) => c,
+            Err(e) => {
+                log_event("warn", "kg_edges", &format!("failed to open kernel.db read-only: {e}"));
+                return serde_json::json!({"error": "failed to open kernel database"});
+            }
+        };
+        conn.execute_batch("PRAGMA busy_timeout=5000;").ok();
+        serde_json::Value::Array(query_kg_edges(&conn, &entity, as_of.as_deref()))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        log_event("warn", "kg_edges", &format!("kg_edges task failed: {e}"));
+        serde_json::json!({"error": "failed to query kg edges"})
+    });
+    Json(res)
 }
 
 // 失效事实边（写操作——UI 须两段式确认后调用）
@@ -2682,5 +2701,63 @@ mod community_machine_exclusion_tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(total_candidates, 3);
         assert!(total_candidates > plan.len());
+    }
+
+    #[test]
+    fn query_kg_edges_bitemporal_and_legacy_schema() {
+        // Full bi-temporal schema with valid_from / invalid_at / desc / invalidated_by.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE kg_relations(
+                a TEXT, b TEXT, type TEXT, source TEXT, weight REAL,
+                invalid_at TEXT NOT NULL DEFAULT '',
+                desc TEXT NOT NULL DEFAULT '',
+                valid_from TEXT NOT NULL DEFAULT '',
+                invalidated_by TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO kg_relations VALUES
+                ('AuthService', 'Postgres', 'depends_on', 's1', 2.0, '', 'primary db', '2025-06-01T00:00:00Z', ''),
+                ('AuthService', 'Redis', 'caches_in', 's2', 1.5, '2026-02-01T00:00:00Z', 'retired cache', '2025-01-01T00:00:00Z', 'mem-9'),
+                ('Gateway', 'AuthService', 'routes_to', 's3', 1.0, '', 'future edge', '2026-06-01T00:00:00Z', '');"
+        ).unwrap();
+
+        let all = query_kg_edges(&conn, "AuthService", None);
+        assert_eq!(all.len(), 3);
+        // Active edges (empty invalid_at) sort before invalidated edges, then by weight DESC.
+        assert_eq!(all[0]["b"], "Postgres");
+        assert_eq!(all[1]["a"], "Gateway");
+        assert_eq!(all[2]["b"], "Redis");
+        assert_eq!(all[2]["invalidated_by"], "mem-9");
+
+        // At 2026-01-01, Redis is still valid (invalidated 2026-02-01) and Gateway is not yet born (2026-06-01).
+        let as_of_jan = query_kg_edges(&conn, "AuthService", Some("2026-01-01T00:00:00Z"));
+        assert_eq!(as_of_jan.len(), 2);
+        let targets: Vec<&str> = as_of_jan.iter().map(|e| e["b"].as_str().unwrap()).collect();
+        assert_eq!(targets, vec!["Postgres", "Redis"]);
+
+        // At 2026-03-01, Redis has been invalidated and Gateway is still not born.
+        let as_of_mar = query_kg_edges(&conn, "AuthService", Some("2026-03-01T00:00:00Z"));
+        assert_eq!(as_of_mar.len(), 1);
+        assert_eq!(as_of_mar[0]["b"], "Postgres");
+
+        // Legacy schema without invalid_at, valid_from, desc, or invalidated_by columns.
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy.execute_batch(
+            "CREATE TABLE kg_relations(a TEXT, b TEXT, type TEXT, source TEXT, weight REAL);
+             INSERT INTO kg_relations VALUES
+                ('AuthService', 'Postgres', 'depends_on', 's1', 3.0),
+                ('Gateway', 'AuthService', 'routes_to', 's2', 1.0);"
+        ).unwrap();
+
+        let legacy_edges = query_kg_edges(&legacy, "AuthService", None);
+        assert_eq!(legacy_edges.len(), 2);
+        assert_eq!(legacy_edges[0]["b"], "Postgres");
+        assert_eq!(legacy_edges[0]["invalid_at"], "");
+        assert_eq!(legacy_edges[0]["valid_from"], "");
+        assert_eq!(legacy_edges[0]["desc"], "");
+        assert_eq!(legacy_edges[0]["invalidated_by"], "");
+
+        let legacy_as_of = query_kg_edges(&legacy, "AuthService", Some("2026-01-01T00:00:00Z"));
+        assert_eq!(legacy_as_of.len(), 2);
     }
 }
